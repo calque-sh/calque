@@ -107,17 +107,35 @@ fn marker(tenant: i64) -> String {
     format!("tenant-{tenant}-only")
 }
 
+/// How the fixture's tables are keyed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Keys {
+    /// By primary keys that lead with `tenant_id`.
+    Primary,
+    /// By replica identity indexes on `(tenant_id, id)`: `projects` beside a
+    /// primary key `id` of text, whose long values are stored out of line,
+    /// `tasks` beside a primary key `(id, tenant_id)`, and the shared
+    /// `priorities` on `(id)` with no primary key.
+    IdentityIndex,
+}
+
 /// A shared `priorities` table and two tables partitioned by `tenant_id`.
 struct Fixture {
     suffix: String,
+    keys: Keys,
     directory: tempfile::TempDir,
     issuer: GrantIssuer,
 }
 
 impl Fixture {
     fn new(name: &str) -> Self {
+        Self::keyed(name, Keys::Primary)
+    }
+
+    fn keyed(name: &str, keys: Keys) -> Self {
         Self {
             suffix: format!("{name}_{}", uuid::Uuid::new_v4().simple()),
+            keys,
             directory: tempfile::tempdir().unwrap(),
             issuer: GrantIssuer::generate("live-tenants-key", GRANT_AUDIENCE)
                 .unwrap()
@@ -194,25 +212,47 @@ impl Fixture {
         self.client().batch_execute(sql).unwrap();
     }
 
-    /// Tenants 1 and 2 hold rows with the same ids; tenant 3 holds none;
+    /// Tenants 1 and 2 hold tasks with the same ids; tenant 3 holds none;
     /// tenant 4 holds one; tenant 9 holds more than one tenant may.
     fn seed(&self) {
         let priorities = self.table("priorities");
         let projects = self.table("projects");
         let tasks = self.table("tasks");
+        let tables = match self.keys {
+            Keys::Primary => format!(
+                "CREATE TABLE {priorities} (id int8 NOT NULL PRIMARY KEY, label text NOT NULL);
+                 CREATE TABLE {projects} (tenant_id int8 NOT NULL, id int8 NOT NULL,
+                     name text NOT NULL, PRIMARY KEY (tenant_id, id));
+                 CREATE TABLE {tasks} (tenant_id int8 NOT NULL, id int8 NOT NULL,
+                     project_id int8 NOT NULL, title text NOT NULL, done bool NOT NULL,
+                     PRIMARY KEY (tenant_id, id));
+                 ALTER TABLE {priorities} REPLICA IDENTITY FULL;
+                 ALTER TABLE {projects} REPLICA IDENTITY FULL;
+                 ALTER TABLE {tasks} REPLICA IDENTITY FULL;
+                 INSERT INTO {projects} SELECT 1, n, 'tenant-1-only project ' || n FROM generate_series(1, 3) n;
+                 INSERT INTO {projects} SELECT 2, n, 'tenant-2-only project ' || n FROM generate_series(1, 2) n;"
+            ),
+            Keys::IdentityIndex => format!(
+                "CREATE TABLE {priorities} (id int8 NOT NULL, label text NOT NULL);
+                 CREATE TABLE {projects} (tenant_id int8 NOT NULL, id text NOT NULL PRIMARY KEY,
+                     name text NOT NULL);
+                 ALTER TABLE {projects} ALTER COLUMN id SET STORAGE EXTERNAL;
+                 CREATE TABLE {tasks} (tenant_id int8 NOT NULL, id int8 NOT NULL,
+                     project_id int8 NOT NULL, title text NOT NULL, done bool NOT NULL,
+                     PRIMARY KEY (id, tenant_id));
+                 CREATE UNIQUE INDEX {priorities}_key ON {priorities} (id);
+                 CREATE UNIQUE INDEX {projects}_key ON {projects} (tenant_id, id);
+                 CREATE UNIQUE INDEX {tasks}_key ON {tasks} (tenant_id, id);
+                 ALTER TABLE {priorities} REPLICA IDENTITY USING INDEX {priorities}_key;
+                 ALTER TABLE {projects} REPLICA IDENTITY USING INDEX {projects}_key;
+                 ALTER TABLE {tasks} REPLICA IDENTITY USING INDEX {tasks}_key;
+                 INSERT INTO {projects} SELECT 1, 'p1-' || n, 'tenant-1-only project ' || n FROM generate_series(1, 3) n;
+                 INSERT INTO {projects} SELECT 2, 'p2-' || n, 'tenant-2-only project ' || n FROM generate_series(1, 2) n;"
+            ),
+        };
         self.execute(&format!(
-            "CREATE TABLE {priorities} (id int8 NOT NULL PRIMARY KEY, label text NOT NULL);
-             CREATE TABLE {projects} (tenant_id int8 NOT NULL, id int8 NOT NULL,
-                 name text NOT NULL, PRIMARY KEY (tenant_id, id));
-             CREATE TABLE {tasks} (tenant_id int8 NOT NULL, id int8 NOT NULL,
-                 project_id int8 NOT NULL, title text NOT NULL, done bool NOT NULL,
-                 PRIMARY KEY (tenant_id, id));
-             ALTER TABLE {priorities} REPLICA IDENTITY FULL;
-             ALTER TABLE {projects} REPLICA IDENTITY FULL;
-             ALTER TABLE {tasks} REPLICA IDENTITY FULL;
+            "{tables}
              INSERT INTO {priorities} SELECT n, 'priority-' || n FROM generate_series(1, 3) n;
-             INSERT INTO {projects} SELECT 1, n, 'tenant-1-only project ' || n FROM generate_series(1, 3) n;
-             INSERT INTO {projects} SELECT 2, n, 'tenant-2-only project ' || n FROM generate_series(1, 2) n;
              INSERT INTO {tasks} SELECT 1, n, 1, 'tenant-1-only task ' || n, false FROM generate_series(1, 5) n;
              INSERT INTO {tasks} SELECT 2, n, 1, 'tenant-2-only task ' || n, false FROM generate_series(1, 4) n;
              INSERT INTO {tasks} VALUES (4, 1, 1, 'tenant-4-only task 1', false);
@@ -346,7 +386,17 @@ impl Fixture {
                 ),
                 collection(
                     "projects",
-                    vec![column("tenant_id", "int8"), column("id", "int8"), column("name", "text")],
+                    vec![
+                        column("tenant_id", "int8"),
+                        column(
+                            "id",
+                            match self.keys {
+                                Keys::Primary => "int8",
+                                Keys::IdentityIndex => "text",
+                            },
+                        ),
+                        column("name", "text"),
+                    ],
                     vec!["tenant_id", "id"],
                     true,
                 ),
@@ -639,7 +689,19 @@ fn http(
     headers: &[(&str, String)],
     body: Option<&[u8]>,
 ) -> HttpResponse {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    try_http(port, method, path, headers, body).unwrap()
+}
+
+/// [`http`], with the connection's failure returned: a schema generation's
+/// move resets a connection its listener had not accepted.
+fn try_http(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, String)],
+    body: Option<&[u8]>,
+) -> std::io::Result<HttpResponse> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
     let timeout = Duration::from_secs(120);
     stream.set_read_timeout(Some(timeout)).unwrap();
     stream.set_write_timeout(Some(timeout)).unwrap();
@@ -652,14 +714,14 @@ fn http(
         request.push_str(&format!("{name}: {value}\r\n"));
     }
     request.push_str("\r\n");
-    stream.write_all(request.as_bytes()).unwrap();
+    stream.write_all(request.as_bytes())?;
     if let Some(body) = body {
-        stream.write_all(body).unwrap();
+        stream.write_all(body)?;
     }
-    stream.flush().unwrap();
+    stream.flush()?;
 
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).unwrap();
+    stream.read_to_end(&mut raw)?;
     let split = raw
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -678,7 +740,7 @@ fn http(
     {
         body = dechunk(&body);
     }
-    HttpResponse { status, body }
+    Ok(HttpResponse { status, body })
 }
 
 fn dechunk(mut body: &[u8]) -> Vec<u8> {
@@ -828,6 +890,10 @@ impl Plan {
 }
 
 fn bootstrap_response(fixture: &Fixture, port: u16, grant: &str) -> HttpResponse {
+    try_bootstrap(fixture, port, grant).unwrap()
+}
+
+fn try_bootstrap(fixture: &Fixture, port: u16, grant: &str) -> std::io::Result<HttpResponse> {
     let document = serde_json::json!({
         "protocolVersion": 1,
         "requiredTables": fixture.relations(),
@@ -838,7 +904,7 @@ fn bootstrap_response(fixture: &Fixture, port: u16, grant: &str) -> HttpResponse
         "clientInstanceId": "tenants-live",
         "deviceId": "tenants-live-device",
     });
-    http(
+    try_http(
         port,
         "POST",
         "/v1/bootstrap",
@@ -944,6 +1010,8 @@ fn change_request(plan: &Plan, from: &str) -> change::ChangeRequest {
 struct Batch {
     /// Every text an inserted or updated row carried, in delivery order.
     texts: Vec<String>,
+    /// Every operation's table and kind, in delivery order.
+    operations: Vec<(String, i32)>,
     through: String,
     up_to_date: bool,
     /// The error the response carried instead of a batch.
@@ -969,6 +1037,9 @@ fn send(port: u16, request: &change::ChangeRequest) -> (u16, Batch) {
         match frame.body {
             Some(change_stream_frame::Body::TransactionFragment(fragment)) => {
                 for operation in fragment.operations {
+                    batch
+                        .operations
+                        .push((operation.table_id.clone(), operation.kind));
                     let columns = match operation.payload {
                         Some(Payload::Insert(full)) => full.columns,
                         Some(Payload::Update(patch)) => patch.changed_columns,
@@ -996,18 +1067,44 @@ fn send(port: u16, request: &change::ChangeRequest) -> (u16, Batch) {
 /// Polls `plan` from `from` until it is at the durable head, and returns every
 /// text delivered on the way and the cursor it ended at.
 fn drain(port: u16, plan: &Plan, from: &str) -> (Vec<String>, String) {
+    let batch = follow(port, plan, from, None)
+        .unwrap_or_else(|refusal| panic!("a poll was refused: {refusal:?}"));
+    (batch.texts, batch.through)
+}
+
+/// Polls `plan` from `from` until it is at the durable head, or until a batch
+/// carries `text` if there is one, and returns everything delivered on the way
+/// and the cursor it ended at, or the status and error code of a refusal.
+fn follow(port: u16, plan: &Plan, from: &str, text: Option<&str>) -> Result<Batch, (u16, i32)> {
     let deadline = Instant::now() + DELIVERY_TIMEOUT;
-    let mut cursor = from.to_owned();
-    let mut texts = Vec::new();
+    let mut followed = Batch {
+        through: from.to_owned(),
+        ..Batch::default()
+    };
     loop {
-        let (status, batch) = poll(port, plan, &cursor);
-        assert_eq!(status, 200, "a poll was refused: {batch:?}");
-        texts.extend(batch.texts);
-        cursor = batch.through;
-        if batch.up_to_date {
-            return (texts, cursor);
+        let (status, batch) = poll(port, plan, &followed.through);
+        if let Some(code) = batch.error {
+            return Err((status, code));
         }
-        assert!(Instant::now() < deadline, "the plan never reached the head");
+        assert_eq!(status, 200, "a poll was refused: {batch:?}");
+        followed.texts.extend(batch.texts);
+        followed.operations.extend(batch.operations);
+        followed.through = batch.through;
+        let done = match text {
+            None => batch.up_to_date,
+            Some(text) => followed.texts.iter().any(|delivered| delivered == text),
+        };
+        if done {
+            return Ok(followed);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the plan never reached {}",
+            text.unwrap_or("the head")
+        );
+        if batch.up_to_date {
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
@@ -1144,8 +1241,19 @@ fn accepted(response: &HttpResponse) -> bool {
 #[test]
 #[ignore = "requires TEST_DATABASE_URL"]
 fn each_tenant_is_built_on_its_first_request_and_holds_and_receives_only_its_rows() {
+    isolation(Keys::Primary);
+}
+
+/// The same deployment over tables keyed by a replica identity index.
+#[test]
+#[ignore = "requires TEST_DATABASE_URL"]
+fn each_tenant_of_tables_keyed_by_an_identity_index_holds_and_receives_only_its_rows() {
+    isolation(Keys::IdentityIndex);
+}
+
+fn isolation(keys: Keys) {
     let _exclusive = exclusive();
-    let fixture = Fixture::new("isolation");
+    let fixture = Fixture::keyed("isolation", keys);
     fixture.seed();
     // Any write past a tenant's cut is due its refresh.
     let serving = serve_with(
@@ -1670,7 +1778,9 @@ fn a_tenant_nothing_changed_for_since_its_cut_is_planned_with_nothing_to_catch_u
     let (changed, _) = bootstrap(&fixture, port, &fixture.tenant_grant(SMALL_TENANT, 1));
     assert_eq!(changed.artifact_id, first.artifact_id);
     assert!(!at_cut(&changed));
-    assert!(replay(port, &changed).contains(&"tenant-1-only retitled".to_owned()));
+    assert!(replay(port, &changed)
+        .texts
+        .contains(&"tenant-1-only retitled".to_owned()));
     wait_for(port, &unchanged, &live, "tenant-1-only retitled");
 
     // So is a shared table's change, by every tenant.
@@ -1686,7 +1796,9 @@ fn a_tenant_nothing_changed_for_since_its_cut_is_planned_with_nothing_to_catch_u
     let (shared, _) = bootstrap(&fixture, port, &fixture.tenant_grant(WARMED_TENANT, 1));
     assert_eq!(shared.artifact_id, fourth.artifact_id);
     assert!(!at_cut(&shared));
-    assert!(replay(port, &shared).contains(&"shared relabelled".to_owned()));
+    assert!(replay(port, &shared)
+        .texts
+        .contains(&"shared relabelled".to_owned()));
     serving.shutdown();
 
     // A restart keeps what the follower knew.
@@ -1740,7 +1852,9 @@ fn a_tenant_nothing_changed_for_since_its_cut_is_planned_with_nothing_to_catch_u
         !at_cut(&changed_restored),
         "tenant 4 changed before the restart"
     );
-    assert!(replay(port, &changed_restored).contains(&"tenant-4-only retitled".to_owned()));
+    assert!(replay(port, &changed_restored)
+        .texts
+        .contains(&"tenant-4-only retitled".to_owned()));
     let rebuilt = rebuild(port);
     serving.shutdown();
 
@@ -1769,13 +1883,13 @@ fn a_tenant_nothing_changed_for_since_its_cut_is_planned_with_nothing_to_catch_u
 
 /// Catches `plan` up from its artifact's cut to its activation, as a page
 /// does, refusing any answer but a batch, and returns every text delivered.
-fn replay(port: u16, plan: &Plan) -> Vec<String> {
+fn replay(port: u16, plan: &Plan) -> Batch {
     let deadline = Instant::now() + DELIVERY_TIMEOUT;
     let cursor_of = |token: &str| change::Cursor {
         token: token.as_bytes().to_vec(),
     };
     let mut cursor = plan.catch_up_from.clone();
-    let mut texts = Vec::new();
+    let mut replayed = Batch::default();
     while cursor != plan.activation_cursor {
         let mut request = change_request(plan, &cursor);
         request.through_cursor_inclusive = Some(cursor_of(&plan.activation_cursor));
@@ -1787,14 +1901,16 @@ fn replay(port: u16, plan: &Plan) -> Vec<String> {
             status == 200 && batch.error.is_none(),
             "the catch-up was refused with {status}: {batch:?}"
         );
-        texts.extend(batch.texts);
+        replayed.texts.extend(batch.texts);
+        replayed.operations.extend(batch.operations);
         cursor = batch.through;
         assert!(
             Instant::now() < deadline,
             "the plan never reached its activation"
         );
     }
-    texts
+    replayed.through = cursor;
+    replayed
 }
 
 /// The log is trimmed behind every tenant: a tenant's cut keeps what a plan
@@ -1843,7 +1959,7 @@ fn the_log_is_trimmed_behind_each_tenant_s_cut_and_each_plan_held_from_one() {
         1
     );
     let after_cut = "tenant-4-only after its cut".to_owned();
-    assert!(replay(port, &plan).contains(&after_cut));
+    assert!(replay(port, &plan).texts.contains(&after_cut));
 
     // Evicted, the tenant no longer holds the log; the plan from its cut does.
     let evicted = tenant_order(port, &fixture.order(TenantAction::Evict, WARMED_TENANT));
@@ -1855,7 +1971,7 @@ fn the_log_is_trimmed_behind_each_tenant_s_cut_and_each_plan_held_from_one() {
         floor <= cut_bound + 1,
         "the log was trimmed to {floor}, past a held plan's start at or before {cut_bound}"
     );
-    assert!(replay(port, &plan).contains(&after_cut));
+    assert!(replay(port, &plan).texts.contains(&after_cut));
 
     serving.shutdown();
 }
@@ -2094,17 +2210,16 @@ fn a_plan_the_cache_dropped_is_rebuilt_from_its_token_for_its_tenant() {
 }
 
 /// The sequential scans PostgreSQL counts for `table`, and the rows plain
-/// index scans fetched through its indexes.
-fn scans(fixture: &Fixture, table: &str) -> (i64, i64) {
+/// index scans fetched through `index`.
+fn scans(fixture: &Fixture, table: &str, index: &str) -> (i64, i64) {
     let row = fixture
         .client()
         .query_one(
-            "SELECT t.seq_scan, coalesce(sum(i.idx_tup_fetch), 0)::int8
+            "SELECT t.seq_scan, i.idx_tup_fetch
                FROM pg_stat_user_tables t
                JOIN pg_stat_user_indexes i USING (relid)
-              WHERE t.relname = $1
-              GROUP BY t.seq_scan",
-            &[&table],
+              WHERE t.relname = $1 AND i.indexrelname = $2",
+            &[&table, &index],
         )
         .unwrap();
     (row.get(0), row.get(1))
@@ -2112,13 +2227,24 @@ fn scans(fixture: &Fixture, table: &str) -> (i64, i64) {
 
 /// A tenant whose rows are spread through a table in an order its key does
 /// not follow is one PostgreSQL would read with a scan and a sort; its build
-/// walks the primary-key index instead.
+/// walks the key's index instead.
 #[test]
 #[ignore = "requires TEST_DATABASE_URL"]
 fn a_tenant_s_build_walks_its_key_range_where_postgres_would_scan_and_sort() {
+    key_range(Keys::Primary);
+}
+
+/// The same walk through a replica identity index.
+#[test]
+#[ignore = "requires TEST_DATABASE_URL"]
+fn a_tenant_s_build_walks_the_identity_index_where_postgres_would_scan_and_sort() {
+    key_range(Keys::IdentityIndex);
+}
+
+fn key_range(keys: Keys) {
     const ROWS: i64 = 3000;
     let _exclusive = exclusive();
-    let fixture = Fixture::new("keyindex");
+    let fixture = Fixture::keyed("keyindex", keys);
     fixture.seed();
     let tasks = fixture.table("tasks");
     fixture.execute(&format!(
@@ -2147,25 +2273,29 @@ fn a_tenant_s_build_walks_its_key_range_where_postgres_would_scan_and_sort() {
         planned.contains("Sort"),
         "PostgreSQL would walk the index anyway:\n{planned}"
     );
+    let index = match keys {
+        Keys::Primary => format!("{tasks}_pkey"),
+        Keys::IdentityIndex => format!("{tasks}_key"),
+    };
     let serving = serve(&fixture);
     let port = serving.port;
 
-    let (scanned, fetched) = scans(&fixture, &tasks);
+    let (scanned, fetched) = scans(&fixture, &tasks, &index);
     let (plan, _) = bootstrap(&fixture, port, &fixture.tenant_grant(CROWDED_TENANT, 1));
     assert_only_tenant(port, &plan, Some(CROWDED_TENANT));
     assert!(holds(&artifact_bytes(port, &plan), &marker(CROWDED_TENANT)));
     // A backend reports its counts once it has been idle for a while.
     let deadline = Instant::now() + Duration::from_secs(30);
     let counts = loop {
-        let counts = scans(&fixture, &tasks);
+        let counts = scans(&fixture, &tasks, &index);
         if counts.1 >= fetched + ROWS || Instant::now() > deadline {
             break counts;
         }
         std::thread::sleep(Duration::from_millis(200));
     };
     assert!(
-        counts.1 >= fetched + ROWS,
-        "the build fetched {} rows through the key index",
+        (fetched + ROWS..fetched + 2 * ROWS).contains(&counts.1),
+        "the build fetched {} rows through {index}, not its tenant's {ROWS}",
         counts.1 - fetched
     );
     assert_eq!(counts.0, scanned, "the build scanned the table");
@@ -2247,9 +2377,20 @@ fn aged_warm_orders_hold_back_a_waiting_request_by_one_start_at_most() {
 #[test]
 #[ignore = "requires TEST_DATABASE_URL"]
 fn a_tenant_whose_rows_move_during_its_builds_is_built_again_up_to_a_bound() {
+    moving_builds(Keys::Primary);
+}
+
+/// The same bound over tables keyed by a replica identity index.
+#[test]
+#[ignore = "requires TEST_DATABASE_URL"]
+fn a_tenant_keyed_by_an_identity_index_whose_rows_move_during_its_builds_is_built_again() {
+    moving_builds(Keys::IdentityIndex);
+}
+
+fn moving_builds(keys: Keys) {
     const MOVING_TENANT: i64 = 7;
     let _exclusive = exclusive();
-    let fixture = Fixture::new("movebuild");
+    let fixture = Fixture::keyed("movebuild", keys);
     fixture.seed();
     let tasks = fixture.table("tasks");
     fixture.execute(&format!(
@@ -2328,6 +2469,397 @@ fn a_tenant_whose_rows_move_during_its_builds_is_built_again_up_to_a_bound() {
             .iter()
             .any(|line| line.contains("tenant build started")),
         "a tenant that gave up was built before it was asked for again: {lines:#?}"
+    );
+
+    serving.shutdown();
+}
+
+/// What one tenant's page holds of `projects`: its plan and artifact, the
+/// cursor it read to, the rows it counts, and every text it was sent since its
+/// plan.
+struct Page {
+    tenant: i64,
+    plan: Plan,
+    /// The table id of `projects` in the plan.
+    projects: String,
+    bytes: Vec<u8>,
+    cursor: String,
+    rows: u64,
+    texts: Vec<String>,
+}
+
+impl Page {
+    /// Bootstraps `tenant`, replays its catch-up and follows it to the head,
+    /// again from a new plan while a move refuses the one it follows.
+    fn open(fixture: &Fixture, port: u16, tenant: i64) -> Self {
+        let grant = fixture.tenant_grant(tenant, 1);
+        let relation = fixture.relation("projects");
+        loop {
+            let (plan, _) = bootstrap(fixture, port, &grant);
+            let replayed = replay(port, &plan);
+            let mut page = Self {
+                tenant,
+                projects: plan.table(&relation).table_id.clone(),
+                rows: plan.rows(&relation),
+                bytes: artifact_bytes(port, &plan),
+                cursor: plan.activation_cursor.clone(),
+                plan,
+                texts: Vec::new(),
+            };
+            page.fold(replayed);
+            match follow(port, &page.plan, &page.cursor.clone(), None) {
+                Ok(followed) => {
+                    page.fold(followed);
+                    return page;
+                }
+                Err((409, code)) if code == StreamErrorCode::PartitionMoved as i32 => {}
+                Err(refusal) => panic!("tenant {tenant}'s new plan was refused: {refusal:?}"),
+            }
+        }
+    }
+
+    /// Applies what one response delivered to the row count of `projects`.
+    fn fold(&mut self, batch: Batch) {
+        for (table, kind) in &batch.operations {
+            if *table != self.projects {
+                continue;
+            }
+            match OperationKind::try_from(*kind).unwrap() {
+                OperationKind::InsertFullRow => self.rows += 1,
+                OperationKind::DeleteByKey => {
+                    self.rows = self
+                        .rows
+                        .checked_sub(1)
+                        .expect("a delete of a row it holds");
+                }
+                OperationKind::TruncateAuthorizedTable => self.rows = 0,
+                _ => {}
+            }
+        }
+        self.texts.extend(batch.texts);
+        self.cursor = batch.through;
+    }
+
+    /// Asserts the page holds exactly `tenant`'s rows of `projects` in
+    /// PostgreSQL, no other tenant's marker, and `text` once if it is given.
+    fn assert_matches(&self, fixture: &Fixture, port: u16, text: Option<&str>, event: &str) {
+        let tenant = self.tenant;
+        let rows: i64 = fixture
+            .client()
+            .query_one(
+                &format!(
+                    "SELECT count(*) FROM {} WHERE tenant_id = $1",
+                    fixture.table("projects")
+                ),
+                &[&tenant],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            self.rows, rows as u64,
+            "{event}: tenant {tenant}'s page counts {} projects, PostgreSQL {rows}",
+            self.rows
+        );
+        assert_only_tenant(port, &self.plan, Some(tenant));
+        for other in [SMALL_TENANT, OTHER_TENANT] {
+            if other != tenant {
+                assert!(
+                    !self
+                        .texts
+                        .iter()
+                        .any(|delivered| delivered.contains(&marker(other))),
+                    "{event}: tenant {tenant} was sent tenant {other}'s row: {:?}",
+                    self.texts
+                );
+            }
+        }
+        if let Some(text) = text {
+            let delivered = self
+                .texts
+                .iter()
+                .filter(|delivered| *delivered == text)
+                .count();
+            assert_eq!(
+                usize::from(holds(&self.bytes, text)) + delivered,
+                1,
+                "{event}: tenant {tenant} holds {text} in its artifact or was sent it once"
+            );
+        }
+    }
+}
+
+/// Every write a table keyed by a replica identity index can take reaches
+/// its tenant's working set once and no other tenant's. Each one commits while
+/// a build of tenant 1 waits for its cut, and tenant 2 follows the change
+/// stream throughout. `projects` is keyed by `(tenant_id, id)` beside its
+/// primary key `id`, a text whose long values are stored out of line.
+#[test]
+#[ignore = "requires TEST_DATABASE_URL"]
+fn a_table_keyed_by_an_identity_index_routes_every_write_to_its_tenants_alone() {
+    struct Write {
+        name: &'static str,
+        sql: &'static str,
+        moves: bool,
+        /// A text the write leaves in one tenant's working set.
+        text: Option<(i64, &'static str)>,
+    }
+    let writes = [
+        Write {
+            name: "an insert",
+            sql: "INSERT INTO {projects} VALUES (1, 'p1-new', 'tenant-1-only inserted')",
+            moves: false,
+            text: Some((SMALL_TENANT, "tenant-1-only inserted")),
+        },
+        Write {
+            name: "an update that leaves the key alone",
+            sql: "UPDATE {projects} SET name = 'tenant-1-only updated' WHERE id = 'p1-new'",
+            moves: false,
+            text: Some((SMALL_TENANT, "tenant-1-only updated")),
+        },
+        Write {
+            name: "an update beside a key stored out of line",
+            sql: "UPDATE {projects} SET name = 'tenant-1-only long updated'
+                   WHERE id = repeat('k', 2500)",
+            moves: false,
+            text: Some((SMALL_TENANT, "tenant-1-only long updated")),
+        },
+        Write {
+            name: "a change of id",
+            sql: "UPDATE {projects} SET id = 'p1-renamed', name = 'tenant-1-only id changed'
+                   WHERE id = 'p1-new'",
+            moves: false,
+            text: Some((SMALL_TENANT, "tenant-1-only id changed")),
+        },
+        Write {
+            name: "a change of an id stored out of line",
+            sql: "UPDATE {projects} SET id = repeat('m', 2500), name = 'tenant-1-only long renamed'
+                   WHERE id = repeat('k', 2500)",
+            moves: false,
+            text: Some((SMALL_TENANT, "tenant-1-only long renamed")),
+        },
+        Write {
+            name: "an upsert of the tenant's own row",
+            sql: "INSERT INTO {projects} VALUES (1, 'p1-1', 'tenant-1-only upserted')
+                  ON CONFLICT (id) DO UPDATE SET name = excluded.name",
+            moves: false,
+            text: Some((SMALL_TENANT, "tenant-1-only upserted")),
+        },
+        Write {
+            name: "an upsert in another tenant's name",
+            sql: "INSERT INTO {projects} VALUES (2, 'p1-1', 'tenant-1-only claimed')
+                  ON CONFLICT (id) DO UPDATE SET name = excluded.name",
+            moves: false,
+            text: Some((SMALL_TENANT, "tenant-1-only claimed")),
+        },
+        Write {
+            name: "a delete",
+            sql: "DELETE FROM {projects} WHERE id = 'p1-renamed'",
+            moves: false,
+            text: None,
+        },
+        Write {
+            name: "a delete of a key stored out of line",
+            sql: "DELETE FROM {projects} WHERE id = repeat('m', 2500)",
+            moves: false,
+            text: None,
+        },
+        Write {
+            name: "a move of tenant",
+            sql: "UPDATE {projects} SET tenant_id = 2, name = 'tenant-2-only moved'
+                   WHERE id = 'p1-2'",
+            moves: true,
+            text: Some((OTHER_TENANT, "tenant-2-only moved")),
+        },
+        Write {
+            name: "a move of tenant and id",
+            sql: "UPDATE {projects} SET tenant_id = 1, id = 'p1-back',
+                         name = 'tenant-1-only moved back'
+                   WHERE id = 'p1-2'",
+            moves: true,
+            text: Some((SMALL_TENANT, "tenant-1-only moved back")),
+        },
+        Write {
+            name: "a move of two rows",
+            sql: "UPDATE {projects} SET tenant_id = 2,
+                         name = replace(name, 'tenant-1-only', 'tenant-2-only')
+                   WHERE tenant_id = 1 AND id IN ('p1-1', 'p1-back')",
+            moves: true,
+            text: Some((OTHER_TENANT, "tenant-2-only moved back")),
+        },
+        Write {
+            name: "a move through an upsert",
+            sql: "INSERT INTO {projects} VALUES (1, 'p1-1', 'tenant-1-only upsert moved')
+                  ON CONFLICT (id) DO UPDATE SET tenant_id = excluded.tenant_id,
+                                                 name = excluded.name",
+            moves: true,
+            text: Some((SMALL_TENANT, "tenant-1-only upsert moved")),
+        },
+        Write {
+            name: "a truncate",
+            sql: "TRUNCATE {projects}",
+            moves: false,
+            text: None,
+        },
+    ];
+
+    let _exclusive = exclusive();
+    let fixture = Fixture::keyed("routing", Keys::IdentityIndex);
+    fixture.seed();
+    let projects = fixture.table("projects");
+    fixture.execute(&format!(
+        "INSERT INTO {projects} VALUES (1, repeat('k', 2500), 'tenant-1-only long')"
+    ));
+    let stored_out_of_line: bool = fixture
+        .client()
+        .query_one(
+            &format!(
+                // Over the heap: an index-only scan reads the index's own copy.
+                "SELECT bool_or(pg_column_toast_chunk_id(id) IS NOT NULL) FROM {projects}"
+            ),
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert!(
+        stored_out_of_line,
+        "the long id is stored in the TOAST table"
+    );
+    let serving = serve(&fixture);
+    let port = serving.port;
+    let small_built =
+        || serving.logged(&["tenant build started", &format!("tenant={SMALL_TENANT} ")]);
+
+    let mut other = Page::open(&fixture, port, OTHER_TENANT);
+    other.assert_matches(&fixture, port, None, "the start");
+    for (number, write) in writes.iter().enumerate() {
+        let event = write.name;
+        let evicted = tenant_order(port, &fixture.order(TenantAction::Evict, SMALL_TENANT));
+        assert_eq!(evicted.status, 200, "{}", evicted.text());
+        let builds = small_built();
+        let mut held = hold_builds(&fixture);
+        let barrier = format!("barrier {number}");
+        let small = std::thread::scope(|scope| {
+            let small = scope.spawn(|| Page::open(&fixture, port, SMALL_TENANT));
+            let deadline = Instant::now() + DELIVERY_TIMEOUT;
+            while small_built() == builds {
+                assert!(Instant::now() < deadline, "{event}: tenant 1 was not built");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // A write that waits on the build's own locks commits after its
+            // cut instead.
+            let written = scope.spawn(|| {
+                fixture.execute(&write.sql.replace("{projects}", &projects));
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !written.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            held.batch_execute("COMMIT").unwrap();
+            written.join().unwrap();
+            fixture.execute(&format!(
+                "INSERT INTO {} VALUES ({}, '{barrier}')",
+                fixture.table("priorities"),
+                1000 + number
+            ));
+            small.join().unwrap()
+        });
+        let text = |tenant| {
+            write
+                .text
+                .filter(|(of, _)| *of == tenant)
+                .map(|(_, text)| text)
+        };
+        small.assert_matches(&fixture, port, text(SMALL_TENANT), event);
+
+        match follow(port, &other.plan, &other.cursor.clone(), Some(&barrier)) {
+            Ok(followed) => {
+                assert!(!write.moves, "{event}: tenant 2 was not stopped");
+                other.fold(followed);
+            }
+            Err((status, code)) => {
+                assert!(write.moves, "{event}: tenant 2 was refused with {code}");
+                assert_eq!(
+                    (status, code),
+                    (409, StreamErrorCode::PartitionMoved as i32)
+                );
+                other = Page::open(&fixture, port, OTHER_TENANT);
+            }
+        }
+        other.assert_matches(&fixture, port, text(OTHER_TENANT), event);
+    }
+
+    // With its index dropped, the table logs no key: PostgreSQL refuses its
+    // updates and deletes, and the relation of its next insert stops change
+    // capture before the insert reaches a tenant.
+    let small = Page::open(&fixture, port, SMALL_TENANT);
+    fixture.execute(&format!("DROP INDEX {projects}_key"));
+    for refused in [
+        format!("UPDATE {projects} SET name = 'tenant-2-only unkeyed' WHERE tenant_id = 2"),
+        format!("DELETE FROM {projects} WHERE tenant_id = 2"),
+    ] {
+        let error = fixture.client().batch_execute(&refused).unwrap_err();
+        assert!(
+            error
+                .as_db_error()
+                .is_some_and(|error| error.message().contains("replica identity")),
+            "{refused}: {error:?}"
+        );
+    }
+    fixture.execute(&format!(
+        "INSERT INTO {projects} VALUES (1, 'p1-unkeyed', 'tenant-1-only unkeyed')"
+    ));
+    let deadline = Instant::now() + DELIVERY_TIMEOUT;
+    while serving.logged(&["CDC runtime stopped"]) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "change capture went on without a key: {:#?}",
+            serving.tenant_lines()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    for page in [&small, &other] {
+        let Ok(response) = try_http(
+            port,
+            "POST",
+            "/v1/changes",
+            &[("content-type", CHANGE_CONTENT_TYPE.to_owned())],
+            Some(
+                change_request(&page.plan, &page.cursor)
+                    .encode_to_vec()
+                    .as_slice(),
+            ),
+        ) else {
+            continue;
+        };
+        assert!(
+            !holds(&response.body, "tenant-1-only unkeyed"),
+            "tenant {} was sent a row of the unkeyed table",
+            page.tenant
+        );
+    }
+
+    // Keyed again, the source serves its next schema generation, which holds
+    // the row.
+    fixture.execute(&format!(
+        "CREATE UNIQUE INDEX {projects}_key ON {projects} (tenant_id, id);
+         ALTER TABLE {projects} REPLICA IDENTITY USING INDEX {projects}_key;"
+    ));
+    let grant = fixture.tenant_grant(SMALL_TENANT, 1);
+    let deadline = Instant::now() + PREPARATION_TIMEOUT;
+    while try_bootstrap(&fixture, port, &grant).map_or(true, |response| response.status != 200) {
+        assert!(
+            Instant::now() < deadline,
+            "the next schema generation never served"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let small = Page::open(&fixture, port, SMALL_TENANT);
+    assert_ne!(small.projects, other.projects, "a new generation's table");
+    small.assert_matches(
+        &fixture,
+        port,
+        Some("tenant-1-only unkeyed"),
+        "the next generation",
     );
 
     serving.shutdown();

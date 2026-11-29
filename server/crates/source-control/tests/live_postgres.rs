@@ -500,3 +500,103 @@ fn inspects_several_tables_each_with_its_own_catalog_facts() {
         )
         .expect("remove inspection fixture");
 }
+
+/// A table whose replica identity is an index is keyed by that index's key
+/// columns, in the index's order, whatever its primary key; columns an index
+/// only includes are no part of a key; and once the index is dropped the
+/// table has no key and is refused.
+#[test]
+#[ignore = "requires TEST_DATABASE_URL and a disposable PostgreSQL database"]
+fn keys_a_table_whose_replica_identity_is_an_index_by_that_index() {
+    let database_url = env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must be set");
+    let mut client = Client::connect(&database_url, NoTls).expect("connect to test PostgreSQL");
+    client
+        .batch_execute(
+            "DROP PUBLICATION IF EXISTS calque_identity_index_test;
+             DROP TABLE IF EXISTS public.calque_identity_keys;
+             CREATE TABLE public.calque_identity_keys (
+               id int8 NOT NULL,
+               note text NOT NULL,
+               tenant_id int8 NOT NULL,
+               extra int4 NOT NULL,
+               PRIMARY KEY (id) INCLUDE (extra)
+             );
+             CREATE UNIQUE INDEX calque_identity_keys_by_tenant
+               ON public.calque_identity_keys (tenant_id, id) INCLUDE (extra);
+             CREATE PUBLICATION calque_identity_index_test
+               FOR TABLE public.calque_identity_keys;",
+        )
+        .expect("create identity-index fixture");
+    let tables = BTreeSet::from([QualifiedTable {
+        schema: "public".to_owned(),
+        table: "calque_identity_keys".to_owned(),
+    }]);
+    let inspect = |client: &mut Client| {
+        let snapshot = inspect_source(client, "calque_identity_index_test", &tables)
+            .expect("inspect identity-index source");
+        let key: Vec<_> = snapshot.tables[0]
+            .columns
+            .iter()
+            .map(|column| (column.name.clone(), column.primary_key_ordinal))
+            .collect();
+        let report = validate_enrollment(
+            &snapshot,
+            &EnrollmentRequirements {
+                expected_identity: snapshot.identity.clone(),
+                publication_name: "calque_identity_index_test".to_owned(),
+                tables: tables.clone(),
+                pgoutput_profile: source_control::PgoutputLaunchProfile::V1,
+            },
+        );
+        let codes: Vec<_> = report
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.code.clone())
+            .collect();
+        (snapshot.tables[0].replica_identity, key, codes)
+    };
+    let keyed = |ordinals: [Option<u32>; 4]| -> Vec<(String, Option<u32>)> {
+        ["id", "note", "tenant_id", "extra"]
+            .into_iter()
+            .map(str::to_owned)
+            .zip(ordinals)
+            .collect()
+    };
+
+    assert_eq!(
+        inspect(&mut client),
+        ('d', keyed([Some(1), None, None, None]), Vec::new()),
+        "a primary key's included column is no part of the key"
+    );
+
+    client
+        .batch_execute(
+            "ALTER TABLE public.calque_identity_keys
+               REPLICA IDENTITY USING INDEX calque_identity_keys_by_tenant",
+        )
+        .expect("key the table by its tenant index");
+    assert_eq!(
+        inspect(&mut client),
+        ('i', keyed([Some(2), None, Some(1), None]), Vec::new())
+    );
+
+    client
+        .batch_execute("DROP INDEX public.calque_identity_keys_by_tenant")
+        .expect("drop the identity index");
+    assert_eq!(
+        inspect(&mut client),
+        (
+            'i',
+            keyed([None; 4]),
+            vec!["REPLICA_IDENTITY_INDEX_UNUSABLE".to_owned()]
+        ),
+        "the primary key is not consulted in the index's place"
+    );
+
+    client
+        .batch_execute(
+            "DROP PUBLICATION calque_identity_index_test;
+             DROP TABLE public.calque_identity_keys;",
+        )
+        .expect("remove identity-index fixture");
+}

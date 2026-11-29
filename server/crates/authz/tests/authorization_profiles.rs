@@ -109,9 +109,9 @@ fn policy_and_scope_hashes_are_order_independent_and_domain_separated() {
     assert_ne!(scope.scope_hash(), next.scope().scope_hash());
 }
 
-/// A policy compiles for exactly what enrollment admits: a primary key, and
-/// replica identity DEFAULT (the primary key) or FULL. NOTHING, USING INDEX
-/// and a table without a primary key fail closed.
+/// A policy compiles for exactly what enrollment admits: a key, and replica
+/// identity DEFAULT, FULL or USING INDEX. NOTHING and a table without a key
+/// fail closed.
 #[test]
 fn replica_identity_and_primary_key_follow_the_enrollment_rule() {
     for identity in ['d', 'f', 'n', 'i'] {
@@ -125,7 +125,7 @@ fn replica_identity_and_primary_key_follow_the_enrollment_rule() {
             }
             let compiled = AuthorizationPolicy::compile(source_wide(all_columns()), &[table]);
             let case = format!("replica identity {identity:?}, primary key {has_primary_key}");
-            if has_primary_key && matches!(identity, 'd' | 'f') {
+            if has_primary_key && matches!(identity, 'd' | 'f' | 'i') {
                 assert!(compiled.is_ok(), "{case}: {:?}", compiled.err());
             } else {
                 assert!(

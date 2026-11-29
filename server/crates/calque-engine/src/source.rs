@@ -2207,11 +2207,18 @@ fn select_publication_columns(
                     END,
                     ARRAY(SELECT attribute.attname::text
                             FROM pg_catalog.pg_index AS index
+                           CROSS JOIN LATERAL unnest(index.indkey)
+                                 WITH ORDINALITY AS key(attnum, ordinality)
                             JOIN pg_catalog.pg_attribute AS attribute
                               ON attribute.attrelid = index.indrelid
-                             AND attribute.attnum = ANY(index.indkey)
-                           WHERE index.indrelid = class.oid AND index.indisprimary
-                           ORDER BY attribute.attnum)
+                             AND attribute.attnum = key.attnum
+                           WHERE index.indrelid = class.oid
+                             AND key.ordinality <= index.indnkeyatts
+                             AND CASE WHEN class.relreplident = 'i'
+                                      THEN index.indisreplident
+                                      ELSE index.indisprimary
+                                 END
+                           ORDER BY key.ordinality)
                FROM pg_catalog.pg_class AS class
                JOIN pg_catalog.pg_namespace AS namespace
                  ON namespace.oid = class.relnamespace
@@ -2638,7 +2645,7 @@ pub enum LocalSourceError {
     },
     #[error("the manifest selects column {column} of {table}, which has no such column.")]
     SelectedColumnMissing { table: String, column: String },
-    #[error("the manifest leaves out column {column} of {table}, which is in its primary key, and Calque identifies every row by its key; add {column} to the collection's columns.")]
+    #[error("the manifest leaves out column {column} of {table}, which is in its key, and Calque identifies every row by its key; add {column} to the collection's columns.")]
     SelectedColumnsOmitKey { table: String, column: String },
     #[error("the manifest selects some columns of {table}, whose replica identity is FULL, and PostgreSQL refuses UPDATE and DELETE on such a table under any column list; select every column of {table}, or run ALTER TABLE {table} REPLICA IDENTITY DEFAULT so that publication {publication} can list only the selected ones.")]
     SelectedColumnsUnderFullIdentity { publication: String, table: String },
@@ -4538,9 +4545,10 @@ mod tests {
     /// order, so a column added later is never published and needs no
     /// restart. A selection that differs from the published list alters it
     /// and moves the source to its next schema generation. One
-    /// that names a column the table lacks, leaves out a primary-key column,
-    /// or leaves out a column of a REPLICA IDENTITY FULL table is refused
-    /// before anything is created.
+    /// that names a column the table lacks, leaves out a column of its key,
+    /// the primary key's or the replica identity index's (never a column the
+    /// index only includes), or leaves out a column of a REPLICA IDENTITY
+    /// FULL table is refused before anything is created.
     #[test]
     #[ignore = "requires CALQUE_SOURCE_DATABASE_URL or TEST_DATABASE_URL"]
     fn selected_columns_become_the_publication_column_list() {
@@ -4626,6 +4634,30 @@ mod tests {
             ),
         }
         assert!(!fixture.publication_exists());
+
+        let index = format!("{}_by_value", table.table);
+        fixture
+            .source
+            .batch_execute(&format!(
+                "CREATE UNIQUE INDEX {index} ON {relation} (value, id) INCLUDE (secret);
+                 ALTER TABLE {relation} REPLICA IDENTITY USING INDEX {index}"
+            ))
+            .unwrap();
+        match start(&fixture, None, &["later"]) {
+            Err(LocalSourceError::SelectedColumnsOmitKey { column, .. }) => {
+                assert_eq!(column, "value", "the index's first key column");
+            }
+            other => panic!(
+                "a selection without the identity index's columns was not refused: {:?}",
+                other.err()
+            ),
+        }
+        assert!(!fixture.publication_exists());
+        start(&fixture, None, &["value", "id"]).unwrap_or_else(|error| {
+            panic!("a selection without the index's included column was refused: {error:?}")
+        });
+        assert_eq!(published(&mut fixture), ["id", "value"]);
+        destroy_local_source(&fixture.database_url, &fixture.state).unwrap();
 
         fixture
             .source

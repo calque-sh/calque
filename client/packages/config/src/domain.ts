@@ -107,8 +107,9 @@ export interface CollectionDefinition {
    */
   readonly columns: readonly ColumnDefinition[];
   /**
-   * The table's primary key columns, in key order. `calque serve` refuses to
-   * start when the table's primary key differs.
+   * The columns PostgreSQL keys the table by, in key order: its replica
+   * identity index's when it has one, its primary key's otherwise. `calque
+   * serve` refuses to start when they differ.
    */
   readonly primaryKey: readonly string[];
   /** The scope the collection's rows are served under. */

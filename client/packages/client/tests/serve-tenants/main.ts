@@ -358,6 +358,11 @@ function failClosed(error: unknown): void {
   statusElement.textContent = pageState;
 }
 
+/** Repaints after any change to either query's rows, a rebuild's included. */
+function render(): void {
+  renderQueue = renderQueue.then(() => refresh()).catch(failClosed);
+}
+
 function onStatus(): void {
   const status = client.status;
   statuses.push({
@@ -368,8 +373,8 @@ function onStatus(): void {
   if (status.state === "ready" && tasks === undefined) {
     tasks = client.db.tasks.query().orderBy("id").subscribe();
     priorities = client.db.priorities.query().orderBy("id").subscribe();
-    tasks.subscribe(() => undefined);
-    priorities.subscribe(() => undefined);
+    tasks.subscribe(render);
+    priorities.subscribe(render);
     renderQueue = renderQueue
       .then(async () => {
         await refresh();
@@ -383,8 +388,6 @@ function onStatus(): void {
 
 client.subscribePublications((publication) => {
   cursor = publication.cursor;
-  if (publication.changedCollections.length === 0) return;
-  renderQueue = renderQueue.then(() => refresh()).catch(failClosed);
 });
 
 globalThis.addEventListener("pagehide", () => {

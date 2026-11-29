@@ -107,8 +107,8 @@ impl DevCommand {
     }
 }
 
-/// The scope partitioned by `column`: each table whose primary key leads
-/// with it holds tenants' rows, and every other table is shared.
+/// The scope partitioned by `column`: each table whose key leads with it
+/// holds tenants' rows, and every other table is shared.
 fn partitioned_by(
     prepared: PreparedLocalSource,
     column: &str,
@@ -117,15 +117,14 @@ fn partitioned_by(
     for table in prepared.registry.tables() {
         // A column the manifest leaves out is not served, so it cannot tell
         // a tenant's rows apart: the table would be served whole to every
-        // tenant. The primary key is always served, so such a column does
-        // not lead it.
+        // tenant.
         if table
             .inspection
             .unlisted_columns
             .iter()
             .any(|candidate| candidate.name == column)
         {
-            return Err(DevError::TenantColumnNotLeading {
+            return Err(DevError::TenantColumnNotServed {
                 table: table.inspection.table.display_name(),
                 column: column.to_owned(),
             });
@@ -137,19 +136,29 @@ fn partitioned_by(
         else {
             continue;
         };
-        let leading = columns
+        let mut key = columns
             .iter()
             .filter_map(|candidate| {
                 candidate
                     .primary_key_ordinal
-                    .map(|ordinal| (ordinal, candidate.name.as_str()))
+                    .map(|ordinal| (ordinal, candidate.name.clone()))
             })
-            .min()
-            .map(|(_, name)| name);
-        if leading != Some(column) {
+            .collect::<Vec<_>>();
+        key.sort();
+        let key = key.into_iter().map(|(_, name)| name).collect::<Vec<_>>();
+        if key.first().map(String::as_str) != Some(column) {
+            let relation = &table.inspection.table;
             return Err(DevError::TenantColumnNotLeading {
-                table: table.inspection.table.display_name(),
+                table: relation.display_name(),
                 column: column.to_owned(),
+                statements: crate::init::tenant_key_statements(
+                    &relation.schema,
+                    &relation.table,
+                    column,
+                    &key,
+                    columns[index].nullable,
+                ),
+                key: key.join(", "),
             });
         }
         partitioned.insert(table.table_id.clone(), table.column_ids[index]);
@@ -1076,8 +1085,15 @@ pub enum DevError {
     },
     #[error("at most 16 --allow-origin values are allowed")]
     TooManyOrigins,
-    #[error("table {table} has a {column} column, but its primary key does not lead with it; a tenant's table leads its primary key with the tenant column, so make {column} the key's first column, or rename the column if every tenant shares the table")]
-    TenantColumnNotLeading { table: String, column: String },
+    #[error("table {table} has a {column} column, but its key is {key}; a tenant's table leads its key with the tenant column. Key it by an index that does: {statements} Or rename the column if every tenant shares the table")]
+    TenantColumnNotLeading {
+        table: String,
+        column: String,
+        key: String,
+        statements: String,
+    },
+    #[error("table {table} has a {column} column, but the manifest leaves it out, so it cannot tell a tenant's rows apart; add {column} to the collection's columns, or rename the column if every tenant shares the table")]
+    TenantColumnNotServed { table: String, column: String },
     #[error("no table dev serves has a {column} column, so every table would be shared and none would hold a tenant's rows")]
     NoTenantTable { column: String },
     #[error("--tenant {tenant} is not a value of {column}: pass an integer, or a UUID when {column} is a uuid")]

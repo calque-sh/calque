@@ -334,8 +334,8 @@ pub struct DevCommand {
     #[command(flatten)]
     pub recut: RecutOptions,
     /// Partitions the scope by this column, as `calque init --tenant-column`
-    /// does: each table whose primary key leads with it holds tenants' rows,
-    /// and every other table is shared. The shared bearer reads the tenant
+    /// does: each table whose key leads with it holds tenants' rows, and
+    /// every other table is shared. The shared bearer reads the tenant
     /// `--tenant` names.
     #[arg(long, value_name = "COLUMN", requires = "tenant")]
     pub tenant_column: Option<String>,
@@ -504,9 +504,9 @@ pub struct InitCommand {
     /// Identifier of the generated scope.
     #[arg(long, value_name = "ID", default_value = "all")]
     pub scope_id: String,
-    /// Give each grant one tenant's rows: a table whose primary key leads
-    /// with this column holds tenants' rows, and a table without it is shared
-    /// by every tenant.
+    /// Give each grant one tenant's rows: a table whose key leads with this
+    /// column holds tenants' rows, and a table without it is shared by every
+    /// tenant.
     #[arg(long, value_name = "COLUMN")]
     pub tenant_column: Option<String>,
     /// The grant attribute that holds a grant's tenant. Defaults to the

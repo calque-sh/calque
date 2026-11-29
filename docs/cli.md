@@ -60,11 +60,13 @@ Calque's role owns it, and prints `Kept the publication ..., which another
 role owns.` otherwise.
 
 `--tenant-column tenant_id` writes a partitioned scope instead, which gives each
-grant one tenant's rows. A table whose primary key leads with `tenant_id` holds
+grant one tenant's rows. A table whose key leads with `tenant_id` holds
 tenants' rows, and a table without that column is shared whole by every tenant.
-`init` refuses a table that has the column anywhere but first in its key, a
-tenant column that is not `int2`, `int4`, `int8` or `uuid`, and tenant columns
-of different types. The grant attribute that carries a grant's tenant is the
+`init` refuses a table that has the column anywhere but first in its key, and
+prints the statements that key it by a unique index leading with the column
+instead (see [Keying a table by an index](postgresql.md#keying-a-table-by-an-index)).
+It also refuses a tenant column that is not `int2`, `int4`, `int8` or `uuid`,
+and tenant columns of different types. The grant attribute that carries a grant's tenant is the
 column's name unless `--tenant-attribute` names another.
 
 `calque dev --tenant-column tenant_id --tenant 42` serves the same kind of

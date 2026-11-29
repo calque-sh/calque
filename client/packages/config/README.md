@@ -68,7 +68,7 @@ them from formatters.
 
 A scope of kind `partitioned` gives each grant one tenant's rows. The scope
 names the grant attribute that holds the tenant, and each collection under it
-either names its tenant column, which must lead its primary key, or is shared
+either names its tenant column, which must lead its `primaryKey`, or is shared
 whole by every tenant:
 
 ```json

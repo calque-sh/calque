@@ -212,6 +212,9 @@ pub struct ColumnInspection {
     pub type_schema: String,
     pub type_name: String,
     pub nullable: bool,
+    /// The column's place in the key Calque identifies rows by: the
+    /// replica identity index's key columns when the table's identity is an
+    /// index, its primary key's otherwise.
     pub primary_key_ordinal: Option<u32>,
     pub generated: bool,
     /// The column's collation compares unequal byte strings as equal.
@@ -635,12 +638,20 @@ pub fn inspect_source(
             AND publication_relation.prpubid = (
                   SELECT publication.oid FROM pg_catalog.pg_publication AS publication
                    WHERE publication.pubname = $2)
-      LEFT JOIN pg_catalog.pg_index AS primary_index
-             ON primary_index.indrelid = attribute.attrelid
-            AND primary_index.indisprimary
-      LEFT JOIN LATERAL unnest(primary_index.indkey)
+      LEFT JOIN pg_catalog.pg_class AS keyed ON keyed.oid = attribute.attrelid
+      -- PostgreSQL flags as the replica identity only a valid, unique,
+      -- immediate, non-partial index over plain NOT NULL columns, and clears
+      -- the flag of an index being dropped.
+      LEFT JOIN pg_catalog.pg_index AS key_index
+             ON key_index.indrelid = attribute.attrelid
+            AND CASE WHEN keyed.relreplident = 'i'
+                     THEN key_index.indisreplident
+                     ELSE key_index.indisprimary
+                END
+      LEFT JOIN LATERAL unnest(key_index.indkey)
              WITH ORDINALITY AS key(attnum, ordinality)
              ON key.attnum = attribute.attnum
+            AND key.ordinality <= key_index.indnkeyatts
           WHERE attribute.attrelid = ANY($1::oid[])
             AND attribute.attnum > 0
             AND NOT attribute.attisdropped
@@ -1100,35 +1111,42 @@ fn validate_tables(
             .iter()
             .filter(|column| column.primary_key_ordinal.is_some())
             .collect();
-        // The rule `authz` enforces again on every policy it compiles: a
-        // primary key, and replica identity DEFAULT (which is the primary key)
-        // or FULL. A table without a primary key is refused here once, by
-        // PRIMARY_KEY_REQUIRED, whatever its replica identity.
+        // The rule `authz` enforces again on every policy it compiles: a key,
+        // and replica identity DEFAULT or FULL, keyed by the primary key, or
+        // USING INDEX, keyed by that index. A table without a key is refused
+        // here once, whatever its replica identity.
         let unlisted_key = table
             .unlisted_columns
             .iter()
             .any(|column| column.primary_key);
         if primary_key.is_empty() && !unlisted_key {
-            diagnostics.push(table_error(
-                "PRIMARY_KEY_REQUIRED",
-                format!(
-                    "table {0} has no primary key; add one with ALTER TABLE {0} ADD PRIMARY KEY (...)",
-                    required.display_name()
-                ),
-                required,
-            ));
+            diagnostics.push(if table.replica_identity == 'i' {
+                table_error(
+                    "REPLICA_IDENTITY_INDEX_UNUSABLE",
+                    format!(
+                        "the replica identity of {0} names no valid unique index, so PostgreSQL logs no key for its updates and deletes; run ALTER TABLE {0} REPLICA IDENTITY USING INDEX with a unique index on NOT NULL columns, or ALTER TABLE {0} REPLICA IDENTITY DEFAULT",
+                        required.display_name()
+                    ),
+                    required,
+                )
+            } else {
+                table_error(
+                    "PRIMARY_KEY_REQUIRED",
+                    format!(
+                        "table {0} has no primary key; add one with ALTER TABLE {0} ADD PRIMARY KEY (...)",
+                        required.display_name()
+                    ),
+                    required,
+                )
+            });
         }
         if table.replica_identity == 'n' {
             diagnostics.push(table_error(
                 "REPLICA_IDENTITY_INSUFFICIENT",
-                replica_identity_refusal("NOTHING", required),
-                required,
-            ));
-        }
-        if table.replica_identity == 'i' {
-            diagnostics.push(table_error(
-                "CUSTOM_REPLICA_IDENTITY_UNSUPPORTED",
-                replica_identity_refusal("USING INDEX", required),
+                format!(
+                    "replica identity NOTHING is not supported; use DEFAULT, which is the primary key, FULL, or USING INDEX of a unique index: ALTER TABLE {} REPLICA IDENTITY DEFAULT",
+                    required.display_name()
+                ),
                 required,
             ));
         }
@@ -1156,7 +1174,7 @@ fn validate_tables(
             if column.primary_key {
                 diagnostics.push(column_error(
                     "PUBLICATION_COLUMN_LIST_OMITS_KEY",
-                    "the publication's column list leaves out this primary-key column, and Calque identifies every row by its key; add the column to the list"
+                    "the publication's column list leaves out this column of the table's key, and Calque identifies every row by its key; add the column to the list"
                         .to_owned(),
                     required,
                     &column.name,
@@ -1234,13 +1252,6 @@ fn validate_tables(
             }
         }
     }
-}
-
-fn replica_identity_refusal(identity: &str, table: &QualifiedTable) -> String {
-    format!(
-        "replica identity {identity} is not supported; use DEFAULT, which is the primary key, or FULL: ALTER TABLE {} REPLICA IDENTITY DEFAULT",
-        table.display_name()
-    )
 }
 
 fn error(code: &'static str, message: String) -> EnrollmentDiagnostic {
@@ -1572,9 +1583,11 @@ mod tests {
         assert!(codes.contains("REPLICA_IDENTITY_INSUFFICIENT"));
     }
 
-    /// Enrollment admits exactly what `authz` compiles a policy for: a primary
-    /// key, and replica identity DEFAULT or FULL. Every other combination is
-    /// refused by the diagnostics that name its fix, and by no others.
+    /// Enrollment admits exactly what `authz` compiles a policy for: a key,
+    /// and replica identity DEFAULT, FULL or USING INDEX. Every other
+    /// combination is refused by the diagnostics that name its fix, and by no
+    /// others. The inspection reads the key of a table whose identity is an
+    /// index from that index, so the index's columns stand in for the key.
     #[test]
     fn replica_identity_and_primary_key_follow_the_authorization_rule() {
         for identity in ['d', 'f', 'n', 'i'] {
@@ -1590,13 +1603,13 @@ mod tests {
                     .map(|diagnostic| diagnostic.code.as_str())
                     .collect();
                 let mut expected = Vec::new();
-                if !has_primary_key {
-                    expected.push("PRIMARY_KEY_REQUIRED");
+                match (has_primary_key, identity) {
+                    (true, _) => {}
+                    (false, 'i') => expected.push("REPLICA_IDENTITY_INDEX_UNUSABLE"),
+                    (false, _) => expected.push("PRIMARY_KEY_REQUIRED"),
                 }
-                match identity {
-                    'n' => expected.push("REPLICA_IDENTITY_INSUFFICIENT"),
-                    'i' => expected.push("CUSTOM_REPLICA_IDENTITY_UNSUPPORTED"),
-                    _ => {}
+                if identity == 'n' {
+                    expected.push("REPLICA_IDENTITY_INSUFFICIENT");
                 }
                 assert_eq!(
                     codes, expected,
@@ -1657,21 +1670,24 @@ mod tests {
              add one with ALTER TABLE public.tasks ADD PRIMARY KEY (...)"
         );
 
-        for (identity, code, named) in [
-            ('n', "REPLICA_IDENTITY_INSUFFICIENT", "NOTHING"),
-            ('i', "CUSTOM_REPLICA_IDENTITY_UNSUPPORTED", "USING INDEX"),
-        ] {
-            let mut refused = snapshot();
-            refused.tables[0].replica_identity = identity;
-            assert_eq!(
-                message(&refused, code),
-                format!(
-                    "replica identity {named} is not supported; \
-                     use DEFAULT, which is the primary key, or FULL: \
-                     ALTER TABLE public.tasks REPLICA IDENTITY DEFAULT"
-                )
-            );
-        }
+        let mut nothing = snapshot();
+        nothing.tables[0].replica_identity = 'n';
+        assert_eq!(
+            message(&nothing, "REPLICA_IDENTITY_INSUFFICIENT"),
+            "replica identity NOTHING is not supported; \
+             use DEFAULT, which is the primary key, FULL, or USING INDEX of a unique index: \
+             ALTER TABLE public.tasks REPLICA IDENTITY DEFAULT"
+        );
+        let mut without_index = without_key.clone();
+        without_index.tables[0].replica_identity = 'i';
+        assert_eq!(
+            message(&without_index, "REPLICA_IDENTITY_INDEX_UNUSABLE"),
+            "the replica identity of public.tasks names no valid unique index, \
+             so PostgreSQL logs no key for its updates and deletes; \
+             run ALTER TABLE public.tasks REPLICA IDENTITY USING INDEX \
+             with a unique index on NOT NULL columns, \
+             or ALTER TABLE public.tasks REPLICA IDENTITY DEFAULT"
+        );
 
         let mut columns = snapshot();
         columns.tables[0].columns.push(ColumnInspection {
@@ -1724,8 +1740,8 @@ mod tests {
         });
         assert_eq!(
             message(&hidden_key, "PUBLICATION_COLUMN_LIST_OMITS_KEY"),
-            "the publication's column list leaves out this primary-key column, and Calque \
-             identifies every row by its key; add the column to the list"
+            "the publication's column list leaves out this column of the table's key, and \
+             Calque identifies every row by its key; add the column to the list"
         );
 
         let mut full = snapshot();
@@ -1949,7 +1965,7 @@ mod tests {
         let mut snapshot = snapshot();
         snapshot.publication.publishes_via_partition_root = true;
         snapshot.tables[0].is_partition = true;
-        snapshot.tables[0].replica_identity = 'i';
+        snapshot.tables[0].replica_identity = 'n';
         snapshot.tables[0].has_publication_row_filter = true;
         snapshot.tables[0].row_security_active = true;
         let report = validate_enrollment(&snapshot, &requirements());
@@ -1961,7 +1977,7 @@ mod tests {
 
         assert!(codes.contains("PUBLICATION_VIA_PARTITION_ROOT_UNSUPPORTED"));
         assert!(codes.contains("RELATION_KIND_UNSUPPORTED"));
-        assert!(codes.contains("CUSTOM_REPLICA_IDENTITY_UNSUPPORTED"));
+        assert!(codes.contains("REPLICA_IDENTITY_INSUFFICIENT"));
         assert!(codes.contains("PUBLICATION_ROW_FILTER_UNSUPPORTED"));
         assert!(codes.contains("ROW_LEVEL_SECURITY_ACTIVE"));
     }

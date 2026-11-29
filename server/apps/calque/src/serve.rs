@@ -1436,7 +1436,7 @@ fn validate_manifest(manifest: ServeManifest) -> Result<ValidatedServeConfig, Se
 
 /// Checks each collection's partitioning against its scope, as
 /// `compileConfig` does: under a partitioned scope a collection names the
-/// column holding the tenant, which leads its primary key and is `int2`,
+/// column holding the tenant, which leads its key and is `int2`,
 /// `int4`, `int8` or `uuid`, or is shared, and the partition columns have one
 /// type. Under a source-wide scope a collection names neither.
 fn validate_partitions(
@@ -2030,7 +2030,7 @@ fn compile_collection_permits(
 
 /// The policy over exactly the configured tables and columns: source-wide,
 /// or partitioned by `attribute`. A partitioned table's column must lead the
-/// primary key PostgreSQL reports, which the policy checks again.
+/// key PostgreSQL reports, which the policy checks again.
 fn compile_configured_policy(
     registry: &SchemaRegistry,
     generation: u64,
@@ -2200,7 +2200,7 @@ pub enum ServeError {
         configured: String,
         actual: String,
     },
-    #[error("collection {collection}: the primary key is {configured} in the manifest, but {actual} in PostgreSQL's {relation}. {REGENERATE_MANIFEST}")]
+    #[error("collection {collection}: primaryKey is {configured} in the manifest, but PostgreSQL keys {relation} by {actual}. {REGENERATE_MANIFEST}")]
     ConfiguredPrimaryKeyMismatch {
         collection: String,
         relation: String,
@@ -2973,7 +2973,7 @@ mod tests {
         assert_eq!(
             error,
             format!(
-                "collection tasks: the primary key is tenant_id, id in the manifest, but id, tenant_id in PostgreSQL's public.tasks. {REGENERATE_MANIFEST}"
+                "collection tasks: primaryKey is tenant_id, id in the manifest, but PostgreSQL keys public.tasks by id, tenant_id. {REGENERATE_MANIFEST}"
             )
         );
     }
@@ -3407,7 +3407,7 @@ mod tests {
         assert_eq!(
             error,
             format!(
-                "collection tasks: the primary key is id in the manifest, but project_id, id in PostgreSQL's public.tasks. {REGENERATE_MANIFEST}"
+                "collection tasks: primaryKey is id in the manifest, but PostgreSQL keys public.tasks by project_id, id. {REGENERATE_MANIFEST}"
             )
         );
     }

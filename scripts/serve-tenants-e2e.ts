@@ -6,13 +6,16 @@
  *
  * Two tenants hold the same task and project ids and differ only in their
  * tenant column and their text, and both see one shared priorities table.
+ * Their tables have a primary key `(id, tenant_id)` and are keyed by a replica
+ * identity index on `(tenant_id, id)`, as `calque init` asks of such a table.
  * This script plays the application backend: it mints one grant per tenant
  * and warms tenant 2 with a signed tenant order before any page opens. Tenant
  * 1 is cold, and its build is held behind a table lock until its page has
  * reported `preparing`, so the client's retry is the one under test.
  *
  * Each page must paint its own tenant's rows and never the other's, also
- * after a change to each tenant at the source. Then the run hands tenant 1's
+ * after a change to each tenant at the source and after a task moves from
+ * one tenant to the other while both pages are open. Then the run hands tenant 1's
  * client tenant 2's bytes: a change response tenant 2's page received; on a
  * fresh page, tenant 2's artifact in place of its own; and on another,
  * tenant 2's artifact entry in place of its own in its bootstrap plan, which
@@ -129,6 +132,7 @@ const TASKS_PER_TENANT = 3;
 const PRIORITIES = 2;
 const CHANGED_ONE = `${TENANT_ONE} changed ${runId}`;
 const CHANGED_TWO = `${TENANT_TWO} changed ${runId}`;
+const MOVED = `${TENANT_TWO} moved ${runId}`;
 
 const SEED_SQL = `
 CREATE TABLE priorities (
@@ -139,16 +143,20 @@ CREATE TABLE projects (
   tenant_id bigint NOT NULL,
   id bigint NOT NULL,
   name text NOT NULL,
-  PRIMARY KEY (tenant_id, id)
+  PRIMARY KEY (id, tenant_id)
 );
+CREATE UNIQUE INDEX projects_by_tenant_id ON projects (tenant_id, id);
+ALTER TABLE projects REPLICA IDENTITY USING INDEX projects_by_tenant_id;
 CREATE TABLE tasks (
   tenant_id bigint NOT NULL,
   id bigint NOT NULL,
   project_id bigint NOT NULL,
   title text NOT NULL,
   done boolean NOT NULL DEFAULT false,
-  PRIMARY KEY (tenant_id, id)
+  PRIMARY KEY (id, tenant_id)
 );
+CREATE UNIQUE INDEX tasks_by_tenant_id ON tasks (tenant_id, id);
+ALTER TABLE tasks REPLICA IDENTITY USING INDEX tasks_by_tenant_id;
 INSERT INTO priorities (id, label) VALUES (1, 'shared high'), (2, 'shared low');
 INSERT INTO projects (tenant_id, id, name)
   SELECT tenant, project, 'tenant-' || tenant || '-only project ' || project
@@ -536,6 +544,47 @@ UPDATE tasks SET title = '${CHANGED_ONE}' WHERE tenant_id = 1 AND id = 2;`);
     assertIsolated(changedOne, TENANT_ONE, TENANT_TWO);
     assertIsolated(changedTwo, TENANT_TWO, TENANT_ONE);
 
+    // A task that moves to tenant 2, under an id tenant 2 does not hold yet,
+    // makes both open pages rebuild, and each ends with its own tenant's
+    // tasks alone.
+    const movedId = TASKS_PER_TENANT + 1;
+    psql(
+      `UPDATE tasks SET tenant_id = 2, id = ${String(movedId)}, title = '${MOVED}' WHERE tenant_id = 1 AND id = ${String(TASKS_PER_TENANT)};`,
+    );
+    for (const [page, role, count] of [
+      [one, "tenant-1", TASKS_PER_TENANT - 1],
+      [two, "tenant-2", TASKS_PER_TENANT + 1],
+    ] as const)
+      await waitFor(
+        `the ${role} page to hold its tasks after the move`,
+        CHANGE_TIMEOUT_MS,
+        async () => {
+          const state = await stateOf(page);
+          if (state.state === "error")
+            throw new Error(
+              `the ${role} page failed: ${state.failure ?? "unknown"}`,
+            );
+          return state.state === "ready" && state.tasks.length === count;
+        },
+      );
+    const movedOne = await stateOf(one);
+    const movedTwo = await stateOf(two);
+    assert.ok(
+      movedOne.bootstraps > changedOne.bootstraps &&
+        movedTwo.bootstraps > changedTwo.bootstraps,
+      "both pages rebuilt across the move",
+    );
+    assert.ok(
+      movedTwo.tasks.some(([, id, title]) => id === movedId && title === MOVED),
+      `tenant 2 holds the moved task: ${JSON.stringify(movedTwo.tasks)}`,
+    );
+    assert.ok(
+      !movedOne.tasks.some(([, id]) => id === TASKS_PER_TENANT),
+      `tenant 1 still holds the moved task: ${JSON.stringify(movedOne.tasks)}`,
+    );
+    assertIsolated(movedOne, TENANT_ONE, TENANT_TWO);
+    assertIsolated(movedTwo, TENANT_TWO, TENANT_ONE);
+
     // Tenant 2's change response, handed to tenant 1's client.
     const carried = await two.evaluate(
       (marker) => globalThis.__calqueTenantsChangeResponseWith(marker),
@@ -551,7 +600,7 @@ UPDATE tasks SET title = '${CHANGED_ONE}' WHERE tenant_id = 1 AND id = 2;`);
       async () => {
         const state = await stateOf(one);
         return (
-          state.state === "error" || state.bootstraps > preparedOne.bootstraps
+          state.state === "error" || state.bootstraps > movedOne.bootstraps
         );
       },
     );
@@ -622,13 +671,13 @@ UPDATE tasks SET title = '${CHANGED_ONE}' WHERE tenant_id = 1 AND id = 2;`);
       tenantOne: {
         statuses: preparedOne.statuses.map(({ state }) => state),
         bootstraps: preparedOne.bootstraps,
-        tasks: changedOne.tasks.length,
+        tasks: movedOne.tasks.length,
         sizeBytes: finalOne.sizeBytes,
       },
       tenantTwo: {
         warmedBy: "tenant order",
         bootstraps: warmTwo.bootstraps,
-        tasks: changedTwo.tasks.length,
+        tasks: movedTwo.tasks.length,
       },
       sharedPriorities: preparedOne.priorities.length,
       refusedChange: {

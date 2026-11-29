@@ -144,12 +144,18 @@ fn partitioning(
     };
     if primary_key.first() != Some(&tenants.column) {
         return Err(format!(
-            "table {}.{} has a {} column, but its primary key is {}; a tenant's table leads its primary key with the tenant column, so make {} the key's first column, or rename the column if the table is shared by every tenant",
+            "table {}.{} has a {} column, but its key is {}; a tenant's table leads its key with the tenant column. Key it by an index that does: {} Or rename the column if every tenant shares the table",
             relation.schema,
             relation.table,
             tenants.column,
             primary_key.join(", "),
-            tenants.column
+            tenant_key_statements(
+                &relation.schema,
+                &relation.table,
+                &tenants.column,
+                primary_key,
+                column.nullable
+            ),
         )
         .into());
     }
@@ -161,6 +167,38 @@ fn partitioning(
         .into());
     }
     Ok(Some(column.type_name.clone()))
+}
+
+/// The statements that key `schema.table` by `column` and the rest of `key`:
+/// a unique index on them, made the table's replica identity, which needs
+/// `column` to be NOT NULL.
+pub(crate) fn tenant_key_statements(
+    schema: &str,
+    table: &str,
+    column: &str,
+    key: &[String],
+    nullable: bool,
+) -> String {
+    let mut index = format!("{table}_by_{column}");
+    while index.len() > 63 {
+        index.pop();
+    }
+    let columns = std::iter::once(column)
+        .chain(
+            key.iter()
+                .map(String::as_str)
+                .filter(|name| *name != column),
+        )
+        .collect::<Vec<_>>()
+        .join(", ");
+    let not_null = if nullable {
+        format!("ALTER TABLE {schema}.{table} ALTER COLUMN {column} SET NOT NULL; ")
+    } else {
+        String::new()
+    };
+    format!(
+        "{not_null}CREATE UNIQUE INDEX CONCURRENTLY {index} ON {schema}.{table} ({columns}); ALTER TABLE {schema}.{table} REPLICA IDENTITY USING INDEX {index};"
+    )
 }
 
 /// Lower `value` into the configuration identifier grammar, or return `None`
@@ -366,7 +404,7 @@ pub fn build(
         let primary_key: Vec<String> = primary_key.into_iter().map(|(_, name)| name).collect();
         if primary_key.is_empty() {
             return Err(format!(
-                "table {}.{} has no primary key; Calque collections require one",
+                "table {}.{} has no primary key and no replica identity index; Calque collections require one",
                 relation.schema, relation.table
             )
             .into());
@@ -762,6 +800,22 @@ mod tests {
         ])
     }
 
+    #[test]
+    fn a_tenant_index_name_fits_postgres_identifiers() {
+        let table = "t".repeat(60);
+        let statements =
+            tenant_key_statements("public", &table, "tenant_id", &["id".to_owned()], false);
+        let index = format!("{table}_by");
+        assert_eq!(index.len(), 63);
+        assert_eq!(
+            statements,
+            format!(
+                "CREATE UNIQUE INDEX CONCURRENTLY {index} ON public.{table} (tenant_id, id); \
+                 ALTER TABLE public.{table} REPLICA IDENTITY USING INDEX {index};"
+            )
+        );
+    }
+
     fn tenant_options() -> InitOptions {
         InitOptions {
             tenants: Some(Tenants {
@@ -816,8 +870,27 @@ mod tests {
         trailing.relations[1].columns[0].primary_key_position = Some(2);
         trailing.relations[1].columns[1].primary_key_position = Some(1);
         let error = build(&trailing, &tenant_options()).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "table public.tasks has a tenant_id column, but its key is id, tenant_id; \
+             a tenant's table leads its key with the tenant column. Key it by an index that does: \
+             CREATE UNIQUE INDEX CONCURRENTLY tasks_by_tenant_id ON public.tasks (tenant_id, id); \
+             ALTER TABLE public.tasks REPLICA IDENTITY USING INDEX tasks_by_tenant_id; \
+             Or rename the column if every tenant shares the table"
+        );
+
+        let mut outside = tenant_inspection("int8");
+        outside.relations[1].columns[0].primary_key_position = None;
+        outside.relations[1].columns[0].nullable = true;
+        outside.relations[1].columns[1].primary_key_position = Some(1);
+        let error = build(&outside, &tenant_options()).unwrap_err().to_string();
         assert!(
-            error.contains("its primary key is id, tenant_id"),
+            error.contains(
+                "but its key is id; a tenant's table leads its key with the tenant column. \
+                 Key it by an index that does: \
+                 ALTER TABLE public.tasks ALTER COLUMN tenant_id SET NOT NULL; \
+                 CREATE UNIQUE INDEX CONCURRENTLY tasks_by_tenant_id ON public.tasks (tenant_id, id);"
+            ),
             "{error}"
         );
 

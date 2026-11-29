@@ -510,6 +510,7 @@ fn table_codec_from_registry(
     let replica_identity = match inspection.replica_identity {
         'd' => ReplicaIdentity::Default,
         'f' => ReplicaIdentity::Full,
+        'i' => ReplicaIdentity::Index,
         _ => {
             return Err(fail(format!(
                 "registered table {} has unsupported replica identity",
@@ -558,9 +559,11 @@ fn table_codec_from_registry(
                 )));
             }
             let expected_replica_identity = match replica_identity {
-                ReplicaIdentity::Default => column.primary_key_ordinal.is_some(),
+                ReplicaIdentity::Default | ReplicaIdentity::Index => {
+                    column.primary_key_ordinal.is_some()
+                }
                 ReplicaIdentity::Full => true,
-                ReplicaIdentity::Nothing | ReplicaIdentity::Index => false,
+                ReplicaIdentity::Nothing => false,
             };
             if observed.is_key != expected_replica_identity {
                 return Err(changed(format!(
@@ -667,9 +670,9 @@ fn validate_table_codec(table: &TableCodec) -> Result<(), NormalizationError> {
         .filter_map(|(index, column)| column.is_replica_identity.then_some(index))
         .collect::<BTreeSet<_>>();
     let expected_identity_columns = match table.replica_identity {
-        ReplicaIdentity::Default => indexes,
+        ReplicaIdentity::Default | ReplicaIdentity::Index => indexes,
         ReplicaIdentity::Full => (0..table.columns.len()).collect(),
-        ReplicaIdentity::Nothing | ReplicaIdentity::Index => {
+        ReplicaIdentity::Nothing => {
             return Err(fail(format!(
                 "table {} has an unsupported replica identity",
                 table.table_id
@@ -756,9 +759,9 @@ fn validate_old_tuple_kind(
     actual: OldTupleKind,
 ) -> Result<(), NormalizationError> {
     let expected = match table.replica_identity {
-        ReplicaIdentity::Default => OldTupleKind::Key,
+        ReplicaIdentity::Default | ReplicaIdentity::Index => OldTupleKind::Key,
         ReplicaIdentity::Full => OldTupleKind::Full,
-        ReplicaIdentity::Nothing | ReplicaIdentity::Index => {
+        ReplicaIdentity::Nothing => {
             return Err(fail(format!(
                 "table {} has an unsupported replica identity",
                 table.table_id
@@ -1238,6 +1241,116 @@ mod tests {
             [Arc::new(full_relation)]
         )
         .is_ok());
+    }
+
+    /// A table whose replica identity is an index is keyed by the index's
+    /// columns in its order, as one keyed by its primary key is, and a
+    /// relation message that names another identity, or flags other columns,
+    /// is schema drift.
+    #[test]
+    fn an_index_identity_keys_each_change_by_the_index_and_its_relation_must_match() {
+        let index_relation = |flagged: [bool; 3], identity| {
+            let mut relation = (*relation()).clone();
+            relation.replica_identity = identity;
+            for (column, key) in relation.columns.iter_mut().zip(flagged) {
+                column.is_key = key;
+            }
+            Arc::new(relation)
+        };
+        let relation = index_relation([true, false, true], ReplicaIdentity::Index);
+        let mut compiled =
+            SchemaNormalizer::from_registry(&enrolled_registry('i'), [Arc::clone(&relation)])
+                .unwrap();
+        let key_tuple = |sequence: &str| TupleImage {
+            cells: vec![
+                TupleCell::Value(text(UUID_TEXT)),
+                TupleCell::Absent,
+                TupleCell::Value(text(sequence)),
+            ],
+        };
+        let changes = vec![
+            DecodedChange::Update {
+                relation: Arc::clone(&relation),
+                old_tuple: None,
+                old_tuple_kind: None,
+                patch: RowPatch {
+                    cells: vec![
+                        TupleCell::Value(text(UUID_TEXT)),
+                        TupleCell::Value(text("retitled")),
+                        TupleCell::Value(text("7")),
+                    ],
+                },
+            },
+            DecodedChange::Update {
+                relation: Arc::clone(&relation),
+                old_tuple: Some(key_tuple("7")),
+                old_tuple_kind: Some(OldTupleKind::Key),
+                patch: RowPatch {
+                    cells: vec![
+                        TupleCell::Value(text(UUID_TEXT)),
+                        TupleCell::Value(text("rekeyed")),
+                        TupleCell::Value(text("8")),
+                    ],
+                },
+            },
+            DecodedChange::Delete {
+                relation: Arc::clone(&relation),
+                old_tuple: key_tuple("8"),
+                old_tuple_kind: OldTupleKind::Key,
+            },
+        ];
+        let CanonicalEntry::Transaction(normalized) = compiled
+            .normalize_committed(&transaction(changes), &epoch())
+            .unwrap()
+        else {
+            panic!("expected transaction")
+        };
+        let keys = normalized
+            .operations
+            .iter()
+            .map(|operation| {
+                let key = decode_primary_key(&operation.primary_key).unwrap();
+                let columns = key
+                    .parts
+                    .iter()
+                    .map(|part| part.column_id)
+                    .collect::<Vec<_>>();
+                (columns, key_sequence(&operation.primary_key))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            keys,
+            [(vec![3, 1], 7), (vec![3, 1], 7), (vec![3, 1], 8)],
+            "the index's order, and a changed key's old value"
+        );
+
+        let full_old_tuple = DecodedChange::Delete {
+            relation: Arc::clone(&relation),
+            old_tuple: key_tuple("8"),
+            old_tuple_kind: OldTupleKind::Full,
+        };
+        let error = compiled
+            .normalize_committed(&transaction(vec![full_old_tuple]), &epoch())
+            .unwrap_err();
+        assert!(!error.is_relation_change(), "{error}");
+        assert!(error.to_string().contains("old tuple kind"), "{error}");
+
+        for (flagged, identity) in [
+            ([true, false, true], ReplicaIdentity::Default),
+            ([true, false, true], ReplicaIdentity::Full),
+            ([true, true, true], ReplicaIdentity::Index),
+            ([false, false, true], ReplicaIdentity::Index),
+        ] {
+            let error = SchemaNormalizer::from_registry(
+                &enrolled_registry('i'),
+                [index_relation(flagged, identity)],
+            )
+            .unwrap_err();
+            assert!(
+                error.is_relation_change(),
+                "{identity:?} with key flags {flagged:?}: {error}"
+            );
+        }
     }
 
     #[test]

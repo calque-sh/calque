@@ -10,7 +10,8 @@ use std::{
 
 use authz::{AuthorizationPolicy, PolicyDefinition, TablePermitDefinition};
 use canonical_log::{
-    FencedWriterIdentity, LogError, PostgresDatastoreIdentity, PostgresFencedCanonicalLog,
+    CanonicalEntry, CanonicalOperationKind, CellValue as CanonicalCellValue, FencedWriterIdentity,
+    LogError, PostgresDatastoreIdentity, PostgresFencedCanonicalLog,
 };
 use mutation_api::{install_backend_commands, install_metadata};
 use pg_walstream::parse_lsn;
@@ -26,7 +27,7 @@ use source_runtime::{
     PersistentIngestConfig, PersistentIngestDisposition, PersistentIngestError,
     PersistentIngestObserver, PersistentIngestStats, PostgresFenceStore, SlotProvisioningConfig,
 };
-use sync_protocol::mutation::MutationLogicalMarker;
+use sync_protocol::{change::cell_value, decode_primary_key, mutation::MutationLogicalMarker};
 use sync_types::{CursorCodec, SourceEpoch, SourceId};
 
 /// The state directory a refusal of a log an earlier release wrote names.
@@ -651,6 +652,14 @@ struct GroupFixture {
 
 impl GroupFixture {
     fn start(name: &str) -> Self {
+        Self::start_with(name, |table| {
+            format!("CREATE TABLE public.{table} (id bigint PRIMARY KEY, value text NOT NULL);")
+        })
+    }
+
+    /// Starts on the table `create` makes of its name, and whatever rows it
+    /// writes before the slot.
+    fn start_with(name: &str, create: impl FnOnce(&str) -> String) -> Self {
         let source_url = database_url().expect("live source database URL");
         let control_url = control_url(&source_url);
         let replication_url = replication_url(&source_url);
@@ -663,8 +672,9 @@ impl GroupFixture {
         let mut source = Client::connect(&source_url, NoTls).unwrap();
         source
             .batch_execute(&format!(
-                "CREATE TABLE public.{table} (id bigint PRIMARY KEY, value text NOT NULL);
-                 CREATE PUBLICATION {publication} FOR TABLE public.{table};"
+                "{}
+                 CREATE PUBLICATION {publication} FOR TABLE public.{table};",
+                create(&table)
             ))
             .unwrap();
         let (activated, registry) = activated_fixture(&mut source, &publication, &table, &epoch);
@@ -743,6 +753,18 @@ impl GroupFixture {
                 LEASE_TTL,
             )
             .unwrap();
+    }
+
+    /// Commits `sql` in one source transaction, and returns its xid.
+    fn commit(&mut self, sql: &str) -> i64 {
+        let mut transaction = self.source.transaction().unwrap();
+        transaction.batch_execute(sql).unwrap();
+        let xid = transaction
+            .query_one("SELECT pg_catalog.pg_current_xact_id()::text::bigint", &[])
+            .unwrap()
+            .get(0);
+        transaction.commit().unwrap();
+        xid
     }
 
     /// Commits one row per id, each in its own source transaction, and returns
@@ -1261,6 +1283,141 @@ fn a_crash_between_a_group_commit_and_its_acknowledgement_replays_the_group_once
     assert_eq!(session.slot().confirmed_flush_lsn, flushed_lsn);
 
     fixture.remove(session);
+}
+
+/// Panics at one boundary of the persistent ingest: a crash there.
+#[derive(Debug)]
+struct CrashAt(PersistentIngestBoundary);
+
+impl PersistentIngestObserver for CrashAt {
+    fn observe(&self, boundary: PersistentIngestBoundary) {
+        if boundary == self.0 {
+            panic!("crash at {boundary:?}");
+        }
+    }
+}
+
+/// A row that moves to another tenant reaches the canonical log once, at its
+/// old key and with its new values, whichever boundary of the persistent
+/// ingest a crash stops it at. The table is keyed by its replica identity
+/// index `(tenant_id, id)`, and the row's `id` is a text stored out of line,
+/// which PostgreSQL logs in the old key alone.
+#[test]
+#[ignore = "requires CALQUE_SOURCE_DATABASE_URL or TEST_DATABASE_URL"]
+fn a_tenant_move_in_flight_reaches_the_log_once_after_a_crash_at_any_boundary() {
+    let long_id = "k".repeat(2500);
+    let _logical_stream = LogicalStreamLock::acquire(&database_url().unwrap());
+    for boundary in [
+        PersistentIngestBoundary::BeforeNormalize,
+        PersistentIngestBoundary::AfterNormalize,
+        PersistentIngestBoundary::BeforeCanonicalAppend,
+        PersistentIngestBoundary::BeforeCheckpoint,
+        PersistentIngestBoundary::CanonicalFenceAuthorized,
+        PersistentIngestBoundary::CanonicalSequenceAllocated,
+        PersistentIngestBoundary::CanonicalRecordInserted,
+        PersistentIngestBoundary::CanonicalHeadUpdated,
+        PersistentIngestBoundary::AfterCheckpoint,
+        PersistentIngestBoundary::CanonicalTransactionCommitted,
+        PersistentIngestBoundary::AfterCanonicalAppend,
+        PersistentIngestBoundary::BeforeFinalFence,
+        PersistentIngestBoundary::AfterFinalFence,
+        PersistentIngestBoundary::BeforeFeedbackEncode,
+        PersistentIngestBoundary::AfterFeedbackEncode,
+        PersistentIngestBoundary::BeforeFeedbackCopyData,
+        PersistentIngestBoundary::FeedbackCopyDataQueued,
+        PersistentIngestBoundary::BeforeFeedbackTransportFlush,
+        PersistentIngestBoundary::FeedbackTransportFlushed,
+    ] {
+        let mut fixture = GroupFixture::start_with("move_crash", |table| {
+            format!(
+                "CREATE TABLE public.{table} (tenant_id bigint NOT NULL, id text NOT NULL PRIMARY KEY,
+                     value text NOT NULL);
+                 ALTER TABLE public.{table} ALTER COLUMN id SET STORAGE EXTERNAL;
+                 CREATE UNIQUE INDEX {table}_key ON public.{table} (tenant_id, id);
+                 ALTER TABLE public.{table} REPLICA IDENTITY USING INDEX {table}_key;
+                 INSERT INTO public.{table} VALUES (1, '{long_id}', 'before');"
+            )
+        });
+        let table = fixture.table.clone();
+        let moved = fixture.commit(&format!(
+            "UPDATE public.{table} SET tenant_id = 2, value = 'moved' WHERE id = '{long_id}'"
+        ));
+        let mut session = fixture.establish();
+        let crashed = catch_unwind(AssertUnwindSafe(|| {
+            session.ingest_bounded(
+                &fixture.registry,
+                &fixture.policy,
+                fixture.config(1).with_observer(Arc::new(CrashAt(boundary))),
+            )
+        }));
+        assert!(crashed.is_err(), "the ingest never reached {boundary:?}");
+        drop(session);
+
+        // The next owner replays from the slot's confirmed position.
+        let mut session = fixture.take_over();
+        let after = fixture.commit(&format!(
+            "INSERT INTO public.{table} VALUES (3, 'after', 'after')"
+        ));
+        let deadline = Instant::now() + INGEST_SETTLE_BUDGET;
+        while !fixture.canonical_state().0.contains(&after) {
+            assert!(
+                Instant::now() < deadline,
+                "{boundary:?}: the replay never ended"
+            );
+            ingest_until_decided(
+                &mut session,
+                &fixture.registry,
+                &fixture.policy,
+                &fixture.config(2),
+                None,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            fixture.canonical_state().0,
+            [moved, after],
+            "{boundary:?}: the log holds each transaction once"
+        );
+
+        let records = fixture
+            .writer_log()
+            .read_after_bounded(0, None, 3, 16 * 1024 * 1024)
+            .unwrap();
+        let CanonicalEntry::Transaction(transaction) = &records[0].entry else {
+            panic!("{boundary:?}: the move is a transaction");
+        };
+        let [operation] = transaction.operations.as_slice() else {
+            panic!("{boundary:?}: the move is one operation: {transaction:?}");
+        };
+        let key = decode_primary_key(&operation.primary_key).unwrap();
+        let parts = key
+            .parts
+            .iter()
+            .map(|part| part.value.as_ref().and_then(|value| value.kind.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            parts,
+            [
+                Some(cell_value::Kind::Int64Value(1)),
+                Some(cell_value::Kind::TextValue(long_id.clone())),
+            ],
+            "{boundary:?}: the move is logged at its old key"
+        );
+        let CanonicalOperationKind::UpdatePatch { changed_columns } = &operation.kind else {
+            panic!("{boundary:?}: the move is an update: {operation:?}");
+        };
+        let values = changed_columns
+            .iter()
+            .map(|column| column.value.clone())
+            .collect::<Vec<_>>();
+        assert!(
+            values.contains(&CanonicalCellValue::Int64(2))
+                && values.contains(&CanonicalCellValue::Text("moved".to_owned())),
+            "{boundary:?}: the move carries its new values: {values:?}"
+        );
+
+        fixture.remove(session);
+    }
 }
 
 /// PostgreSQL writes a logical slot to disk only when a checkpoint finds it

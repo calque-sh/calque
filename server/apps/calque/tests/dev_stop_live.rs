@@ -88,12 +88,17 @@ impl Fixture {
     /// Tenant 1's and tenant 2's rows in a table keyed by `tenant_id` first,
     /// and a table every tenant shares, `<table>_shared`.
     fn partitioned() -> Self {
+        Self::partitioned_with("PRIMARY KEY (tenant_id, id)")
+    }
+
+    /// [`Fixture::partitioned`] with the tenant table's `key` constraint.
+    fn partitioned_with(key: &str) -> Self {
         let table = format!("dev_tenants_{}", uuid::Uuid::new_v4().simple());
         let mut client = Client::connect(&database_url(), NoTls).unwrap();
         client
             .batch_execute(&format!(
                 "CREATE TABLE public.{table} (
-                     tenant_id int8, id int8, title text NOT NULL, PRIMARY KEY (tenant_id, id));
+                     tenant_id int8, id int8, title text NOT NULL, {key});
                  INSERT INTO public.{table} VALUES (1, 1, 'tenant-1-only'), (2, 1, 'tenant-2-only');
                  CREATE TABLE public.{table}_shared (id int8 PRIMARY KEY, name text NOT NULL);
                  INSERT INTO public.{table}_shared VALUES (1, 'shared-row');"
@@ -1020,7 +1025,7 @@ fn dev_serves_only_the_columns_its_manifest_names() {
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(
         stderr.contains(&format!(
-            "table {relation} has a tenant_id column, but its primary key does not lead with it"
+            "table {relation} has a tenant_id column, but the manifest leaves it out"
         )),
         "{stderr}"
     );
@@ -1058,6 +1063,58 @@ fn dev_serves_its_bearer_one_tenant_of_a_partitioned_scope() {
         &fixture.bearer(),
         &[format!("public.{}", fixture.table), shared],
     );
+    assert!(holds(&artifact, "tenant-1-only"));
+    assert!(holds(&artifact, "shared-row"));
+    assert!(!holds(&artifact, "tenant-2-only"));
+}
+
+/// A tenant table whose primary key leads with another column is refused
+/// with the statements that key it by an index leading with the tenant
+/// column, and once they have run, `dev` serves its bearer that tenant alone.
+#[test]
+#[ignore = "requires TEST_DATABASE_URL"]
+fn dev_prints_the_statements_that_key_a_tenant_table_and_serves_it_once_they_ran() {
+    let _one = exclusive();
+    let fixture = Fixture::partitioned_with("PRIMARY KEY (id, tenant_id)");
+    let relation = format!("public.{}", fixture.table);
+    let shared = format!("{relation}_shared");
+    let tenant = [
+        "--table",
+        &shared,
+        "--tenant-column",
+        "tenant_id",
+        "--tenant",
+        "1",
+    ];
+    let mut refused = dev_command(&fixture, reserved_port(), &database_url());
+    refused.args(tenant);
+    let refused = output_within(refused, Duration::from_secs(60));
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    let index = format!("{}_by_tenant_id", fixture.table);
+    let statements = format!(
+        "CREATE UNIQUE INDEX CONCURRENTLY {index} ON {relation} (tenant_id, id); \
+         ALTER TABLE {relation} REPLICA IDENTITY USING INDEX {index};"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "table {relation} has a tenant_id column, but its key is id, tenant_id; \
+             a tenant's table leads its key with the tenant column. \
+             Key it by an index that does: {statements} Or rename"
+        )),
+        "{stderr}"
+    );
+
+    let mut client = Client::connect(&database_url(), NoTls).unwrap();
+    for statement in statements
+        .split(';')
+        .map(str::trim)
+        .filter(|statement| !statement.is_empty())
+    {
+        client.batch_execute(statement).unwrap();
+    }
+    let dev = Dev::start_with(&fixture, &tenant);
+    let (_, artifact) = served_artifact(dev.port, &fixture.bearer(), &[relation, shared]);
     assert!(holds(&artifact, "tenant-1-only"));
     assert!(holds(&artifact, "shared-row"));
     assert!(!holds(&artifact, "tenant-2-only"));

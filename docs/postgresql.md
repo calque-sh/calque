@@ -13,10 +13,14 @@ on the database, for Calque's own `calque_control`, `calque_internal` and
 nothing.
 
 Enrolled tables must be permanent, non-partitioned ordinary tables with
-supported columns and a primary key. The default replica identity, which
-PostgreSQL takes from the primary key, is enough. `REPLICA IDENTITY FULL` is
-accepted but makes PostgreSQL write the whole old row to the WAL on every
-update and delete; `NOTHING` and `USING INDEX` are refused.
+supported columns and a key. Calque identifies each row by its key: the
+primary key under the default replica identity, which PostgreSQL takes from
+the primary key, and under `REPLICA IDENTITY FULL`, which is accepted but
+makes PostgreSQL write the whole old row to the WAL on every update and
+delete. Under `REPLICA IDENTITY USING INDEX` the key is that index's key
+columns, in the index's order, and the table needs no primary key (see
+[Keying a table by an index](#keying-a-table-by-an-index)). `NOTHING` is
+refused.
 
 A supported column has one of these `pg_catalog` types: `bool`, `int2`,
 `int4`, `int8`, `float4`, `float8`, `numeric`, `text`, `varchar`, `bpchar`,
@@ -32,7 +36,7 @@ and stops when one grows past that. A page that
 loaded before a value was added orders that value after the labels it knows
 until it loads again. Any other type, an array, range, composite
 or extension type among them, is refused with `TYPE_CODEC_UNSUPPORTED`, and a
-generated column with `GENERATED_COLUMN_UNSUPPORTED`. A primary-key column
+generated column with `GENERATED_COLUMN_UNSUPPORTED`. A key column
 must be `bool`, `int2`, `int4`, `int8`, `text`, `varchar`, `uuid` or `bytea`,
 or an enum or domain carried as one of them
 (`PRIMARY_KEY_CODEC_UNSUPPORTED`), and a `text` or `varchar` key needs a
@@ -163,7 +167,7 @@ after its owner runs it moves the source. `calque dev` reads
 `calque.config.json` again every second and moves the source when its
 collections change, without a restart.
 
-The columns must include the primary key: `serve` and `dev` refuse a
+The columns must include the key: `serve` and `dev` refuse a
 collection that leaves out a key column before they create the publication,
 and enrollment refuses a list without one
 (`PUBLICATION_COLUMN_LIST_OMITS_KEY`). PostgreSQL refuses every update and
@@ -192,6 +196,40 @@ to its next schema generation, and the move puts back the definition the
 collections name when Calque's role owns the publication. Run with `--table` and no
 `calque.config.json`, `calque dev` creates its publication without a list, so
 every column of each table reaches the browser.
+
+## Keying a table by an index
+
+A tenant's table leads its key with the tenant column. A table keyed by `id`
+alone, with a `tenant_id` column beside it, keeps its primary key and is keyed
+by a unique index on both instead:
+
+```sql
+CREATE UNIQUE INDEX CONCURRENTLY tasks_by_tenant_id ON public.tasks (tenant_id, id);
+ALTER TABLE public.tasks REPLICA IDENTITY USING INDEX tasks_by_tenant_id;
+```
+
+`calque init --tenant-column` and `calque dev --tenant-column` print these
+statements for a table whose key does not lead with the column, preceded by
+`ALTER TABLE ... ALTER COLUMN tenant_id SET NOT NULL` when the column allows
+null. The collection's `primaryKey` then names the index's key columns,
+`["tenant_id", "id"]`, as `calque init` writes it. Building the index does
+not block writes; changing the replica identity takes a brief
+`ACCESS EXCLUSIVE` lock and moves the source to its next schema generation. A
+tenant's build reads its rows through the index.
+
+PostgreSQL logs the index's columns, not the primary key's, as the old key of
+an update or a delete, and only for a delete or an update that changes one of
+them. The publication's column list must hold them, and PostgreSQL refuses
+updates and deletes when it does not. The primary key still holds in
+PostgreSQL: an insert under an `id` another tenant's row has fails on it, and
+an `INSERT ... ON CONFLICT (id) DO UPDATE` that names another tenant updates
+the existing row, which stays with its own tenant.
+
+Dropping the index leaves the table with no replica identity, and PostgreSQL
+then refuses its updates and deletes while it is published. Calque stops
+delivery at the table's next change, refuses the table with
+`REPLICA_IDENTITY_INDEX_UNUSABLE` until a valid unique index is its replica
+identity again, and then serves it under the next schema generation.
 
 ## Schema changes
 
@@ -349,10 +387,11 @@ publication, `calque_sync` the role.
 | `NULLABLE_PRIMARY_KEY_INVALID` | A primary-key column allows null. | `ALTER TABLE tasks ALTER COLUMN id SET NOT NULL` |
 | `PRIMARY_KEY_CODEC_UNSUPPORTED` | A key column has a type outside the key types above, such as `numeric` or `timestamptz`. | Change the column to a key type, as in `ALTER TABLE tasks ALTER COLUMN k TYPE text USING k::text`, or add a surrogate key: `ALTER TABLE tasks DROP CONSTRAINT tasks_pkey, ADD COLUMN id bigint GENERATED ALWAYS AS IDENTITY, ADD PRIMARY KEY (id)` |
 | `PRIMARY_KEY_COLLATION_NONDETERMINISTIC` | A `text` or `varchar` key uses a nondeterministic collation. | `ALTER TABLE tasks ALTER COLUMN k TYPE text COLLATE "default"` |
-| `REPLICA_IDENTITY_INSUFFICIENT`, `CUSTOM_REPLICA_IDENTITY_UNSUPPORTED` | The replica identity is `NOTHING`, or `USING INDEX`. | `ALTER TABLE tasks REPLICA IDENTITY DEFAULT` |
+| `REPLICA_IDENTITY_INSUFFICIENT` | The replica identity is `NOTHING`. | `ALTER TABLE tasks REPLICA IDENTITY DEFAULT` |
+| `REPLICA_IDENTITY_INDEX_UNUSABLE` | The replica identity is `USING INDEX`, but no index carries it, as after the index was dropped. | `ALTER TABLE tasks REPLICA IDENTITY USING INDEX tasks_by_tenant_id`, naming a unique index on `NOT NULL` columns, or `ALTER TABLE tasks REPLICA IDENTITY DEFAULT` |
 | `PUBLICATION_ROW_FILTER_UNSUPPORTED` | The publication lists the table with a `WHERE` clause. | Publish every row. `SET TABLE` replaces the list, so name every table: `ALTER PUBLICATION calque_app SET TABLE public.tasks, public.projects` |
 | `ROW_LEVEL_SECURITY_ACTIVE` | Row-level security applies to Calque's role on the table: the role does not own it, or the table forces its policies on the owner too. | `ALTER ROLE calque_sync BYPASSRLS`, as a superuser or a role that has `BYPASSRLS` |
-| `PUBLICATION_COLUMN_LIST_OMITS_KEY` | The publication's column list leaves out a primary-key column. | Add the column to the collection's `columns`, or to the list, as in `ALTER PUBLICATION calque_app SET TABLE public.tasks (id, title), public.projects` |
+| `PUBLICATION_COLUMN_LIST_OMITS_KEY` | The publication's column list leaves out a column of the key. | Add the column to the collection's `columns`, or to the list, as in `ALTER PUBLICATION calque_app SET TABLE public.tasks (id, title), public.projects` |
 | `PUBLICATION_COLUMN_LIST_WITH_FULL_IDENTITY` | The publication lists the columns of a table with `REPLICA IDENTITY FULL`, on which PostgreSQL then refuses every update and delete. | Publish the table whole, or `ALTER TABLE tasks REPLICA IDENTITY DEFAULT` |
 | `TYPE_CODEC_UNSUPPORTED` | A column has a type outside the list above, such as an array or a range. | Leave the column out of the publication's column list, change the type, as in `ALTER TABLE tasks ALTER COLUMN tags TYPE jsonb USING to_jsonb(tags)`, or enroll a projection table without the column. |
 | `GENERATED_COLUMN_UNSUPPORTED` | A published column is generated. | Leave it out of the publication's column list. For a stored one, `ALTER TABLE tasks ALTER COLUMN total DROP EXPRESSION` keeps its values in an ordinary column. PostgreSQL does not allow that on a virtual one: add an ordinary column, copy the values into it, drop the generated column and rename the new one. |

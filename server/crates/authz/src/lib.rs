@@ -163,7 +163,7 @@ pub struct TablePermitDefinition {
 
 /// How a partitioned policy splits the source: the principal attribute that
 /// carries a caller's partition value, and each partitioned table's partition
-/// column, which must lead its primary key. Every other permitted table is
+/// column, which must lead its key. Every other permitted table is
 /// shared, delivered whole to every partition.
 #[derive(Debug, Clone)]
 pub struct PartitionDefinition {
@@ -210,7 +210,7 @@ impl AuthorizationPolicy {
     }
 
     /// [`Self::compile_for_registry`] for a partitioned policy. Each
-    /// partitioned table's column must lead the primary key the registry
+    /// partitioned table's column must lead the key the registry
     /// read from PostgreSQL, and every partition column must be of one type a
     /// grant attribute can carry.
     pub fn compile_partitioned_for_registry(
@@ -471,7 +471,7 @@ pub enum PolicyError {
     NoPartitionedTable,
     #[error("a partitioned table is not permitted by the policy")]
     PartitionedTableNotPermitted,
-    #[error("a partition column must lead its table's primary key")]
+    #[error("a partition column must lead its table's key")]
     PartitionColumnNotLeadingKey,
     #[error("a partition column must be int2, int4, int8 or uuid")]
     UnsupportedPartitionType,
@@ -914,9 +914,10 @@ fn compile_table(
     if primary_key.is_empty() {
         return Err(PolicyError::MissingIdentity);
     }
-    // Replica identity DEFAULT (the primary key) or FULL. NOTHING and USING
-    // INDEX leave updates and deletes without an identity this crate checked.
-    if !matches!(table.inspection.replica_identity, 'd' | 'f') {
+    // Replica identity DEFAULT or FULL, keyed by the primary key, or USING
+    // INDEX, keyed by that index. NOTHING leaves updates and deletes without
+    // a key.
+    if !matches!(table.inspection.replica_identity, 'd' | 'f' | 'i') {
         return Err(PolicyError::MissingIdentity);
     }
 
