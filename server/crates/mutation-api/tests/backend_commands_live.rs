@@ -553,12 +553,18 @@ fn an_open_command_holds_its_epoch() {
     let role = backend.role.clone();
     let source = backend.source.clone();
     assert!(install_backend_commands(&mut backend.owner, &source, &next, &role).is_err());
-    // A restart of the same epoch waits for nothing, and neither does another
-    // command.
+    // A restart of the same epoch does not wait for the open command, and
+    // neither does another command. Either would wait until the commit below,
+    // so the bound only has to outlast another test's install, which holds the
+    // lock every install takes.
+    backend
+        .owner
+        .batch_execute("SET lock_timeout = '10s'")
+        .unwrap();
     let epoch = backend.epoch.clone();
     install_backend_commands(&mut backend.owner, &source, &epoch, &role).unwrap();
     let mut other = backend.connect();
-    other.batch_execute("SET lock_timeout = '300ms'").unwrap();
+    other.batch_execute("SET lock_timeout = '10s'").unwrap();
     assert_eq!(accept(&mut other, &backend.request()), Ok(true));
 
     transaction.commit().unwrap();
