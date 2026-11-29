@@ -448,6 +448,42 @@ pub fn mark_canonical_receipts(
     usize::try_from(updated).map_err(|_| MutationBatchError::InvalidRequest)
 }
 
+/// Whether this session sees the receipt of every named mutation, whichever
+/// source accepted it.
+pub fn receipts_visible(
+    client: &mut Client,
+    mutation_ids: &BTreeSet<MutationId>,
+) -> Result<bool, MutationBatchError> {
+    let ids = mutation_ids
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    let visible: i64 = client
+        .query_one(
+            "SELECT count(*) FROM calque_internal.mutation_receipts WHERE mutation_id = ANY($1)",
+            &[&ids],
+        )
+        .map_err(MutationBatchError::CanonicalReceiptState)?
+        .get(0);
+    Ok(usize::try_from(visible) == Ok(mutation_ids.len()))
+}
+
+/// Whether the transaction still holds the lock on its own id, which
+/// PostgreSQL releases once other sessions see its commit.
+pub fn transaction_in_progress(client: &mut Client, xid: u32) -> Result<bool, MutationBatchError> {
+    client
+        .query_one(
+            "SELECT EXISTS (
+                 SELECT FROM pg_catalog.pg_locks
+                  WHERE locktype = 'transactionid' AND transactionid = $1::text::xid
+                    AND mode = 'ExclusiveLock' AND granted
+             )",
+            &[&xid.to_string()],
+        )
+        .map(|row| row.get(0))
+        .map_err(MutationBatchError::CanonicalReceiptState)
+}
+
 fn names_transaction(stored: Vec<u8>, server_transaction_id: &[u8; 16]) -> bool {
     stored.len() == server_transaction_id.len()
         && bool::from(stored.ct_eq(server_transaction_id.as_slice()))

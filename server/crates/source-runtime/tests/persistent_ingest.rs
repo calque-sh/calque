@@ -326,6 +326,30 @@ fn receipt_failure_blocks_feedback_then_replay_marks_receipt_and_acks() {
         .unwrap();
     transaction.commit().unwrap();
 
+    // A receipt of another transaction is visible, and fails only when it is
+    // marked.
+    let authorization_generation = i64::try_from(authorization_policy.generation()).unwrap();
+    source
+        .execute(
+            "INSERT INTO calque_internal.mutation_receipts (
+                 mutation_id, source_id, source_epoch, authorization_generation,
+                 authorization_policy_hash, authorization_scope_hash,
+                 command_name, command_version, canonical_input_sha256,
+                 server_transaction_id, device_id, client_instance_id
+             ) VALUES ($1, $2, $3, $4, $5, $6, 'test.commit', 1, $7, $8, 'device', 'client')",
+            &[
+                &mutation_id,
+                &source_id.as_str(),
+                &epoch.as_str(),
+                &authorization_generation,
+                &authorization_policy.hash().as_bytes().as_slice(),
+                &&[17_u8; 32][..],
+                &&[29_u8; 32][..],
+                &&[74_u8; 16][..],
+            ],
+        )
+        .unwrap();
+
     let first_observer = Arc::new(RecordingObserver::default());
     let first = ingest_until_decided(
         &mut session_a,
@@ -381,25 +405,11 @@ fn receipt_failure_blocks_feedback_then_replay_marks_receipt_and_acks() {
         .get(0);
     assert_eq!(parse_lsn(&checkpoint).unwrap(), initial_lsn);
 
-    let authorization_generation = i64::try_from(authorization_policy.generation()).unwrap();
     source
         .execute(
-            "INSERT INTO calque_internal.mutation_receipts (
-                 mutation_id, source_id, source_epoch, authorization_generation,
-                 authorization_policy_hash, authorization_scope_hash,
-                 command_name, command_version, canonical_input_sha256,
-                 server_transaction_id, device_id, client_instance_id
-             ) VALUES ($1, $2, $3, $4, $5, $6, 'test.commit', 1, $7, $8, 'device', 'client')",
-            &[
-                &mutation_id,
-                &source_id.as_str(),
-                &epoch.as_str(),
-                &authorization_generation,
-                &authorization_policy.hash().as_bytes().as_slice(),
-                &&[17_u8; 32][..],
-                &&[29_u8; 32][..],
-                &&server_transaction_id[..],
-            ],
+            "UPDATE calque_internal.mutation_receipts SET server_transaction_id = $2
+              WHERE mutation_id = $1",
+            &[&mutation_id, &&server_transaction_id[..]],
         )
         .unwrap();
 
@@ -1006,6 +1016,28 @@ fn a_marker_of_another_source_is_appended_and_marks_nothing() {
     assert_eq!(stats.committed_transactions, 2);
     assert_eq!(session.slot().confirmed_flush_lsn, stats.flushed_lsn);
     assert_eq!(fixture.take_receipt(&mutation_id), None);
+    fixture.remove(session);
+}
+
+/// A page acknowledges a write from its receipt, so the log never holds a
+/// write whose receipt no session sees.
+#[test]
+#[ignore = "requires CALQUE_SOURCE_DATABASE_URL or TEST_DATABASE_URL"]
+fn a_marker_without_a_receipt_is_not_appended() {
+    let _logical_stream = LogicalStreamLock::acquire(&database_url().unwrap());
+    let mut fixture = GroupFixture::start("no_receipt");
+    install_metadata(&mut fixture.source).unwrap();
+    fixture.commit_marked(&format!("mutation-{}", unique_suffix()), &[67; 16]);
+    let mut session = fixture.establish();
+
+    let refused = session
+        .ingest_bounded(&fixture.registry, &fixture.policy, fixture.config(1))
+        .unwrap_err();
+    assert_eq!(
+        refused.disposition(),
+        PersistentIngestDisposition::OperatorAction
+    );
+    assert_eq!(fixture.canonical_state().0, Vec::<i64>::new());
     fixture.remove(session);
 }
 

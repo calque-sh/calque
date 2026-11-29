@@ -16,7 +16,9 @@ use cdc_ingest::{
     FenceAuthority as IngestFenceAuthority, FenceError as IngestFenceError, IngestError,
     IngestSession, LeaseEpoch, SchemaNormalizer, SourceLease,
 };
-use mutation_api::{mark_canonical_receipts, MutationBatchError};
+use mutation_api::{
+    mark_canonical_receipts, receipts_visible, transaction_in_progress, MutationBatchError,
+};
 use pg_walstream::{
     CancellationToken, PgReplicationConnection, ReplicationError, StandbyStatusUpdateBoundary,
     StandbyStatusUpdateObserver,
@@ -41,6 +43,10 @@ const FEEDBACK_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// The mutation-receipt connection's `statement_timeout`; its replies are
 /// bounded a margin past it.
 const RECEIPT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a commit the logical stream carries may take to turn visible
+/// before the session starts again from its checkpoint.
+const RECEIPT_VISIBLE_WITHIN: Duration = Duration::from_secs(2);
+const RECEIPT_VISIBLE_POLL: Duration = Duration::from_millis(2);
 /// The most source transactions one append group holds.
 const MAX_GROUP_TRANSACTIONS: usize = 256;
 /// The most CopyData bytes read to fill one append group after its first
@@ -574,7 +580,8 @@ fn ingest_disposition(error: &IngestError) -> PersistentIngestDisposition {
             error.downcast_ref::<ReceiptMarkError>().map_or(
                 PersistentIngestDisposition::OperatorAction,
                 |error| match error {
-                    ReceiptMarkError::State(MutationBatchError::CanonicalReceiptState(_)) => {
+                    ReceiptMarkError::CommitNotVisible
+                    | ReceiptMarkError::State(MutationBatchError::CanonicalReceiptState(_)) => {
                         PersistentIngestDisposition::Retry
                     }
                     ReceiptMarkError::InvalidMarker | ReceiptMarkError::State(_) => {
@@ -711,13 +718,17 @@ type RuntimeIngestSession = IngestSession<
 >;
 
 struct CanonicalMutationMarker {
+    postgres_xid: u32,
     server_transaction_id: [u8; 16],
     mutation_ids: BTreeSet<MutationId>,
 }
 
 impl DurableAppender for ReceiptMarkingAppender {
-    /// Appends the group in one canonical-log commit, then marks mutation
-    /// receipts in group order.
+    /// Waits until the group's mutation receipts are visible, appends the group
+    /// in one canonical-log commit, then marks the receipts in group order.
+    ///
+    /// The receipts come first because a page acknowledges a write from its
+    /// visible receipt: once the log holds the write, a page can read past it.
     ///
     /// A group with no mutation receipts advances the durable checkpoint to
     /// its last WAL end in that same commit. A group with receipts leaves the
@@ -741,6 +752,12 @@ impl DurableAppender for ReceiptMarkingAppender {
         }
         let checkpoint_is_durable = receipts.iter().all(Option::is_none);
         let checkpoint = checkpoint.filter(|_| checkpoint_is_durable);
+        await_visible_receipts(
+            &mut self.receipts,
+            receipts.iter().flatten(),
+            RECEIPT_VISIBLE_WITHIN,
+        )
+        .map_err(|error| AppendFailure::Other(Box::new(error)))?;
         self.observer
             .observe(PersistentIngestBoundary::BeforeCanonicalAppend);
         let outcomes = self.log.append_group(entries, checkpoint)?;
@@ -809,8 +826,52 @@ fn connect_receipts(source_connection: &str) -> Result<Client, PersistentIngestE
 enum ReceiptMarkError {
     #[error("canonical mutation marker identity is malformed")]
     InvalidMarker,
+    #[error("a mutation's commit is in the logical stream and not visible yet; a synchronous standby that does not answer holds it there")]
+    CommitNotVisible,
     #[error("canonical mutation receipt marking failed")]
     State(#[source] MutationBatchError),
+}
+
+/// Returns once every marker's receipt is visible. PostgreSQL sends a commit to
+/// the logical stream when its record is flushed and shows it to other
+/// sessions after that: under synchronous replication, once the standby has
+/// answered. A marker whose transaction has ended without a receipt has none.
+fn await_visible_receipts<'a>(
+    client: &mut Client,
+    markers: impl Iterator<Item = &'a CanonicalMutationMarker> + Clone,
+    within: Duration,
+) -> Result<(), ReceiptMarkError> {
+    let mutation_ids: BTreeSet<MutationId> = markers
+        .clone()
+        .flat_map(|marker| marker.mutation_ids.iter().cloned())
+        .collect();
+    if mutation_ids.is_empty()
+        || receipts_visible(client, &mutation_ids).map_err(ReceiptMarkError::State)?
+    {
+        return Ok(());
+    }
+    let deadline = Instant::now() + within;
+    for marker in markers {
+        loop {
+            // Read before the receipts: a commit that ends between the two has
+            // a receipt to see.
+            let in_progress = transaction_in_progress(client, marker.postgres_xid)
+                .map_err(ReceiptMarkError::State)?;
+            if receipts_visible(client, &marker.mutation_ids).map_err(ReceiptMarkError::State)? {
+                break;
+            }
+            if !in_progress {
+                return Err(ReceiptMarkError::State(
+                    MutationBatchError::CanonicalReceiptBindingMismatch,
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(ReceiptMarkError::CommitNotVisible);
+            }
+            std::thread::sleep(RECEIPT_VISIBLE_POLL);
+        }
+    }
+    Ok(())
 }
 
 fn mutation_receipt_marker(
@@ -831,6 +892,7 @@ fn mutation_receipt_marker(
         .map_err(|_| ReceiptMarkError::InvalidMarker)?;
     let mutation_ids = transaction.mutation_ids.iter().cloned().collect();
     Ok(Some(CanonicalMutationMarker {
+        postgres_xid: transaction.key.postgres_xid,
         server_transaction_id,
         mutation_ids,
     }))
@@ -1446,14 +1508,158 @@ mod tests {
 
     use super::*;
 
+    fn live_source_url() -> String {
+        std::env::var("CALQUE_SOURCE_DATABASE_URL")
+            .or_else(|_| std::env::var("TEST_DATABASE_URL"))
+            .expect("live source database URL")
+    }
+
+    /// Begins a transaction that holds an uncommitted receipt, and returns the
+    /// marker it would send. An open transaction is what a commit waiting for
+    /// its standby looks like to every other session.
+    fn begin_receipt(client: &mut Client, mutation_id: &str) -> CanonicalMutationMarker {
+        client
+            .execute("BEGIN", &[])
+            .and_then(|_| {
+                client.execute(
+                    "INSERT INTO calque_internal.mutation_receipts (
+                         mutation_id, source_id, source_epoch, authorization_generation,
+                         authorization_policy_hash, authorization_scope_hash,
+                         command_name, command_version, canonical_input_sha256,
+                         server_transaction_id, device_id
+                     ) VALUES ($1, 'await-source', 'epoch-1', 1, $2, $2, 'test.await', 1, $2, $3, 'device')",
+                    &[&mutation_id, &&[17_u8; 32][..], &&[71_u8; 16][..]],
+                )
+            })
+            .unwrap();
+        let postgres_xid: String = client
+            .query_one("SELECT pg_current_xact_id()::xid::text", &[])
+            .unwrap()
+            .get(0);
+        CanonicalMutationMarker {
+            postgres_xid: postgres_xid.parse().unwrap(),
+            server_transaction_id: [71; 16],
+            mutation_ids: BTreeSet::from([MutationId::new(mutation_id).unwrap()]),
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CALQUE_SOURCE_DATABASE_URL or TEST_DATABASE_URL"]
+    fn a_receipt_is_waited_for_until_its_commit_is_visible() {
+        let url = live_source_url();
+        let mut receipts = connect_receipts(&url).unwrap();
+        mutation_api::install_metadata(&mut receipts).unwrap();
+        let tag = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let mut writers = [(), ()].map(|()| Client::connect(&url, postgres::NoTls).unwrap());
+        let [first, second] = &mut writers;
+        let markers = [
+            begin_receipt(first, &format!("first-{tag}")),
+            begin_receipt(second, &format!("second-{tag}")),
+        ];
+        let wait = |receipts: &mut Client, markers: &[CanonicalMutationMarker], within| {
+            let started = Instant::now();
+            let waited =
+                await_visible_receipts(receipts, markers.iter(), Duration::from_millis(within));
+            (waited, started.elapsed())
+        };
+
+        assert!(wait(&mut receipts, &[], 0).0.is_ok());
+        let (waited, elapsed) = wait(&mut receipts, &markers, 100);
+        assert!(matches!(waited, Err(ReceiptMarkError::CommitNotVisible)));
+        assert!(
+            elapsed >= Duration::from_millis(100) && elapsed < Duration::from_secs(5),
+            "{elapsed:?}"
+        );
+
+        // The commits turn visible out of the stream's order.
+        second.batch_execute("COMMIT").unwrap();
+        let mut first_writer = Client::connect(&url, postgres::NoTls).unwrap();
+        std::mem::swap(&mut first_writer, first);
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            first_writer.batch_execute("COMMIT").unwrap();
+        });
+        let (waited, elapsed) = wait(&mut receipts, &markers, 10_000);
+        late.join().unwrap();
+        waited.unwrap();
+        assert!(
+            elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(5),
+            "{elapsed:?}"
+        );
+        assert!(wait(&mut receipts, &markers, 0).0.is_ok());
+
+        // A transaction that ended without its receipt has none to wait for,
+        // whatever else is in progress.
+        let absent = begin_receipt(second, &format!("absent-{tag}"));
+        second.batch_execute("ROLLBACK").unwrap();
+        begin_receipt(first, &format!("unrelated-{tag}"));
+        let [seen, _] = markers;
+        let (waited, elapsed) = wait(&mut receipts, &[seen, absent], 10_000);
+        assert!(matches!(
+            waited,
+            Err(ReceiptMarkError::State(
+                MutationBatchError::CanonicalReceiptBindingMismatch
+            ))
+        ));
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        receipts
+            .execute(
+                "DELETE FROM calque_internal.mutation_receipts WHERE mutation_id LIKE '%' || $1",
+                &[&tag],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_marker_names_the_transaction_that_carries_it() {
+        let entry = CanonicalEntry::Transaction(canonical_log::CanonicalTransaction {
+            key: canonical_log::TransactionKey {
+                source_epoch: SourceEpoch::new("epoch-1").unwrap(),
+                end_lsn: "0/20".to_owned(),
+                postgres_xid: 4_242,
+            },
+            transaction_id: format!("mutation:{}", hex::encode([71_u8; 16])),
+            begin_lsn: "0/10".to_owned(),
+            commit_lsn: "0/18".to_owned(),
+            commit_time_unix_micros: 1,
+            operations: Vec::new(),
+            mutation_ids: vec![MutationId::new("mutation-1").unwrap()],
+        });
+        let marker = mutation_receipt_marker(&entry).unwrap().unwrap();
+        assert_eq!(marker.postgres_xid, 4_242);
+        assert_eq!(marker.server_transaction_id, [71; 16]);
+    }
+
+    #[test]
+    fn a_commit_that_is_not_visible_in_time_is_retried() {
+        let disposition = |error: ReceiptMarkError| {
+            ingest_disposition(&IngestError::Append(AppendFailure::Other(Box::new(error))))
+        };
+        assert_eq!(
+            disposition(ReceiptMarkError::CommitNotVisible),
+            PersistentIngestDisposition::Retry
+        );
+        assert_eq!(
+            disposition(ReceiptMarkError::State(
+                MutationBatchError::CanonicalReceiptBindingMismatch
+            )),
+            PersistentIngestDisposition::OperatorAction
+        );
+    }
+
     /// A receipt request whose server stops answering fails once the
     /// connection's reply bound runs out, 5 s after it began.
     #[test]
     #[ignore = "requires CALQUE_SOURCE_DATABASE_URL or TEST_DATABASE_URL"]
     fn a_receipt_request_whose_server_stops_answering_fails_at_its_reply_bound() {
-        let url = std::env::var("CALQUE_SOURCE_DATABASE_URL")
-            .or_else(|_| std::env::var("TEST_DATABASE_URL"))
-            .expect("live source database URL");
+        let url = live_source_url();
         let relay = postgres_connect::relay::SilenceableRelay::start(&url);
         let mut receipts = connect_receipts(relay.url()).unwrap();
         relay.silence();
