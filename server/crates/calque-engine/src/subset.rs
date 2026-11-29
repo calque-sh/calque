@@ -158,6 +158,7 @@ async fn publish_subset(
         cut,
         fence,
         cancellation,
+        brotli: _,
     } = request;
     let mut catalog = SqliteArtifactCatalog::open(catalog_path)?;
     let published = published_at(&catalog, query, cut)?;
@@ -420,6 +421,7 @@ mod tests {
                     cut: &self.parent.manifest().pit.snapshot_cursor,
                     fence: &fence,
                     cancellation: &cancellation,
+                    brotli: None,
                 },
                 &self.plan,
                 tables,
@@ -745,6 +747,7 @@ mod tests {
                 cut: &fixture.parent.manifest().pit.snapshot_cursor,
                 fence: &fence,
                 cancellation: &cancellation,
+                brotli: None,
             },
             &fixture.plan,
             &projects,

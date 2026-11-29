@@ -1334,10 +1334,22 @@ provided all of these hold:
 - the generation being served has a published artifact.
 
 A re-cut does not wait for the zstd and brotli encodes of the cut before it,
-and cancels them when it starts; they start again if the re-cut fails. Under
-writes that keep a re-cut due, an encode longer than the interval never
-finishes, and bootstraps are planned with the representation the cut was
-published with.
+and cancels them when it starts; they start again if the re-cut fails. A
+re-cut's brotli encode starts only where it is projected to end before the
+next re-cut. The projection uses the cut's age, the tail's growth since the
+cut, the interval, and how long the last re-cut's brotli encode took or ran
+before it was cancelled. Otherwise the encode is left for later and the log
+says `brotli encode deferred`. Once writes slow enough for it to fit,
+maintenance starts it for the newest cut and logs `deferred brotli encode
+started`. A first publication's, a fenced generation's, a tenant's and a
+standalone narrow copy's encodes are never left for later.
+
+Under writes that keep a re-cut due, the level-19 encode ends inside the
+interval and the brotli encode never starts, so bootstraps are planned with
+level 19, or level 12 until level 19 is published. At 220 tx/s on 100k rows
+calque spent 0.52 CPU seconds a second, against 1.05 when each re-cut's
+brotli encode ran until the next re-cut cancelled it, for the same bytes and
+paint.
 
 A re-cut's build and its encodes run in the scheduler's background class: on
 macOS the background QoS class, which runs them on the slower cores with what

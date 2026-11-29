@@ -2714,6 +2714,96 @@ fn a_re_cut_hands_later_plans_a_newer_cut_and_keeps_live_plans_whole() {
     fixture.drop_source();
 }
 
+/// While writes keep a re-cut due, a re-cut's brotli encode, which the next
+/// re-cut would cancel, is left for later; once they stop, the newest cut's
+/// is started and published.
+#[test]
+#[ignore = "requires TEST_DATABASE_URL"]
+fn a_re_cut_leaves_its_brotli_encode_for_later_while_writes_keep_a_re_cut_due() {
+    let _exclusive = exclusive();
+    let fixture = Fixture::new("brotlidefer");
+    fixture.seed();
+    let mut serving = serve_with(
+        &fixture,
+        1,
+        &[
+            "--recut-tail-ratio",
+            "0.000001",
+            "--recut-min-interval",
+            "0",
+        ],
+    );
+    let stderr = serving.stderr.take().unwrap();
+    let deadline = Instant::now() + PUBLICATION_TIMEOUT;
+    let mut logged = Vec::new();
+    let mut row = 10;
+    let deferred = loop {
+        logged.extend(stderr.try_iter());
+        if let Some(at) = logged
+            .iter()
+            .position(|line| line.contains("brotli encode deferred"))
+        {
+            break at;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no brotli encode was deferred: {logged:#?}"
+        );
+        fixture.insert(row, &format!("write {row}"));
+        row += 1;
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let started = wait_for_line(
+        &stderr,
+        &mut logged,
+        deferred,
+        "deferred brotli encode started",
+        deadline,
+    );
+    wait_for_line(
+        &stderr,
+        &mut logged,
+        started,
+        "brotli-large-window artifact published",
+        deadline,
+    );
+    serving.stderr = Some(stderr);
+    assert!(serving.shutdown(), "serve must exit cleanly on SIGTERM");
+    fixture.drop_source();
+}
+
+/// The index of the first of `logged` after `after` that holds `needle`.
+fn logged_after(logged: &[String], after: usize, needle: &str) -> Option<usize> {
+    logged
+        .iter()
+        .enumerate()
+        .skip(after + 1)
+        .find_map(|(index, line)| line.contains(needle).then_some(index))
+}
+
+/// Reads serve's stderr into `logged` until a line after `after` holds
+/// `needle`, and returns its index.
+fn wait_for_line(
+    stderr: &std::sync::mpsc::Receiver<String>,
+    logged: &mut Vec<String>,
+    after: usize,
+    needle: &str,
+    deadline: Instant,
+) -> usize {
+    loop {
+        if let Some(at) = logged_after(logged, after, needle) {
+            return at;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "serve never logged {needle:?}: {logged:#?}"
+        );
+        if let Ok(line) = stderr.recv_timeout(Duration::from_millis(100)) {
+            logged.push(line);
+        }
+    }
+}
+
 /// A page that holds an older cut is planned it, and catches up from it,
 /// while the changes since it hold at most the keep ratio of the newest
 /// artifact. Once they hold more and no plan pins it, the cut is retired, the

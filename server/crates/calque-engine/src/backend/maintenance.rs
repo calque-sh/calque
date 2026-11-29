@@ -2,6 +2,7 @@
 //! re-cutting, and trimming the log behind them.
 
 use super::*;
+use crate::reencode::{BrotliGate, ReencodeOutcome};
 use sync_types::ArtifactId;
 
 /// A published artifact of an older cut: retired by its id, planned by its
@@ -176,7 +177,7 @@ impl LocalBackend {
                 if lowered {
                     crate::background::lower_current_thread("the re-encode");
                 }
-                backend.run_reencode(&prepared, &query, &cancellation, &span);
+                backend.run_reencode(&prepared, &query, &cancellation, &span, lowered);
             });
         if let Err(error) = spawned {
             tracing::warn!(generation, %error, "the published artifact was not re-encoded");
@@ -186,17 +187,21 @@ impl LocalBackend {
     /// Copies the artifact of each table set pages asked for out of the
     /// newest cut, re-encodes the cut's artifact, then the copies, and only
     /// then retires the artifacts they replace, so a page planned meanwhile
-    /// finds one.
+    /// finds one. A re-cut's brotli encodes start only where maintenance
+    /// projects that they end before the next re-cut, and are otherwise left
+    /// for it to start later.
     pub(super) fn run_reencode(
         &self,
         prepared: &PreparedLocalSource,
         query: &PublishedArtifactQuery,
         cancellation: &CancellationToken,
         span: &EncodingSpan,
+        recut: bool,
     ) {
         let Some(reencoder) = self.inner.reencoder.as_ref() else {
             return;
         };
+        let gate = recut.then(|| BrotliGate::new(&reencoder.brotli));
         let generation = prepared.policy.generation();
         let _serial = reencoder
             .serial
@@ -244,10 +249,12 @@ impl LocalBackend {
                 cut: &cut,
                 fence: &self.inner.fence_lock,
                 cancellation,
+                brotli: gate.as_ref(),
             },
             || admits_reencode(&current_serving(&self.inner.serving), generation),
             |_| {},
         ));
+        let mut brotli_published = false;
         let mut replaced = match outcome {
             Ok((ReencodeOutcomes { zstd, brotli }, replaced)) => {
                 tracing::info!(
@@ -257,12 +264,20 @@ impl LocalBackend {
                     "re-encode finished"
                 );
                 match brotli {
-                    Some(Ok(outcome)) => tracing::info!(
+                    Some(Ok(ReencodeOutcome::Deferred)) => tracing::info!(
                         target: "calque::preparation",
                         generation,
-                        ?outcome,
-                        "brotli encode finished"
+                        "brotli encode deferred"
                     ),
+                    Some(Ok(outcome)) => {
+                        brotli_published = matches!(outcome, ReencodeOutcome::Published { .. });
+                        tracing::info!(
+                            target: "calque::preparation",
+                            generation,
+                            ?outcome,
+                            "brotli encode finished"
+                        );
+                    }
                     Some(Err(error)) => tracing::warn!(
                         generation,
                         %error,
@@ -274,6 +289,9 @@ impl LocalBackend {
             }
             Err(ReencodeError::Cancelled) => {
                 tracing::info!(generation, "re-encode cancelled");
+                if let Some(gate) = &gate {
+                    gate.ended(false, true);
+                }
                 return;
             }
             Err(error) => {
@@ -282,8 +300,11 @@ impl LocalBackend {
             }
         };
         replaced.extend(subsets.map_or_else(Vec::new, |(cut, copied)| {
-            self.encode_subsets(&runtime, &cut, &copied, cancellation)
+            self.encode_subsets(&runtime, &cut, &copied, cancellation, gate.as_ref())
         }));
+        if let Some(gate) = &gate {
+            gate.ended(brotli_published, cancellation.is_cancelled());
+        }
         span.close();
         self.retire_replaced(&runtime, &replaced, cancellation);
     }
@@ -444,6 +465,33 @@ impl LocalBackend {
             head.saturating_add(1).saturating_sub(retained),
             policy.threshold_bytes(newest.decoded_bytes),
         );
+
+        // A re-cut's brotli encodes start only where they would end before
+        // the next re-cut; under steady writes they never would, and that
+        // re-cut would cancel them. Once writes slow enough, maintenance
+        // starts the ones left for later.
+        if let Some(reencoder) = self.inner.reencoder.as_ref() {
+            let cut_age = newest.cut_at.map(|at| {
+                Duration::from_micros(u64::try_from(now.saturating_sub(at)).unwrap_or(0))
+            });
+            let fits = policy.brotli_fits(
+                tail_bytes,
+                newest.decoded_bytes,
+                cut_age,
+                state.last_recut_started.map(|started| started.elapsed()),
+                reencoder.brotli.estimate(),
+            );
+            reencoder.brotli.project(fits);
+            if fits && !encoding && reencoder.brotli.take_deferred(&newest.cursor) {
+                tracing::info!(
+                    target: "calque::preparation",
+                    generation,
+                    tail_entries,
+                    "deferred brotli encode started"
+                );
+                self.spawn_recut_reencode(&prepared);
+            }
+        }
 
         // A due re-cut does not wait for the newest cut's encodes, and cancels
         // them: under steady writes the tail stays bounded by the interval

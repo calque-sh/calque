@@ -87,6 +87,43 @@ impl RecutPolicy {
             && !since_started.is_some_and(|elapsed| elapsed < self.min_interval)
     }
 
+    /// Whether a brotli encode starting now, expected to take `estimate`,
+    /// ends before the next re-cut would cancel it. That re-cut starts once
+    /// `min_interval` has passed since the newest cut, made `cut_age` ago,
+    /// and since the last re-cut started `since_started` ago, and once the
+    /// tail is due, projected at the rate it grew since the cut. With no
+    /// estimate or no cut time, or with re-cutting off, it fits.
+    pub(crate) fn brotli_fits(
+        &self,
+        tail_bytes: u64,
+        artifact_bytes: u64,
+        cut_age: Option<Duration>,
+        since_started: Option<Duration>,
+        estimate: Option<Duration>,
+    ) -> bool {
+        let (Some(estimate), Some(cut_age)) = (estimate, cut_age) else {
+            return true;
+        };
+        if self.tail_ratio <= 0.0 {
+            return true;
+        }
+        let threshold = self.threshold_bytes(artifact_bytes);
+        let due_in = if tail_bytes >= threshold {
+            Duration::ZERO
+        } else if tail_bytes == 0 {
+            return true;
+        } else {
+            let remaining = (threshold - tail_bytes) as f64 / tail_bytes as f64;
+            Duration::try_from_secs_f64(cut_age.as_secs_f64() * remaining).unwrap_or(Duration::MAX)
+        };
+        let rested_in = self.min_interval.saturating_sub(cut_age).max(
+            since_started.map_or(Duration::ZERO, |since| {
+                self.min_interval.saturating_sub(since)
+            }),
+        );
+        estimate < due_in.max(rested_in)
+    }
+
     /// The tail a re-cut starts at, in bytes; zero when re-cutting is off.
     pub(crate) fn threshold_bytes(&self, artifact_bytes: u64) -> u64 {
         if self.tail_ratio > 0.0 {
@@ -436,6 +473,45 @@ mod tests {
         assert!(!policy.due(31, 1_024));
         assert!(policy.due(32, 1_024));
         assert_eq!(policy.threshold_bytes(1_024), 32);
+    }
+
+    #[test]
+    fn a_brotli_encode_fits_only_if_it_ends_before_the_next_re_cut() {
+        let policy = RecutPolicy::default();
+        let seconds = Duration::from_secs;
+        let fits = |tail, age, since: Option<u64>, estimate| {
+            policy.brotli_fits(
+                tail,
+                1_024,
+                Some(seconds(age)),
+                since.map(seconds),
+                Some(seconds(estimate)),
+            )
+        };
+        // Steady writes: the tail was due within seconds, so the interval
+        // decides, and 40 s left of it holds a 39 s encode and not a 40 s one.
+        assert!(fits(32, 20, Some(20), 39));
+        assert!(!fits(32, 20, Some(20), 40));
+        // A re-cut started since the cut was made, and the interval runs
+        // from its start.
+        assert!(fits(32, 20, Some(10), 49));
+        assert!(!fits(32, 20, Some(10), 50));
+        // Slower writes: 8 bytes in 20 s reach 32 in another 60 s, past the
+        // interval's 40.
+        assert!(fits(8, 20, Some(20), 59));
+        assert!(!fits(8, 20, Some(20), 60));
+        // After a burst, the projection lengthens as the cut ages.
+        assert!(!fits(16, 30, None, 60));
+        assert!(fits(16, 90, None, 60));
+        // No writes since the cut, no estimate yet, or no re-cuts.
+        assert!(fits(0, 20, Some(20), 3_600));
+        assert!(policy.brotli_fits(32, 1_024, Some(seconds(20)), None, None));
+        assert!(policy.brotli_fits(32, 1_024, None, None, Some(seconds(3_600))));
+        let off = RecutPolicy {
+            tail_ratio: 0.0,
+            ..policy
+        };
+        assert!(off.brotli_fits(u64::MAX, 1, Some(seconds(0)), None, Some(seconds(3_600))));
     }
 
     #[test]

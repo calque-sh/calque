@@ -6,7 +6,7 @@ use sync_types::ArtifactId;
 
 use super::*;
 use crate::{
-    reencode::ReencodeOutcome,
+    reencode::{BrotliGate, ReencodeOutcome},
     subset::{copy_subset, encode_subset, MAX_SUBSETS},
 };
 
@@ -207,7 +207,7 @@ impl LocalBackend {
             return;
         };
         let copied = self.copy_subsets(&runtime, &cut, &sets, cancellation);
-        let replaced = self.encode_subsets(&runtime, &cut, &copied, cancellation);
+        let replaced = self.encode_subsets(&runtime, &cut, &copied, cancellation, None);
         self.retire_replaced(&runtime, &replaced, cancellation);
     }
 
@@ -240,6 +240,7 @@ impl LocalBackend {
         reencoder: &'a Reencoder,
         cut: &'a SubsetCut,
         cancellation: &'a CancellationToken,
+        brotli: Option<&'a BrotliGate<'a>>,
     ) -> ReencodeRequest<'a> {
         ReencodeRequest {
             state_root: &reencoder.config.state_root,
@@ -249,6 +250,7 @@ impl LocalBackend {
             cut: &cut.cursor,
             fence: &self.inner.fence_lock,
             cancellation,
+            brotli,
         }
     }
 
@@ -272,7 +274,7 @@ impl LocalBackend {
                 break;
             }
             let outcome = runtime.block_on(copy_subset(
-                self.subset_request(reencoder, cut, cancellation),
+                self.subset_request(reencoder, cut, cancellation, None),
                 &cut.plan,
                 tables,
                 || admits_reencode(&current_serving(&self.inner.serving), generation),
@@ -301,14 +303,16 @@ impl LocalBackend {
         copied
     }
 
-    /// Re-encodes the artifact of each of `sets` published at `cut`, and
-    /// returns what the re-encodes replace.
+    /// Re-encodes the artifact of each of `sets` published at `cut`, its
+    /// brotli encode as `brotli` decides, and returns what the re-encodes
+    /// replace.
     pub(super) fn encode_subsets(
         &self,
         runtime: &tokio::runtime::Runtime,
         cut: &SubsetCut,
         sets: &[BTreeSet<TableId>],
         cancellation: &CancellationToken,
+        brotli: Option<&BrotliGate<'_>>,
     ) -> Vec<ArtifactId> {
         let Some(reencoder) = self.inner.reencoder.as_ref() else {
             return Vec::new();
@@ -320,7 +324,7 @@ impl LocalBackend {
                 break;
             }
             let outcome = runtime.block_on(encode_subset(
-                self.subset_request(reencoder, cut, cancellation),
+                self.subset_request(reencoder, cut, cancellation, brotli),
                 &cut.plan,
                 tables,
                 || admits_reencode(&current_serving(&self.inner.serving), generation),

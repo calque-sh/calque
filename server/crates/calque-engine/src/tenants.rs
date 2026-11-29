@@ -2256,6 +2256,7 @@ impl Tenants {
                         cut: &cut.cursor,
                         fence: &inner.publish_fence,
                         cancellation: &cancellation,
+                        brotli: None,
                     },
                     || {
                         let mut state = self.state();

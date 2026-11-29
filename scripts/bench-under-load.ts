@@ -126,6 +126,7 @@ async function underLoadSample(
   showPage(run);
   const session = await openSession(run, true);
   try {
+    const startedAt = new Date().toISOString();
     const beforeGotoMs = await navigate(run, session);
     const failure = await awaitStablePaint(session, expected.grid, "grid");
     const frames = await session.capture.stop();
@@ -176,6 +177,7 @@ async function underLoadSample(
     const record = {
       kind: "under-load",
       n,
+      startedAt,
       verdict,
       failure: ended,
       problems,

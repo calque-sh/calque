@@ -18,8 +18,8 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex as StdMutex, PoisonError,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex as StdMutex, OnceLock, PoisonError,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -76,6 +76,106 @@ pub(crate) struct Reencoder {
     /// Re-encodes spawned whose encodes are not over yet. While any is, the
     /// re-cut gauge reads in progress.
     encoding: Arc<AtomicUsize>,
+    /// When a re-cut's brotli encodes run.
+    pub(crate) brotli: BrotliSchedule,
+}
+
+/// Whether a re-cut's brotli encodes start once its level-19 ones end, or are
+/// left for later because the next re-cut would cancel them first.
+/// Maintenance projects that each pass, from what the last of them took.
+pub(crate) struct BrotliSchedule {
+    fits: AtomicBool,
+    /// How long a re-cut's brotli encodes last took, from the first's start
+    /// to the end of the re-encode; after a cancel, at least as long as they
+    /// had run.
+    estimate: StdMutex<Option<Duration>>,
+    /// The cut whose brotli encodes were left for later.
+    deferred: StdMutex<Option<OpaqueCursor>>,
+}
+
+impl Default for BrotliSchedule {
+    fn default() -> Self {
+        Self {
+            fits: AtomicBool::new(true),
+            estimate: StdMutex::default(),
+            deferred: StdMutex::default(),
+        }
+    }
+}
+
+impl BrotliSchedule {
+    pub(crate) fn estimate(&self) -> Option<Duration> {
+        *self.estimate.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records maintenance's projection for the newest cut.
+    pub(crate) fn project(&self, fits: bool) {
+        self.fits.store(fits, Ordering::Release);
+    }
+
+    /// Whether the brotli encodes of `cut` were left for later, forgetting
+    /// that they were. A newer cut forgets an older one's.
+    pub(crate) fn take_deferred(&self, cut: &OpaqueCursor) -> bool {
+        self.deferred
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .is_some_and(|deferred| deferred == *cut)
+    }
+}
+
+/// One re-cut re-encode's decision on its brotli encodes, made when the
+/// first is about to start and kept for the rest.
+pub(crate) struct BrotliGate<'a> {
+    schedule: &'a BrotliSchedule,
+    starts: OnceLock<Option<Instant>>,
+}
+
+impl<'a> BrotliGate<'a> {
+    pub(crate) fn new(schedule: &'a BrotliSchedule) -> Self {
+        Self {
+            schedule,
+            starts: OnceLock::new(),
+        }
+    }
+
+    /// Whether the brotli encodes of `cut` start now. The first call decides,
+    /// and a cut left for later is recorded for maintenance to start again.
+    fn admits(&self, cut: &OpaqueCursor) -> bool {
+        self.starts
+            .get_or_init(|| {
+                if self.schedule.fits.load(Ordering::Acquire) {
+                    Some(Instant::now())
+                } else {
+                    *self
+                        .schedule
+                        .deferred
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(cut.clone());
+                    None
+                }
+            })
+            .is_some()
+    }
+
+    /// Records how long the brotli encodes took, once the re-encode ends: in
+    /// full when they published, and as a floor when they were cancelled.
+    pub(crate) fn ended(&self, published: bool, cancelled: bool) {
+        let Some(Some(started)) = self.starts.get() else {
+            return;
+        };
+        let took = started.elapsed();
+        let mut estimate = self
+            .schedule
+            .estimate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if cancelled {
+            *estimate = Some(estimate.map_or(took, |estimate| estimate.max(took)));
+        } else if published {
+            *estimate = Some(took);
+        }
+    }
 }
 
 /// One spawned re-encode's share of [`Reencoder::is_encoding`], given back
@@ -107,6 +207,7 @@ impl Reencoder {
             serial: StdMutex::new(()),
             current: StdMutex::new(current),
             encoding: Arc::default(),
+            brotli: BrotliSchedule::default(),
         }
     }
 
@@ -189,6 +290,9 @@ pub(crate) enum ReencodeOutcome {
     AlreadyPublished,
     /// Nothing is published for this query at a publication's own level.
     NothingToReencode,
+    /// The brotli encode was left for later: the next re-cut was projected
+    /// to start before it would end.
+    Deferred,
     /// The catalog refused the publication: the generation it was re-encoded
     /// under is retired. Nothing was published, and its object is deleted.
     Refused,
@@ -242,6 +346,9 @@ pub(crate) struct ReencodeRequest<'a> {
     /// The backend's fence lock, held shared while the catalog asks `admit`.
     pub(crate) fence: &'a RwLock<()>,
     pub(crate) cancellation: &'a CancellationToken,
+    /// A re-cut's: whether its brotli encodes start now. Every other
+    /// re-encode runs them.
+    pub(crate) brotli: Option<&'a BrotliGate<'a>>,
 }
 
 /// One stage's outcome, and the published artifacts its result replaces.
@@ -275,6 +382,7 @@ async fn zstd_stage(
         cut,
         fence,
         cancellation,
+        brotli: _,
     } = request;
     let mut catalog = SqliteArtifactCatalog::open(catalog_path)?;
     let (reencoded, replaced): (Vec<_>, Vec<_>) = published_at(&catalog, query, cut)?
@@ -414,6 +522,7 @@ async fn brotli_stage(
         cut,
         fence,
         cancellation,
+        brotli: _,
     } = request;
     let mut catalog = SqliteArtifactCatalog::open(catalog_path)?;
     let (encoded_already, replaced): (Vec<_>, Vec<_>) = published_at(&catalog, query, cut)?
@@ -636,25 +745,28 @@ async fn encode_stages(
         zstd.outcome,
         ReencodeOutcome::Published { .. } | ReencodeOutcome::AlreadyPublished
     );
-    let brotli = if level_19_is_published {
-        match brotli_stage(request, &admit, &mut on_stage).await {
-            Err(ReencodeError::Cancelled) => return Err(ReencodeError::Cancelled),
-            Err(error) => Some(Err(error)),
-            Ok(staged) => {
-                for manifest in staged.replaced {
-                    let known = replaced.iter().any(|known| {
-                        known.manifest().artifact_id == manifest.manifest().artifact_id
-                    });
-                    if !known {
-                        replaced.push(manifest);
+    let brotli =
+        if level_19_is_published && request.brotli.is_some_and(|gate| !gate.admits(request.cut)) {
+            Some(Ok(ReencodeOutcome::Deferred))
+        } else if level_19_is_published {
+            match brotli_stage(request, &admit, &mut on_stage).await {
+                Err(ReencodeError::Cancelled) => return Err(ReencodeError::Cancelled),
+                Err(error) => Some(Err(error)),
+                Ok(staged) => {
+                    for manifest in staged.replaced {
+                        let known = replaced.iter().any(|known| {
+                            known.manifest().artifact_id == manifest.manifest().artifact_id
+                        });
+                        if !known {
+                            replaced.push(manifest);
+                        }
                     }
+                    Some(Ok(staged.outcome))
                 }
-                Some(Ok(staged.outcome))
             }
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
     Ok((
         ReencodeOutcomes {
             zstd: zstd.outcome,
@@ -917,6 +1029,7 @@ pub(crate) mod tests {
                 cut: &self.published.manifest().pit.snapshot_cursor,
                 fence,
                 cancellation,
+                brotli: None,
             }
         }
 
@@ -1957,6 +2070,98 @@ pub(crate) mod tests {
             ]
         );
         assert_no_brotli_artifact(&fixture);
+    }
+
+    /// A re-cut's re-encode whose brotli encode would not end before the next
+    /// re-cut publishes level 19 and leaves the brotli one for later; once it
+    /// would, the next run publishes it.
+    #[tokio::test]
+    async fn a_brotli_encode_left_for_later_is_published_by_the_next_run() {
+        let fixture = published().await;
+        let catalog_path = fixture.directory.path().join("catalog.sqlite3");
+        let fence = RwLock::new(());
+        let cancellation = CancellationToken::new();
+        let cut = &fixture.published.manifest().pit.snapshot_cursor;
+        let schedule = BrotliSchedule::default();
+        schedule.project(false);
+        let gate = BrotliGate::new(&schedule);
+        let outcomes = reencode_and_publish_brotli(
+            ReencodeRequest {
+                brotli: Some(&gate),
+                ..fixture.request(&catalog_path, &fence, &cancellation)
+            },
+            || true,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcomes.zstd,
+            ReencodeOutcome::Published {
+                artifact: fixture.reencoded_id()
+            }
+        );
+        assert!(matches!(
+            outcomes.brotli,
+            Some(Ok(ReencodeOutcome::Deferred))
+        ));
+        assert_eq!(published_ids(&fixture), [fixture.reencoded_id()]);
+        assert_eq!(brotli_work_directories(&fixture), 0);
+        gate.ended(false, false);
+        assert_eq!(schedule.estimate(), None);
+        assert!(schedule.take_deferred(cut));
+        assert!(!schedule.take_deferred(cut), "taken once");
+
+        schedule.project(true);
+        let gate = BrotliGate::new(&schedule);
+        let outcomes = reencode_and_publish_brotli(
+            ReencodeRequest {
+                brotli: Some(&gate),
+                ..fixture.request(&catalog_path, &fence, &cancellation)
+            },
+            || true,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcomes.zstd, ReencodeOutcome::AlreadyPublished);
+        assert_eq!(
+            outcomes.brotli.unwrap().unwrap(),
+            ReencodeOutcome::Published {
+                artifact: fixture.packed_id()
+            }
+        );
+        gate.ended(true, false);
+        assert!(schedule.estimate().is_some());
+        assert!(!schedule.take_deferred(cut));
+    }
+
+    /// A gate decides once, when its first brotli encode would start. A
+    /// published encode sets the estimate to what it took, and a cancelled one
+    /// only raises it.
+    #[test]
+    fn a_brotli_gate_decides_once_and_a_cancel_only_raises_the_estimate() {
+        let cut = OpaqueCursor::parse("cut").unwrap();
+        let schedule = BrotliSchedule::default();
+        *schedule.estimate.lock().unwrap() = Some(Duration::from_secs(60));
+        let gate = BrotliGate::new(&schedule);
+        assert!(gate.admits(&cut));
+        schedule.project(false);
+        assert!(gate.admits(&cut), "decided at the first encode");
+        gate.ended(false, true);
+        assert_eq!(schedule.estimate(), Some(Duration::from_secs(60)));
+        gate.ended(true, false);
+        assert!(schedule.estimate() < Some(Duration::from_secs(60)));
+        let deferring = BrotliGate::new(&schedule);
+        assert!(!deferring.admits(&cut));
+        schedule.project(true);
+        assert!(!deferring.admits(&cut), "decided at the first encode");
+        let before = schedule.estimate();
+        deferring.ended(true, true);
+        assert_eq!(schedule.estimate(), before, "nothing ran");
+        let newer = OpaqueCursor::parse("newer").unwrap();
+        assert!(!schedule.take_deferred(&newer), "a newer cut forgets it");
+        assert!(!schedule.take_deferred(&cut));
     }
 
     /// A plan made before the swap pins the level-12 artifact for as long as
