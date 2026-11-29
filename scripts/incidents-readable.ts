@@ -414,20 +414,27 @@ UPDATE incidents.issues SET
     "bench_index * 37",
   )}
 WHERE NOT is_sentinel;
-UPDATE incidents.events e SET message = (
-  SELECT left(l.line || ${fields("e.bench_index")}, greatest(octet_length(l.line), octet_length(e.message)))
-  FROM (SELECT CASE
-  WHEN e.level IN ('error', 'fatal') THEN ${filled(
-    pick(
-      ISSUES.map(([, line]) => line),
-      issueKey,
-    ),
-    "e.bench_index",
-  )}
-  WHEN e.level = 'warning' THEN ${filled(pick(WARNINGS, "e.bench_index * 13"), "e.bench_index")}
-  ELSE ${filled(pick(INFOS, "e.bench_index * 17"), "e.bench_index")}
-  END AS line) l
-)
+UPDATE incidents.events e SET
+  occurred_at = CASE
+    WHEN e.occurred_at >= timestamptz '2026-08-02 00:00:00+00' THEN
+      timestamptz '2026-08-09 00:00:00+00'
+        - (((e.bench_index * 29989) % 80000) * interval '7 seconds')
+    ELSE e.occurred_at
+  END,
+  message = (
+    SELECT left(l.line || ${fields("e.bench_index")}, greatest(octet_length(l.line), octet_length(e.message)))
+    FROM (SELECT CASE
+    WHEN e.level IN ('error', 'fatal') THEN ${filled(
+      pick(
+        ISSUES.map(([, line]) => line),
+        issueKey,
+      ),
+      "e.bench_index",
+    )}
+    WHEN e.level = 'warning' THEN ${filled(pick(WARNINGS, "e.bench_index * 13"), "e.bench_index")}
+    ELSE ${filled(pick(INFOS, "e.bench_index * 17"), "e.bench_index")}
+    END AS line) l
+  )
 WHERE NOT e.is_sentinel;
 UPDATE incidents.comments SET body = ${pick(COMMENTS, "bench_index * 7")}
 WHERE NOT is_sentinel;

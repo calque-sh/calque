@@ -5,19 +5,30 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Incident console, on Calque</title>
     <script>
-      // The load clock: from navigation until the frame after every panel
-      // holds its first result, which the page marks with data-ready.
       (() => {
+        const root = document.documentElement;
+        if (new URLSearchParams(location.search).has("record")) {
+          root.dataset.record = "1";
+          root.dataset.step = "1";
+          root.dataset.focus = "browser";
+        }
         const tick = (now) => {
-          const clock = document.getElementById("clock");
-          const root = document.documentElement;
-          if (clock && root.hasAttribute("data-ready")) {
+          const seconds = `${(now / 1000).toFixed(2)}s`;
+          const step1 = document.getElementById("step-1");
+          const loadClock = document.getElementById("load-clock");
+          const loadChip = document.getElementById("load-chip");
+          if (root.hasAttribute("data-ready")) {
             root.dataset.loadMs = String(now);
-            clock.textContent = `${(now / 1000).toFixed(2)} s`;
-            document.getElementById("clock-label").textContent = "Loaded in";
+            if (step1) step1.textContent = `1. Cold load · ${seconds}`;
+            if (loadClock) loadClock.textContent = seconds;
+            if (loadChip) {
+              loadChip.textContent = `Cold load · ${seconds}`;
+              loadChip.classList.remove("idle");
+            }
             return;
           }
-          if (clock) clock.textContent = `${(now / 1000).toFixed(2)} s`;
+          if (step1) step1.textContent = `1. Cold load · ${seconds}`;
+          if (loadClock) loadClock.textContent = seconds;
           requestAnimationFrame(tick);
         };
         requestAnimationFrame(tick);
@@ -25,23 +36,60 @@
     </script>
   </head>
   <body>
-    <header class="top">
-      <div class="brand">
-        <img
-          src="../../../../docs/assets/calque-logo-dark.svg"
-          alt=""
-          width="46"
-          height="26"
-        />
-        <span class="product">Incident console</span>
+    <div class="stage">
+      <div class="steps" aria-label="Demo steps">
+        <div class="step-pills">
+          <span id="step-1" class="step" data-step="1"
+            >1. Cold load · 0.00s</span
+          >
+          <span id="step-2" class="step" data-step="2">2. Query 80k rows</span>
+          <span id="step-3" class="step" data-step="3"
+            >3. Optimistic write</span
+          >
+          <span id="step-4" class="step" data-step="4"
+            >4. Live psql → browser</span
+          >
+        </div>
+        <div id="net-badge" class="net-badge"></div>
       </div>
-      <div id="status" class="status"></div>
-      <p class="clock">
-        <span id="clock-label">Loading</span> <b id="clock">0.00 s</b>
-      </p>
-    </header>
-    <div id="root" class="console"></div>
-    <footer id="narration"></footer>
+
+      <div class="panes">
+        <div class="win win-browser">
+          <header class="titlebar">
+            <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <img
+              class="logo"
+              src="../../../../docs/assets/calque-logo-dark.svg"
+              alt=""
+              width="24"
+              height="14"
+            />
+            <span class="url">Incident Console</span>
+            <div id="status" class="titlebar-right"></div>
+          </header>
+          <div id="root" class="console-body"></div>
+        </div>
+
+        <aside class="win win-terminal" aria-label="PostgreSQL terminal">
+          <header class="titlebar">
+            <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="url">psql · postgres:18</span>
+          </header>
+          <div class="term-body">
+            <div id="term-idle" class="term-idle">
+              <div class="term-meta">Connected to postgres:18 (calque_dev)</div>
+              <div class="term-meta">wal_level = logical · slot active</div>
+              <div class="term-prompt-idle">
+                <span class="prompt">pg=&gt;</span>
+                <span class="caret" aria-hidden="true"></span>
+              </div>
+            </div>
+            <div id="term-lines" class="term-lines"></div>
+            <div id="term-metric" class="sync-metric" hidden></div>
+          </div>
+        </aside>
+      </div>
+    </div>
     <script type="module" src="/src/showcase/main.ts"></script>
   </body>
 </html>

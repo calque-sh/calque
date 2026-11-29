@@ -5,14 +5,7 @@ import { useLayoutEffect, useState } from "react";
  * its first result; the clock in `showcase/index.html` stops on the next
  * frame.
  */
-const waiting = new Set([
-  "rows",
-  "levels",
-  "services",
-  "events",
-  "issue",
-  "statuses",
-]);
+const waiting = new Set(["rows", "levels", "events", "issue", "unresolved"]);
 
 export function useReady(panel: string, ready: boolean): void {
   useLayoutEffect(() => {

@@ -1,18 +1,18 @@
 import type { SyncStatus } from "@calque/client";
 import { SyncProvider, useLiveQuery, useSyncStatus } from "@calque/react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { client, db } from "../client.js";
 import { Events, type Filter } from "./events.js";
-import { Facets } from "./facets.js";
-import { Issues } from "./issues.js";
+import type { LiveSyncBadge } from "./facets.js";
+import { IssueBar } from "./issues.js";
 import { useProjects } from "./projects.js";
 import { useReady } from "./ready.js";
 
 const STATUS_LABELS: Record<SyncStatus["state"], string> = {
-  initializing: "Connecting",
-  preparing: "Preparing",
+  initializing: "Syncing",
+  preparing: "Syncing",
   ready: "Live",
   error: "Stopped",
   locked: "Signed out",
@@ -37,40 +37,71 @@ function Status() {
     ? tables.reduce((sum, table) => sum + (table.result[0]?.count ?? 0), 0)
     : undefined;
   useReady("rows", rows !== undefined);
+
+  const netBadge = document.getElementById("net-badge");
+
   return (
     <>
       <span className="sync" data-state={status.state}>
         {STATUS_LABELS[status.state]}
       </span>
-      {rows === undefined ? null : (
-        <span className="rows" data-rows={rows}>
-          {rows.toLocaleString("en-US")} rows in this tab
-        </span>
-      )}
       {"error" in status ? (
         <span className="failure" role="alert">
           {status.error.message}
         </span>
       ) : null}
+      {netBadge
+        ? createPortal(
+            rows === undefined ? (
+              <span>Syncing from PostgreSQL…</span>
+            ) : (
+              <>
+                <b data-rows={rows}>{rows.toLocaleString("en-US")}</b> rows in
+                tab · <b>0</b> API calls
+              </>
+            ),
+            netBadge,
+          )
+        : null}
     </>
   );
+}
+
+declare global {
+  interface Window {
+    __showcaseSetLiveSync?: (badge: LiveSyncBadge | undefined) => void;
+  }
 }
 
 function Console() {
   const [filter, setFilter] = useState<Filter>({
     level: undefined,
-    service: undefined,
     order: "newest",
     since: undefined,
   });
+  const [liveSync, setLiveSync] = useState<LiveSyncBadge>();
+  useEffect(() => {
+    window.__showcaseSetLiveSync = setLiveSync;
+    return () => {
+      delete window.__showcaseSetLiveSync;
+    };
+  }, []);
+
   const projects = useProjects();
   const status = document.getElementById("status");
   return (
     <>
       {status ? createPortal(<Status />, status) : null}
-      <Facets filter={filter} projects={projects} onFilter={setFilter} />
-      <Events filter={filter} projects={projects} onFilter={setFilter} />
-      <Issues />
+      <Events
+        filter={filter}
+        projects={projects}
+        liveSync={liveSync}
+        onFilter={(next) => {
+          setLiveSync(undefined);
+          setFilter(next);
+        }}
+      />
+      <IssueBar />
     </>
   );
 }

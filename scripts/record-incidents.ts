@@ -5,27 +5,19 @@
  * the README's recording of the incident console at 100k rows.
  *
  * It runs `scripts/incidents.ts --no-open --fresh --dataset readable` on free
- * ports, then drives the console at `/showcase/` in headless Chromium, in a
- * fresh context with an empty HTTP cache and the benchmark's emulated
- * 100 Mbit/s link with 30 ms of latency, while Playwright records the
- * viewport: the cold load to a complete paint, jumps to the end of the events
- * list, a level filter, an issue resolved through the page, and a
- * transaction committed in PostgreSQL through `psql` that reaches the page
- * without a reload. Chromium's screencast hands over each frame it paints as
- * a PNG, and ffmpeg turns them into the GIF: lossless frames keep the text
- * sharp and let the GIF store only the pixels that changed.
+ * ports, then drives `/showcase/?record=1` in headless Chromium in a fresh
+ * context with an empty HTTP cache and the benchmark's emulated 100 Mbit/s
+ * link with 30 ms of latency:
+ *   1. Cold load of 100,007 rows to a complete paint.
+ *   2. Client-side filtering across 80,000 events (Error -> Fatal -> Error).
+ *   3. Optimistic issue resolution confirmed by PostgreSQL.
+ *   4. External PostgreSQL `psql` transaction streaming live to the browser.
  *
- * The console measures every time it shows: from navigation to the complete
- * paint, from a filter's click to the frame that shows its rows, and from the
- * write's click to PostgreSQL's confirmation. The script adds the captions
- * under the console and the terminal, which shows the statements it commits,
- * abbreviated, and what psql answers.
- *
- * It needs everything `pnpm incidents` needs (Docker and a Rust toolchain for
- * the release build) and `ffmpeg` on `PATH`.
+ * Every timing shown on screen is measured live during the recording.
+ * Pass `--mp4 <path>` to also emit a 30 fps H.264 MP4 from the same frames.
  *
  * Usage:
- *   node --import ./scripts/register.mjs scripts/record-incidents.ts
+ *   node --import ./scripts/register.mjs scripts/record-incidents.ts [--mp4 out.mp4]
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
@@ -40,15 +32,16 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import pg from "pg";
 import type { Page } from "playwright";
 
 import {
   appendBounded,
   delay,
-  demoPsql,
   exitWithin,
   launchDemoBrowser,
 } from "./demo-process.ts";
+import { DEVELOPMENT_SOURCE_ROLE } from "./demo.ts";
 import { announcedUrl } from "./incidents-e2e.ts";
 import { CUT_ROWS, incidentsComposeEnvironment } from "./incidents.ts";
 import { reservedPort } from "./lib/ports.ts";
@@ -56,41 +49,67 @@ import { reservedPort } from "./lib/ports.ts";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const OUTPUT = join(root, "docs/assets/calque-incidents-100k.gif");
 
-/** Recorded at the GIF's own size, so its text is not resampled. */
-const VIEWPORT = { width: 1200, height: 750 } as const;
-const GIF_FPS = 10;
+function parseMp4Output(argv: readonly string[]): string | undefined {
+  const index = argv.indexOf("--mp4");
+  if (index !== -1 && argv[index + 1]) return resolve(argv[index + 1]!);
+  return process.env.CALQUE_RECORD_MP4
+    ? resolve(process.env.CALQUE_RECORD_MP4)
+    : undefined;
+}
+
+const MP4_OUTPUT = parseMp4Output(process.argv.slice(2));
+
+/** Exact 16:9 viewport sized so 12-13px UI fonts stay sharp at GitHub README width. */
+const VIEWPORT = { width: 960, height: 540 } as const;
+const GIF_FPS = 15;
+const MP4_FPS = 30;
 /** The benchmark's emulated link, `pnpm bench`'s default `--network 100/30`. */
 const NETWORK = { megabitsPerSecond: 100, latencyMs: 30 } as const;
 
 /**
- * One transaction, as a source application would commit it: 40 new `error`
- * events at the head of the grid and 800 unresolved issues resolved, which
- * moves the status chart.
+ * One real transaction committed from an external PostgreSQL session: 3 distinct
+ * error events across 3 different services.
  */
-const SOURCE_TRANSACTION = `BEGIN;
+const SOURCE_INSERT = `WITH targets(n, slug, msg) AS (
+  VALUES
+    (1, 'payments-eu',     'POST /hooks/stripe timed out after 3000ms'),
+    (2, 'checkout-api-eu', 'upstream pricing-engine returned 502'),
+    (3, 'auth-gateway-eu', 'JWKS refresh failed: connection reset')
+),
+picked AS (
+  SELECT t.n, t.msg, e.organization_id, e.project_id, e.issue_id, e.payload
+  FROM targets t
+  JOIN incidents.projects p ON p.slug = t.slug AND NOT p.is_sentinel
+  JOIN LATERAL (
+    SELECT organization_id, project_id, issue_id, payload
+    FROM incidents.events
+    WHERE project_id = p.id AND NOT is_sentinel
+    ORDER BY id LIMIT 1
+  ) e ON true
+)
 INSERT INTO incidents.events
   (id, organization_id, project_id, issue_id, level, message, occurred_at,
    payload, bench_index, is_sentinel)
-SELECT 900000000 + e.n, e.organization_id, e.project_id, e.issue_id, 'error',
-       'POST /hooks/payments timed out after 30000 ms (attempt 3 of 3)', now(),
-       e.payload, 900000000 + e.n, false
-FROM (SELECT *, row_number() OVER (ORDER BY id) AS n
-      FROM incidents.events
-      WHERE NOT is_sentinel AND level = 'error'
-      ORDER BY id LIMIT 40) e;
-UPDATE incidents.issues SET status = 'resolved', updated_at = now()
-WHERE id IN (SELECT id FROM incidents.issues
-             WHERE status = 'unresolved' AND NOT is_sentinel
-             ORDER BY id LIMIT 800);
-COMMIT;`;
+SELECT 900000000 + n, organization_id, project_id, issue_id, 'error', msg,
+       now() + ((4 - n) * interval '1 second'),
+       payload, 900000000 + n, false
+FROM picked`;
 
-/** `SOURCE_TRANSACTION` as the terminal shows it. */
-const TERMINAL_LINES = [
-  "calque_dev=> BEGIN;",
-  "calque_dev=> INSERT INTO incidents.events …;  -- 40 new errors",
-  "calque_dev=> UPDATE incidents.issues SET status = 'resolved' …;  -- 800 issues",
-  "calque_dev=> COMMIT;",
-] as const;
+interface TerminalLine {
+  readonly prompt?: string;
+  readonly kw?: string;
+  readonly rest?: string;
+  readonly comment?: string;
+}
+
+const TERMINAL_LINES: readonly TerminalLine[] = [
+  { prompt: "pg=> ", kw: "BEGIN", rest: ";" },
+  { prompt: "pg=> ", kw: "INSERT INTO ", rest: "incidents.events" },
+  { comment: "  -- payments-eu   stripe timeout" },
+  { comment: "  -- checkout-api  pricing 502" },
+  { comment: "  -- auth-gateway  JWKS conn reset" },
+  { prompt: "pg=> ", kw: "COMMIT", rest: ";" },
+];
 
 const [uiPort, serverPort, postgresPort] = await Promise.all([
   reservedPort(),
@@ -104,8 +123,7 @@ const environment: NodeJS.ProcessEnv = {
   CALQUE_INCIDENTS_UI_PORT: String(uiPort),
 };
 
-// The recorded transaction commits to the source, so a rerun would find it
-// already applied; each run starts from a freshly seeded database instead.
+// The recorded transaction commits to the source, so each run starts fresh.
 spawnSync("docker", ["compose", "down", "--volumes"], {
   cwd: root,
   env: incidentsComposeEnvironment(environment, postgresPort),
@@ -139,7 +157,9 @@ const launcherExited = new Promise<void>((resolveExit) =>
 const frames = mkdtempSync(join(tmpdir(), "calque-record-"));
 try {
   const url = await waitForPage();
-  encode(await record(url));
+  const painted = await record(url);
+  encodeGif(painted);
+  if (MP4_OUTPUT) encodeMp4(painted, MP4_OUTPUT);
   report();
 } finally {
   if (launcher.exitCode === null && launcher.signalCode === null)
@@ -165,8 +185,16 @@ async function waitForPage(): Promise<string> {
   );
 }
 
-function psql(sql: string): string {
-  return demoPsql(sql, incidentsComposeEnvironment(process.env, postgresPort));
+async function openSourceClient(): Promise<pg.Client> {
+  const client = new pg.Client({
+    host: "127.0.0.1",
+    port: postgresPort,
+    user: DEVELOPMENT_SOURCE_ROLE,
+    password: DEVELOPMENT_SOURCE_ROLE,
+    database: "calque_dev",
+  });
+  await client.connect();
+  return client;
 }
 
 /** A painted frame: its PNG under `frames`, and when Chromium painted it. */
@@ -175,15 +203,44 @@ interface Frame {
   readonly seconds: number;
 }
 
+async function moveAndClick(page: Page, selector: string): Promise<void> {
+  const box = await page.locator(selector).boundingBox();
+  assert(box, `target not visible: ${selector}`);
+  const x = Math.round(box.x + box.width * 0.52);
+  const y = Math.round(box.y + box.height * 0.56);
+  await page.evaluate(([cx, cy]) => window.__recording?.moveCursor(cx, cy), [
+    x,
+    y,
+  ] as const);
+  await delay(440);
+  await page.evaluate(([cx, cy]) => window.__recording?.clickRipple(cx, cy), [
+    x,
+    y,
+  ] as const);
+  await page.click(selector);
+  await delay(120);
+}
+
+async function readElapsedMs(page: Page): Promise<number> {
+  await page.waitForSelector(".elapsed");
+  return await page
+    .locator(".elapsed")
+    .getAttribute("data-ms")
+    .then((value) => Number(value ?? "1"));
+}
+
 async function record(url: string): Promise<readonly Frame[]> {
-  const browser = await launchDemoBrowser();
+  const [browser, pgClient] = await Promise.all([
+    launchDemoBrowser(),
+    openSourceClient(),
+  ]);
   try {
-    // A fresh context is a fresh profile with an empty HTTP cache.
     const context = await browser.newContext({ viewport: VIEWPORT });
     await context.addInitScript(mountOverlay);
     const page = await context.newPage();
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(String(error)));
+
     const shaping = await context.newCDPSession(page);
     const bytesPerSecond = (NETWORK.megabitsPerSecond * 1_000_000) / 8;
     await shaping.send("Network.enable");
@@ -193,6 +250,7 @@ async function record(url: string): Promise<readonly Frame[]> {
       downloadThroughput: bytesPerSecond,
       uploadThroughput: bytesPerSecond,
     });
+
     const painted: Frame[] = [];
     shaping.on("Page.screencastFrame", (frame) => {
       const file = `${String(painted.length).padStart(5, "0")}.png`;
@@ -203,201 +261,339 @@ async function record(url: string): Promise<readonly Frame[]> {
       });
     });
 
-    // The recording opens on a page of the console's background colour,
-    // which holds until the console's first paint.
-    await page.setContent('<html style="background:#221d2e"></html>');
+    // Beat 1: Cold load of 100,007 rows from an empty cache over 100 Mbit/s.
+    await page.goto(new URL("showcase/?record=1", url).href, {
+      waitUntil: "commit",
+    });
     await shaping.send("Page.startScreencast", {
       format: "png",
-      everyNthFrame: 3,
+      everyNthFrame: 1,
     });
-    await delay(400);
-    await page.goto(new URL("showcase/", url).href, { waitUntil: "commit" });
     await page.waitForFunction(
       () => document.documentElement.dataset.loadMs !== undefined,
       undefined,
       { timeout: 120_000 },
     );
-    await delay(2600);
+    await delay(1450);
 
-    const total = await eventTotal(page);
-    await caption(
-      page,
-      `All ${total} events are in the page, so the list jumps to the last one`,
-    );
-    await jumpToEnd(page);
-    await delay(900);
-
-    await caption(page, `Filters and sorts run over all ${total} of them`);
-    await page.click("button[data-level=error]");
-    await page.waitForSelector(".elapsed");
-    await delay(2600);
-
-    await caption(page, "A write shows at once, then PostgreSQL confirms it");
-    await page.click("button[data-action=resolve]");
-    await page.waitForSelector(".confirmed", { timeout: 30_000 });
-    await delay(2600);
-
-    const errorsBefore = await eventTotal(page);
-    const statusesBefore = await statusCounts(page);
-    await caption(page, "A commit from anywhere else reaches the page live");
+    // Beat 2: Instant client-side filtering across 80,000 events (Error -> Fatal -> Error).
+    await page.evaluate(() => window.__recording?.setStep(2));
+    await moveAndClick(page, "button[data-level=error]");
+    const errorMs = await readElapsedMs(page);
     await page.evaluate(
-      (lines) => window.__recording?.type(lines),
-      [...TERMINAL_LINES],
+      (ms) => window.__recording?.setStep(2, `2. Query 80k · ${ms}ms`),
+      errorMs,
     );
-    const tag = psql(SOURCE_TRANSACTION).trim();
-    if (tag)
-      await page.evaluate((line) => window.__recording?.print(line), tag);
+    await delay(950);
+
+    await moveAndClick(page, "button[data-level=fatal]");
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector("button[data-level=fatal]")
+          ?.getAttribute("aria-pressed") === "true",
+    );
+    const fatalMs = await readElapsedMs(page);
+    await page.evaluate(
+      (ms) => window.__recording?.setStep(2, `2. Query 80k · ${ms}ms`),
+      fatalMs,
+    );
+    await delay(750);
+
+    await moveAndClick(page, "button[data-level=error]");
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector("button[data-level=error]")
+          ?.getAttribute("aria-pressed") === "true",
+    );
+    const errorBackMs = await readElapsedMs(page);
+    await page.evaluate(
+      (ms) => window.__recording?.setStep(2, `2. Query 80k · ${ms}ms`),
+      errorBackMs,
+    );
+    await delay(550);
+
+    // Beat 3: Optimistic write on the pinned incident, confirmed by PostgreSQL.
+    await page.evaluate(() => window.__recording?.setStep(3));
+    await moveAndClick(page, "button[data-action=resolve]");
+    await page.waitForSelector(".confirmed", { timeout: 30_000 });
+    const confirmMs = await page
+      .locator(".confirmed")
+      .getAttribute("data-ms")
+      .then((value) => Number(value ?? "1"));
+    await page.evaluate(
+      (ms) => window.__recording?.setStep(3, `3. Write · ${ms}ms`),
+      confirmMs,
+    );
+    await delay(1350);
+    await page.evaluate(() => window.__recording?.hideCursor());
+    await delay(180);
+
+    // Beat 4: External PostgreSQL commit streaming live via logical WAL.
+    const errorsBefore = await eventTotal(page);
+    await page.evaluate(() => {
+      window.__recording?.setStep(4);
+      window.__recording?.setFocus("terminal");
+    });
+    await delay(220);
+    await page.evaluate(
+      (lines) => window.__recording?.typeTerminal(lines),
+      TERMINAL_LINES,
+    );
+
+    await pgClient.query("BEGIN");
+    const inserted = await pgClient.query(SOURCE_INSERT);
+    const added = inserted.rowCount ?? 3;
+    const commitStart = performance.now();
+    await pgClient.query("COMMIT");
+
+    await page.evaluate(
+      (lines) => window.__recording?.printTerminal(lines),
+      ["BEGIN", `INSERT 0 ${added}`, "COMMIT"],
+    );
+
     await page.waitForFunction(
       (previous) =>
-        document.querySelector(".count [data-total]")?.textContent !== previous,
+        document
+          .querySelector("[data-region=events]")
+          ?.getAttribute("data-total") !== previous,
       errorsBefore,
       { timeout: 30_000 },
     );
-    await page.waitForFunction(
-      (previous) =>
-        [...document.querySelectorAll(".statuses data")]
-          .map((node) => node.textContent)
-          .join("|") !== previous,
-      statusesBefore,
-      { timeout: 30_000 },
+    const walMs = Math.max(1, Math.round(performance.now() - commitStart));
+    await page.evaluate(
+      ([count, ms]) => {
+        window.__recording?.setFocus("both");
+        window.__recording?.setStep(4, `4. Live psql · ${ms}ms`);
+        window.__recording?.showSyncMetric(count, ms);
+      },
+      [added, walMs] as const,
     );
-    await delay(3800);
+    await delay(2800);
+
     await shaping.send("Page.stopScreencast");
     assert.deepEqual(errors, [], "the page raised errors while recording");
     assert(painted.length > 0, "Chromium painted no frames");
-    // The last frame holds until the recording stops.
     return [...painted, { file: "", seconds: Date.now() / 1000 }];
   } finally {
-    await browser.close();
+    await Promise.allSettled([pgClient.end(), browser.close()]);
   }
 }
 
 declare global {
   interface Window {
+    __showcaseSetLiveSync?: (
+      badge: { readonly added: number; readonly ms: number } | undefined,
+    ) => void;
     __recording?: {
-      caption(text: string): void;
-      type(lines: readonly string[]): Promise<void>;
-      print(line: string): void;
+      setStep(step: 1 | 2 | 3 | 4, label?: string): void;
+      setFocus(focus: "browser" | "terminal" | "both"): void;
+      moveCursor(x: number, y: number): void;
+      clickRipple(x: number, y: number): void;
+      hideCursor(): void;
+      typeTerminal(lines: readonly TerminalLine[]): Promise<void>;
+      printTerminal(lines: readonly string[]): void;
+      showSyncMetric(added: number, ms: number): void;
     };
   }
 }
 
 /**
- * The recording's captions, in the console's own footer, and its terminal,
- * docked in the events panel below the rows a commit adds. Mounted before
- * the page's scripts run; the footer gets its first caption as the parser
- * adds it, so the layout does not move once the page paints.
+ * Injects the animated pointer, click ripple, step transitions, and psql
+ * terminal typer strictly for the recording session.
  */
 function mountOverlay(): void {
   const css = `
-#rec-term{position:absolute;right:16px;bottom:52px;left:16px;z-index:9;margin:0;padding:12px 16px 14px;border:1px solid var(--rule);border-radius:10px;background:var(--raise);color:var(--paper);font:13px/1.65 var(--mono);white-space:pre;display:none}
-#rec-term::before{content:"psql";display:block;margin-bottom:4px;color:var(--graphite);font:600 12px/1.4 var(--sans)}
-#rec-term .out{color:var(--pencil)}
-#rec-tick{position:fixed;top:0;left:0;width:1px;height:1px;background:var(--ink);animation:rec-tick .1s steps(2) infinite alternate}
-@keyframes rec-tick{to{opacity:.99}}`;
-  const first = "First visit: an empty cache and a 100 Mbit/s link";
-  const terminal = document.createElement("pre");
-  terminal.id = "rec-term";
+#rec-cursor{position:fixed;top:0;left:0;width:22px;height:22px;z-index:99;pointer-events:none;opacity:0;transform:translate3d(480px,270px,0);transition:transform 400ms cubic-bezier(0.22,1,0.36,1),opacity 180ms ease;filter:drop-shadow(0 2px 4px rgba(0,0,0,0.55))}
+#rec-ring{position:fixed;top:0;left:0;width:28px;height:28px;margin:-14px 0 0 -14px;border-radius:50%;border:2px solid #ffd24a;background:rgba(255,210,74,0.18);z-index:98;pointer-events:none;opacity:0;transform:scale(0.35)}
+#rec-ring.pop{animation:rec-pop 340ms cubic-bezier(0.16,1,0.3,1) forwards}
+@keyframes rec-pop{0%{opacity:0.95;transform:scale(0.35)}100%{opacity:0;transform:scale(1.65)}}
+#rec-tick{position:fixed;top:0;left:0;width:1px;height:1px;background:#0b0c10;animation:rec-tick 0.06s steps(2) infinite alternate}
+@keyframes rec-tick{to{opacity:0.99}}`;
+
+  const cursorSvg =
+    '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" xmlns="http://www.w3.org/2000/svg">' +
+    '<path d="M4.5 3.2L19.4 13.1L12.1 14.3L9.3 20.8L4.5 3.2Z" fill="#0b0c10" stroke="#f8fafc" stroke-width="1.8" stroke-linejoin="round"/>' +
+    "</svg>";
+
+  let cursorEl: HTMLDivElement | null = null;
+  let ringEl: HTMLDivElement | null = null;
+
+  const ensureElements = () => {
+    if (!document.body) return;
+    if (!cursorEl) {
+      cursorEl = document.createElement("div");
+      cursorEl.id = "rec-cursor";
+      cursorEl.innerHTML = cursorSvg;
+      document.body.append(cursorEl);
+    }
+    if (!ringEl) {
+      ringEl = document.createElement("div");
+      ringEl.id = "rec-ring";
+      document.body.append(ringEl);
+    }
+  };
+
+  const applyStepClasses = (active: number) => {
+    for (const pill of document.querySelectorAll<HTMLElement>(
+      ".step[data-step]",
+    )) {
+      const value = Number(pill.dataset.step);
+      pill.classList.toggle("active", value === active);
+      pill.classList.toggle("done", value < active);
+    }
+  };
+
   const recording: NonNullable<Window["__recording"]> = {
-    caption(text) {
-      const narration = document.getElementById("narration");
-      if (narration) narration.textContent = text;
-    },
-    async type(lines) {
-      document.querySelector("[data-region=events]")?.append(terminal);
-      terminal.style.display = "block";
-      for (const line of lines) {
-        const row = document.createElement("div");
-        terminal.append(row);
-        for (let end = 0; end <= line.length; end += 3) {
-          row.textContent = line.slice(0, end);
-          await new Promise((done) => setTimeout(done, 16));
-        }
-        row.textContent = line;
-        await new Promise((done) => setTimeout(done, 120));
+    setStep(step, label) {
+      document.documentElement.dataset.step = String(step);
+      applyStepClasses(step);
+      if (label !== undefined) {
+        const el = document.getElementById(`step-${step}`);
+        if (el) el.textContent = label;
       }
     },
-    print(line) {
-      const row = document.createElement("div");
-      row.className = "out";
-      row.textContent = line;
-      terminal.append(row);
+    setFocus(focus) {
+      document.documentElement.dataset.focus = focus;
+    },
+    moveCursor(x, y) {
+      ensureElements();
+      if (!cursorEl) return;
+      cursorEl.style.opacity = "1";
+      // Offset so the SVG arrow tip (4.5, 3.2) lands directly on (x, y).
+      cursorEl.style.transform = `translate3d(${x - 4}px, ${y - 3}px, 0)`;
+    },
+    clickRipple(x, y) {
+      ensureElements();
+      if (!ringEl) return;
+      ringEl.style.left = `${x}px`;
+      ringEl.style.top = `${y}px`;
+      ringEl.classList.remove("pop");
+      void ringEl.offsetWidth;
+      ringEl.classList.add("pop");
+    },
+    hideCursor() {
+      if (cursorEl) cursorEl.style.opacity = "0";
+    },
+    async typeTerminal(lines) {
+      const idle = document.getElementById("term-idle");
+      const out = document.getElementById("term-lines");
+      if (idle) idle.style.display = "none";
+      if (!out) return;
+      out.textContent = "";
+      for (const line of lines) {
+        const row = document.createElement("div");
+        out.append(row);
+        if (line.comment !== undefined) {
+          const span = document.createElement("span");
+          span.className = "cmt";
+          row.append(span);
+          for (let end = 0; end <= line.comment.length; end += 4) {
+            span.textContent = line.comment.slice(0, end);
+            await new Promise((done) => setTimeout(done, 18));
+          }
+          span.textContent = line.comment;
+        } else {
+          if (line.prompt) {
+            const p = document.createElement("span");
+            p.className = "prompt";
+            p.textContent = line.prompt;
+            row.append(p);
+          }
+          const kw = line.kw ?? "";
+          const rest = line.rest ?? "";
+          const kwSpan = document.createElement("span");
+          kwSpan.className = "kw";
+          const restSpan = document.createElement("span");
+          row.append(kwSpan, restSpan);
+          const full = kw + rest;
+          for (let end = 0; end <= full.length; end += 3) {
+            kwSpan.textContent = full.slice(0, Math.min(end, kw.length));
+            restSpan.textContent =
+              end > kw.length ? full.slice(kw.length, end) : "";
+            await new Promise((done) => setTimeout(done, 18));
+          }
+          kwSpan.textContent = kw;
+          restSpan.textContent = rest;
+        }
+        await new Promise((done) => setTimeout(done, 70));
+      }
+    },
+    printTerminal(lines) {
+      const out = document.getElementById("term-lines");
+      if (!out) return;
+      const spacer = document.createElement("div");
+      spacer.style.height = "6px";
+      out.append(spacer);
+      for (const line of lines) {
+        const row = document.createElement("div");
+        row.className = "out";
+        row.textContent = line;
+        out.append(row);
+      }
+    },
+    showSyncMetric(added, ms) {
+      const box = document.getElementById("term-metric");
+      if (box) {
+        box.hidden = false;
+        box.innerHTML =
+          `PostgreSQL WAL &rarr; browser` +
+          `<b>${added} rows + counts in ${ms} ms</b>` +
+          `<span>No polling &middot; no page reload</span>`;
+      }
+      window.__showcaseSetLiveSync?.({ added, ms });
     },
   };
+
   window.__recording = recording;
+
   const watch = new MutationObserver(() => {
     if (!document.head || !document.body) return;
-    if (!document.getElementById("narration")) return;
+    if (!document.getElementById("step-1")) return;
     watch.disconnect();
     const style = document.createElement("style");
     style.textContent = css;
     document.head.append(style);
-    // Chromium's screencast sends a frame only when the page paints, and
-    // drops one painted while it waits for the last to be acknowledged; an
-    // invisible animation keeps it painting, so the frame that ends each
-    // change is always sent.
     const tick = document.createElement("i");
     tick.id = "rec-tick";
     document.body.append(tick);
-    recording.caption(first);
+    applyStepClasses(1);
+    ensureElements();
   });
   watch.observe(document, { childList: true, subtree: true });
 }
 
-async function caption(page: Page, text: string): Promise<void> {
-  await page.evaluate((value) => window.__recording?.caption(value), text);
-}
-
-/**
- * Jumps through the events list to its last row in five steps, each held long
- * enough for the rows it lands on to paint. Each step sets the list's scroll
- * position, as dragging its scrollbar does; a wheel turn's smooth scroll
- * would ask for a window at every row it passes.
- */
-async function jumpToEnd(page: Page): Promise<void> {
-  for (let jump = 1; jump <= 5; jump += 1) {
-    await page.locator(".events .scroller").evaluate((list, step) => {
-      list.scrollTop = ((list.scrollHeight - list.clientHeight) * step) / 5;
-    }, jump);
-    await delay(650);
-  }
-}
-
-async function statusCounts(page: Page): Promise<string> {
-  return await page.evaluate(() =>
-    [...document.querySelectorAll(".statuses data")]
-      .map((node) => node.textContent)
-      .join("|"),
-  );
-}
-
 async function eventTotal(page: Page): Promise<string> {
   return await page.evaluate(
-    () => document.querySelector(".count [data-total]")?.textContent ?? "",
+    () =>
+      document
+        .querySelector("[data-region=events]")
+        ?.getAttribute("data-total") ?? "",
   );
 }
 
-/**
- * The painted frames as a GIF, each shown until the next was painted: a
- * two-pass palette, so flat colours stay flat.
- */
-function encode(painted: readonly Frame[]): void {
+function writeConcatManifest(painted: readonly Frame[]): string {
   const list = ["ffconcat version 1.0"];
   for (const [index, frame] of painted.slice(0, -1).entries()) {
     const next = painted[index + 1];
     assert(next);
     list.push(
       `file ${frame.file}`,
-      `duration ${Math.max(0, next.seconds - frame.seconds).toFixed(4)}`,
+      `duration ${Math.max(0.01, next.seconds - frame.seconds).toFixed(4)}`,
     );
   }
-  // The concat demuxer ignores the last entry's duration.
   list.push(`file ${painted.at(-2)?.file}`);
-  writeFileSync(join(frames, "frames.ffconcat"), `${list.join("\n")}\n`);
+  const manifest = join(frames, "frames.ffconcat");
+  writeFileSync(manifest, `${list.join("\n")}\n`);
+  return manifest;
+}
 
+/** Two-pass flat-palette GIF: razor-sharp dark UI text, zero dithering noise. */
+function encodeGif(painted: readonly Frame[]): void {
+  const manifest = writeConcatManifest(painted);
   mkdirSync(dirname(OUTPUT), { recursive: true });
   const temporary = `${OUTPUT}.tmp`;
-  const filters = `fps=${GIF_FPS}`;
   const result = spawnSync(
     "ffmpeg",
     [
@@ -407,9 +603,9 @@ function encode(painted: readonly Frame[]): void {
       "-f",
       "concat",
       "-i",
-      join(frames, "frames.ffconcat"),
+      manifest,
       "-vf",
-      `${filters},split[a][b];[a]palettegen=max_colors=96:stats_mode=diff[p];[b][p]paletteuse=dither=none:diff_mode=rectangle`,
+      `fps=${GIF_FPS},split[a][b];[a]palettegen=max_colors=128:stats_mode=diff[p];[b][p]paletteuse=dither=none:diff_mode=rectangle`,
       "-loop",
       "0",
       "-f",
@@ -419,8 +615,49 @@ function encode(painted: readonly Frame[]): void {
     { encoding: "utf8" },
   );
   if (result.error || result.status !== 0)
-    throw new Error(`ffmpeg failed: ${result.error?.message ?? result.stderr}`);
+    throw new Error(
+      `ffmpeg gif failed: ${result.error?.message ?? result.stderr}`,
+    );
   renameSync(temporary, OUTPUT);
+}
+
+/** Crisp 30 fps H.264 MP4 for social / Show HN / release notes. */
+function encodeMp4(painted: readonly Frame[], mp4Path: string): void {
+  const manifest = writeConcatManifest(painted);
+  mkdirSync(dirname(mp4Path), { recursive: true });
+  const temporary = `${mp4Path}.tmp.mp4`;
+  const result = spawnSync(
+    "ffmpeg",
+    [
+      "-v",
+      "error",
+      "-y",
+      "-f",
+      "concat",
+      "-i",
+      manifest,
+      "-vf",
+      `fps=${MP4_FPS},scale=trunc(iw/2)*2:trunc(ih/2)*2`,
+      "-c:v",
+      "libx264",
+      "-pix_fmt",
+      "yuv420p",
+      "-crf",
+      "19",
+      "-preset",
+      "slow",
+      "-movflags",
+      "+faststart",
+      "-an",
+      temporary,
+    ],
+    { encoding: "utf8" },
+  );
+  if (result.error || result.status !== 0)
+    throw new Error(
+      `ffmpeg mp4 failed: ${result.error?.message ?? result.stderr}`,
+    );
+  renameSync(temporary, mp4Path);
 }
 
 function report(): void {
@@ -445,6 +682,9 @@ function report(): void {
       bytes,
       seconds: Number.parseFloat(probe.stdout),
       rows: CUT_ROWS,
+      ...(MP4_OUTPUT
+        ? { mp4Path: MP4_OUTPUT, mp4Bytes: statSync(MP4_OUTPUT).size }
+        : {}),
     })}\n`,
   );
 }

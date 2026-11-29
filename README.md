@@ -16,7 +16,7 @@ tenant's rows, and keeps them in step with PostgreSQL. Filters, sorts, joins
 and counts then run in the page, over every row, with no round trip to a
 server.
 
-![An incident console loads 100,007 rows from a cold start with its load clock running, jumps to the last of 80,000 events, filters them by level, resolves an issue that PostgreSQL then confirms, and shows the rows and counts a transaction committed in psql changes, without a reload](docs/assets/calque-incidents-100k.gif)
+![An incident console loads 100,007 rows from a cold start over an emulated 100 Mbit/s link, filters 80,000 events locally with zero API calls, optimistically resolves an issue confirmed by PostgreSQL, and streams three new errors committed in psql into the browser live without a reload](docs/assets/calque-incidents-100k.gif)
 
 <sub>Recorded over the benchmark's emulated 100 Mbit/s link, with readable
 sample data. The times on screen are measured by the page during the
