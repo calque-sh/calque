@@ -5,6 +5,120 @@ Every `@calque` package, the `calque` binary and the
 covers all of them. Calque is alpha: a minor version may break
 configurations, stored state and APIs, and its section says how.
 
+## 0.5.0 (2026-11-29)
+
+### Breaking
+
+- `docker-compose.selfhost.yml` publishes PostgreSQL on 25452 and MinIO on 29001
+  by default, instead of 55452 and 59001. Those sat in Linux's ephemeral port
+  range, where `docker compose up` could fail with "address already in use". To
+  keep the old ports, set `CALQUE_SELFHOST_POSTGRES_PORT=55452` and
+  `CALQUE_SELFHOST_S3_PORT=59001`.
+
+### Added
+
+- `@calque/grant` signs both steps of a revocation: `mintFenceOrder` for
+  `POST /v1/authorization/fence` and `signRevocationBarrier` for
+  `POST /v1/authorization/barriers`. `calque-grant fence` and
+  `calque-grant barriers` print the two request bodies from a shell.
+- `inList(column, values)` matches the rows whose column equals any listed
+  value, like PostgreSQL's `column = ANY(values)`. Use it instead of an `or` of
+  `eq` calls: the list is held apart from the 64 KiB query specification, up to
+  50,000 values and 4 MiB, so a query that filters by hundreds of ids no longer
+  fails with `query specification exceeds 65536 bytes`, and it runs faster than
+  the `or` of `eq` form. A NULL cell matches
+  neither `inList` nor its `not`, and an empty list matches no row.
+- `SyncError` has two new codes. `SCHEMA_SUSPENDED` (recovery `retry`) means the
+  source's live schema no longer matches the server's configuration: the client
+  waits it out like `ARTIFACT_PREPARING`, on the server's `Retry-After`, and
+  reports it only when the wait would pass 120 s. `SCHEMA_MISMATCH` (recovery
+  `none`) replaces `INVALID_RESPONSE` when the bootstrap plan does not bind the
+  page's generated bindings, as when a served table or column the bindings name
+  was renamed, dropped or retyped. Its message names the table and column; load a
+  build generated from the current configuration. A served column the bindings do
+  not name is still ignored. A `switch` over `SyncError["code"]` that ends in
+  `satisfies never` needs a case for each.
+- A schema change no longer needs `calque destroy`. Saving other columns or
+  tables in `calque.config.json` under `calque dev`, starting `calque serve` with
+  them, altering the publication, renaming a served enum value, or renaming,
+  retyping or dropping a published column moves the source to its next schema
+  generation: Calque prepares the working set again from a snapshot, and open
+  pages rebuild on their own. When the live schema no longer has a table or
+  column the configuration names, the source is suspended instead, answering
+  `/readyz` and `/v1/bootstrap` with `503` and `SCHEMA_SUSPENDED`, until the
+  schema or the configuration matches again; `calque serve` still refuses to
+  start on such a schema. `docs/postgresql.md` describes each case.
+- A release upgrades in place from the one before it: start the new image or
+  binary on the same state directory and database, without `calque destroy`.
+  Open pages keep their cursor and follow the upgraded server. `calque restore`
+  and `calque verify-restore` read a recovery unit the release before took as
+  well as this release's own.
+
+  From this release on, a release started on state a later one wrote refuses
+  it, says so, and names the remedy. Release 0.4.0 and earlier cannot tell, so
+  roll back to one of them only after `calque destroy`.
+
+### Changed
+
+- A page's first catch-up sends each row its transactions change once per
+  batch, as the batch's last transaction leaves it, instead of every
+  transaction in turn, so a page opened under steady writes downloads and
+  applies fewer changes. Change batches are now up to 16 MiB. `calque dev` and
+  `calque serve` take `--no-compacted-catch-up` to send every transaction as
+  before.
+- When a statement on the control store or the canonical log fails, `calque`
+  logs a warning with its SQLSTATE, or the connection's error when PostgreSQL
+  sent none. Before, the warning only said the connection failed or returned
+  an uncertain result.
+- After the first page whose generated bindings name some of the served tables
+  loads, `calque serve` prepares an artifact of only those tables at each new
+  cut, and later pages that name the same tables download nothing of the
+  others, under steady writes too. Right after a new cut, such a page
+  downloads every served table until that cut's artifact of its tables is
+  ready, and under steady writes that artifact is less compressed than on a
+  quiet source. Under a `partitioned` scope, every page still downloads every
+  served table of its tenant.
+- A returning page reads the rows it stored four chunks ahead instead of one at
+  a time, so it reaches `ready` sooner. In Chrome 157, on a fast link, an 81 MB
+  stored copy now reads in a median of 70 ms instead of 118 ms, and a returning
+  visit reaches `ready` before a cold load instead of after it.
+- Results with text columns read faster: in Chromium, a page reads a
+  21,000-row, 46-column result through `window()` in about a third of the time
+  it took before, and every `run()` and `window()` that returns text gains with
+  it.
+
+### Fixed
+
+- `calque serve` no longer restarts its replication session, answering every
+  request `503` for a few seconds, when recording a change waits over a second
+  on a row another transaction holds, as behind a commit PostgreSQL takes over
+  a second to flush. It tries again for about 4 s first.
+- A bootstrap is no longer answered `503 INTERNAL_RETRYABLE` when PostgreSQL
+  takes over a second to flush the commit of a change `calque` is recording.
+- A page that loads while `calque serve` re-establishes its replication session
+  now waits for it, for up to about 10 s, instead of reporting `SERVER_ERROR`.
+  The bootstrap answers `503 INTERNAL_RETRYABLE` during that window, which the
+  client asks again for, and artifact downloads are served through it.
+- When `calque serve` reconnects to its control database, it no longer waits
+  on, and holds up, the bootstraps and recorded changes that read the
+  canonical log's retention table. A reconnect behind one of them used to fail
+  after a second.
+- A page whose generated bindings name fewer tables than its server serves now
+  loads, answers queries and follows changes to the tables it names, instead of
+  failing with `SCHEMA_MISMATCH`. It ignores the other tables and their changes.
+  A table the bindings name that the server does not serve is still refused.
+- A browser write whose commit reaches Calque before PostgreSQL shows it to other
+  sessions, which a loaded primary or a synchronous standby can cause, no longer
+  stops `calque serve` or leaves the write pending on the page. Calque waits for
+  the commit to turn visible, and after 2 seconds reconnects and waits again.
+- A tenant whose rows keep moving to or from other tenants is no longer built
+  again past its bound on moves while a page waits on it. The page is told the
+  artifact is preparing, and the tenant is built when a page opens it again.
+- Two Calque deployments can accept writes on one database. Each reads the
+  other's write markers from the WAL, and used to take the first one for a
+  corrupt record: it exited, and exited again at every restart until
+  `calque destroy`.
+
 ## 0.4.0 (2026-11-17)
 
 ### Breaking
