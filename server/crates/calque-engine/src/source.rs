@@ -19,9 +19,9 @@ use cdc_ingest::{AppendFailure, FenceError as IngestFenceError, IngestError};
 use postgres::{error::SqlState, Client};
 use source_control::quote_identifier;
 use source_control::{
-    inspect_enum_labels, inspect_source, ActivatedSource, EnrollmentRequirements,
-    EnrollmentSnapshot, PgoutputLaunchProfile, QualifiedTable, SchemaRegistry, SchemaRegistryError,
-    SharedEnumLabels, SourceIdentity, TableInspection,
+    inspect_column_defaults, inspect_enum_labels, inspect_source, ActivatedSource,
+    EnrollmentRequirements, EnrollmentSnapshot, PgoutputLaunchProfile, QualifiedTable,
+    SchemaRegistry, SchemaRegistryError, SharedEnumLabels, SourceIdentity, TableInspection,
 };
 use source_runtime::{
     establish_persistent_source, establish_persistent_source_interruptible,
@@ -129,6 +129,19 @@ fn inspect_local_source_unexplained(
     // The labels are read only for the refusal `dev` and `serve` start with.
     inspect_enum_labels(&mut client, publication, tables)?;
     Ok(snapshot)
+}
+
+/// The columns of `tables` an insert may leave to PostgreSQL, by table.
+pub fn inspect_local_column_defaults(
+    database_url: &DatabaseUrl,
+    tables: &BTreeSet<QualifiedTable>,
+) -> Result<BTreeMap<QualifiedTable, BTreeSet<String>>, LocalSourceError> {
+    let mut client = connect_owned(
+        database_url,
+        PostgresConnectionFamily::Inspect,
+        "calque-inspect",
+    )?;
+    Ok(inspect_column_defaults(&mut client, tables)?)
 }
 
 fn inspect_identity(client: &mut Client) -> Result<SourceIdentity, LocalSourceError> {

@@ -34,6 +34,8 @@ export type GeneratedClientCrudOperation = "insert" | "update" | "delete";
 export interface GeneratedClientCollectionWritesDescriptor {
   readonly operations: readonly GeneratedClientCrudOperation[];
   readonly writableColumns: readonly string[];
+  /** The writable columns an insert may leave to their PostgreSQL default. */
+  readonly databaseDefaults?: readonly string[];
 }
 
 /**

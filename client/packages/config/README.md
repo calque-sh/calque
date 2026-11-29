@@ -42,8 +42,13 @@ collection id `issues` in PascalCase:
   column is nullable.
 - `IssuesKey`, the primary-key columns.
 - `IssuesInsert`, when a command allows inserts: the whole row. Every column
-  is required, a nullable one takes `null`, and no PostgreSQL default applies.
+  is required and a nullable one takes `null`. A column the command lists under
+  `databaseDefaults` also takes `databaseDefault(placeholder)`, from
+  `@calque/client`, which leaves its value to PostgreSQL.
 - `IssuesPatch`, when a command allows updates: any of the writable columns.
+
+A collection no command names is read-only: it has neither of the last two,
+and its facade has no `insert`, `update` or `delete`.
 
 It also exports `CalqueCollections`, registers it with `@calque/client` so
 `SyncClient` and the `@calque/react` hooks are typed without a type argument,

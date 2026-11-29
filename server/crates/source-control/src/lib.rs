@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, PoisonError, RwLock},
 };
 
-use postgres::{Client, IsolationLevel, Row};
+use postgres::{Client, GenericClient, IsolationLevel, Row};
 use serde::{Deserialize, Serialize};
 use sync_types::{CursorCodec, SourceEpoch};
 use thiserror::Error;
@@ -724,6 +724,61 @@ pub fn inspect_source(
         publication,
         tables,
     })
+}
+
+/// The columns of `tables` an insert may leave out because PostgreSQL gives
+/// them a value: those with a default, an identity, or a domain type with a
+/// default. Read apart from the inspection, whose fingerprint a changed default
+/// must not move. Takes the catalog as the client's current snapshot shows it.
+pub fn inspect_column_defaults<'a>(
+    client: &mut impl GenericClient,
+    tables: impl IntoIterator<Item = &'a QualifiedTable>,
+) -> Result<BTreeMap<QualifiedTable, BTreeSet<String>>, postgres::Error> {
+    let (schemas, names): (Vec<&str>, Vec<&str>) = tables
+        .into_iter()
+        .map(|table| (table.schema.as_str(), table.table.as_str()))
+        .unzip();
+    let mut defaults: BTreeMap<QualifiedTable, BTreeSet<String>> = BTreeMap::new();
+    for row in client.query(
+        "WITH RECURSIVE served AS (
+             SELECT namespace.nspname, class.relname, attribute.attname,
+                    attribute.atttypid,
+                    attribute.attidentity <> ''
+                      OR (attribute.atthasdef AND attribute.attgenerated = '') AS has_default
+               FROM unnest($1::name[], $2::name[]) AS required(schema_name, table_name)
+               JOIN pg_catalog.pg_namespace AS namespace
+                 ON namespace.nspname = required.schema_name
+               JOIN pg_catalog.pg_class AS class
+                 ON class.relnamespace = namespace.oid
+                AND class.relname = required.table_name
+               JOIN pg_catalog.pg_attribute AS attribute ON attribute.attrelid = class.oid
+              WHERE attribute.attnum > 0
+                AND NOT attribute.attisdropped
+                AND attribute.attgenerated = ''
+         ),
+         chain(nspname, relname, attname, oid, has_default) AS (
+             SELECT nspname, relname, attname, atttypid, has_default FROM served
+             UNION ALL
+             SELECT chain.nspname, chain.relname, chain.attname, domain.typbasetype,
+                    domain.typdefaultbin IS NOT NULL
+               FROM chain
+               JOIN pg_catalog.pg_type AS domain
+                 ON domain.oid = chain.oid AND domain.typtype = 'd'
+         )
+         SELECT DISTINCT nspname::text, relname::text, attname::text
+           FROM chain
+          WHERE has_default",
+        &[&schemas, &names],
+    )? {
+        defaults
+            .entry(QualifiedTable {
+                schema: row.get(0),
+                table: row.get(1),
+            })
+            .or_default()
+            .insert(row.get(2));
+    }
+    Ok(defaults)
 }
 
 /// The labels of each enum a column carries, directly or through any chain of

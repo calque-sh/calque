@@ -4,7 +4,7 @@
 
 use std::{collections::BTreeSet, error::Error};
 
-use calque_engine::{inspect_local_source, DatabaseUrl};
+use calque_engine::{inspect_local_column_defaults, inspect_local_source, DatabaseUrl};
 use serde::{Deserialize, Serialize};
 use source_control::{
     validate_enrollment, EnrollmentRequirements, PgoutputLaunchProfile, PostgresTypeCodec,
@@ -52,6 +52,9 @@ pub struct ColumnOutput {
     /// The pg_catalog type an enum or domain column travels as.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carried_as: Option<String>,
+    /// PostgreSQL gives the column a value when an insert leaves it out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_default: bool,
 }
 
 impl ColumnOutput {
@@ -79,6 +82,7 @@ pub fn run(
     tables: BTreeSet<QualifiedTable>,
 ) -> Result<InspectionOutput, Box<dyn Error>> {
     let snapshot = inspect_local_source(database_url, publication, &tables)?;
+    let defaults = inspect_local_column_defaults(database_url, &tables)?;
     let server_major = snapshot.settings.server_version_num / 10_000;
     let requirements = EnrollmentRequirements {
         expected_identity: snapshot.identity.clone(),
@@ -117,6 +121,9 @@ pub fn run(
                         generated: column.generated,
                         primary_key_position: column.primary_key_ordinal,
                         carried_as: column.carried_as.clone(),
+                        has_default: defaults
+                            .get(&inspection.table)
+                            .is_some_and(|columns| columns.contains(&column.name)),
                     })
                     .collect(),
                 unlisted_required_columns: inspection

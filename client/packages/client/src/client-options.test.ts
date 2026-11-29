@@ -702,6 +702,26 @@ describe("generated collection descriptors", () => {
     expect(Object.isFrozen(sealed.collections[0]?.columns)).toBe(true);
   });
 
+  it("seals database defaults, all of them writable columns", () => {
+    const writes = {
+      operations: ["insert" as const],
+      writableColumns: ["title"],
+      databaseDefaults: ["title"],
+    };
+    const sealed = seal({ collections: [{ ...collection, writes }] });
+    expect(sealed.collections[0]?.writes).toEqual(writes);
+    expect(
+      Object.isFrozen(sealed.collections[0]?.writes?.databaseDefaults),
+    ).toBe(true);
+    expect(() =>
+      seal({
+        collections: [
+          { ...collection, writes: { ...writes, databaseDefaults: ["id"] } },
+        ],
+      }),
+    ).toThrow(TypeError);
+  });
+
   it("rejects duplicate ids, unknown kinds, and keys or writable columns outside the collection", () => {
     expect(() =>
       seal({

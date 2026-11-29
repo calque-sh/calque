@@ -440,7 +440,7 @@ function sealCollection(
   if (captured.writes !== undefined) {
     const declared = captureRecord(
       captured.writes,
-      ["operations", "writableColumns"] as const,
+      ["operations", "writableColumns", "databaseDefaults"] as const,
       ["operations", "writableColumns"] as const,
       "ClientSchema collection writes",
     );
@@ -463,10 +463,21 @@ function sealCollection(
       budget,
       message,
     );
+    const databaseDefaults =
+      declared.databaseDefaults === undefined
+        ? undefined
+        : sealColumnNameList(
+            declared.databaseDefaults,
+            CLIENT_CONSTRUCTION_LIMITS.columnsPerCollection,
+            new Set(writableColumns),
+            budget,
+            message,
+          );
     budget.record();
     writes = Object.freeze({
       operations: Object.freeze(operations),
       writableColumns,
+      ...(databaseDefaults === undefined ? {} : { databaseDefaults }),
     });
   }
   budget.record();

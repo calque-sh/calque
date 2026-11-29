@@ -345,7 +345,14 @@ function command(
   if (kind === "crud") {
     exact(
       item,
-      ["id", "kind", "collection", "operations", "writableColumns"],
+      [
+        "id",
+        "kind",
+        "collection",
+        "operations",
+        "writableColumns",
+        "databaseDefaults",
+      ],
       path,
     );
     const collectionId = id(item.collection, `${path}.collection`);
@@ -410,12 +417,35 @@ function command(
           `command ${commandId} lists insert, but its writableColumns omit ${omitted.join(", ")}: an insert writes every non-key column of ${collectionId}, so add ${omitted.length === 1 ? "that column" : "those columns"} to writableColumns or remove insert from operations`,
         );
     }
+    const databaseDefaults =
+      item.databaseDefaults === undefined
+        ? []
+        : array(item.databaseDefaults, `${path}.databaseDefaults`, {
+            allowEmpty: true,
+          })
+            .map((column, index) =>
+              postgresIdentifier(column, `${path}.databaseDefaults[${index}]`),
+            )
+            .sort();
+    unique(databaseDefaults, `${path}.databaseDefaults`);
+    if (databaseDefaults.length > 0 && !operations.includes("insert"))
+      throw new ConfigError(
+        `${path}.databaseDefaults`,
+        `command ${commandId} does not list insert, and only an insert leaves a column to its default`,
+      );
+    for (const column of databaseDefaults)
+      if (!writableColumns.includes(column))
+        throw new ConfigError(
+          `${path}.databaseDefaults`,
+          `names ${column}, which is not in writableColumns`,
+        );
     return {
       id: commandId,
       kind,
       collection: collectionId,
       operations,
       writableColumns,
+      ...(databaseDefaults.length > 0 ? { databaseDefaults } : {}),
     } satisfies CrudCommandDefinition;
   }
   if (kind === "backend")
@@ -516,8 +546,8 @@ export function compileConfig(
   checkPartitions(scopes, collections);
   const collectionById = new Map(collections.map((entry) => [entry.id, entry]));
   const commands = sorted(
-    array(root.commands, "$.commands").map((value, index) =>
-      command(value, `$.commands[${index}]`, collectionById),
+    array(root.commands, "$.commands", { allowEmpty: true }).map(
+      (value, index) => command(value, `$.commands[${index}]`, collectionById),
     ),
   );
   unique(

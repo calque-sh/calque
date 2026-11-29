@@ -15,17 +15,18 @@ use blob_store::{
     S3Endpoint,
 };
 use calque_engine::{
-    check_postgres_capacity, generation_routes, inspect_local_identity, metrics_router,
-    moving_routes, prepare_moving_local_source, start_local_source_runtime, switched_local_router,
-    AllowedOrigin, ArtifactBuilder, AuthorizationFenceStore, BetweenGenerations,
-    CanonicalHeadSignal, CommandOperation, DatabaseUrl, GenerationArtifactPublisher,
-    GenerationRoutes, GuardError, HttpBinding, LocalArtifactResolver, LocalBackend,
-    LocalBackendConfig, LocalCredentialPolicy, LocalMemoryPolicy, LocalMutationBackend,
-    LocalMutationError, LocalMutationSupport, LocalNames, LocalRevocationConfig, LocalSecrets,
-    LocalSnapshotOutcome, LocalSourceRuntimeConfig, LocalState, MountedCommands, MovingBackend,
-    MutationCommandPolicy, OperationsMetrics, PreparedLocalSource, RecompileAuthorization,
-    RecutConfig, RecutPolicy, ReencodeConfig, SelectedColumns, StateStore, TenantSettings, Tenants,
-    TenantsConfig, LOCAL_ACTIVE_ARTIFACT_CAPACITY_BYTES, MAX_LOCAL_ARTIFACT_BYTES,
+    check_postgres_capacity, generation_routes, inspect_local_column_defaults,
+    inspect_local_identity, metrics_router, moving_routes, prepare_moving_local_source,
+    start_local_source_runtime, switched_local_router, AllowedOrigin, ArtifactBuilder,
+    AuthorizationFenceStore, BetweenGenerations, CanonicalHeadSignal, CommandOperation,
+    DatabaseUrl, GenerationArtifactPublisher, GenerationRoutes, GuardError, HttpBinding,
+    LocalArtifactResolver, LocalBackend, LocalBackendConfig, LocalCredentialPolicy,
+    LocalMemoryPolicy, LocalMutationBackend, LocalMutationError, LocalMutationSupport, LocalNames,
+    LocalRevocationConfig, LocalSecrets, LocalSnapshotOutcome, LocalSourceRuntimeConfig,
+    LocalState, MountedCommands, MovingBackend, MutationCommandPolicy, OperationsMetrics,
+    PreparedLocalSource, RecompileAuthorization, RecutConfig, RecutPolicy, ReencodeConfig,
+    SelectedColumns, StateStore, TenantSettings, Tenants, TenantsConfig,
+    LOCAL_ACTIVE_ARTIFACT_CAPACITY_BYTES, MAX_LOCAL_ARTIFACT_BYTES,
 };
 use dataset_grant::{GrantVerificationKey, GrantVerifier};
 use mutation_crud::{
@@ -90,6 +91,8 @@ struct CrudCommandManifest {
     collection: String,
     operations: Vec<CrudOperationManifest>,
     writable_columns: Vec<String>,
+    #[serde(default)]
+    database_defaults: Vec<String>,
 }
 
 /// The three operations `mutation-crud` admits, in the manifest's spelling.
@@ -133,6 +136,8 @@ struct ValidatedCrudCommand {
     /// same collection that can never be written (its primary key).
     writable_columns: BTreeSet<String>,
     never_writable_columns: BTreeSet<String>,
+    /// The writable columns an insert may leave to their database default.
+    database_defaults: BTreeSet<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -436,7 +441,11 @@ async fn serve_configured(
     print_line(format_args!("commands={}", contract.commands));
     // The mounted collections and operations: the ceiling a signed grant is
     // intersected with.
-    print_line("mutations=mounted-per-collection-command-grant");
+    print_line(if contract.commands == 0 {
+        "mutations=none"
+    } else {
+        "mutations=mounted-per-collection-command-grant"
+    });
     print_line(format_args!(
         "mutation_commands={}",
         contract.mutation_commands
@@ -591,6 +600,22 @@ impl GenerationSource for ServeSource {
         // same tables; checking here fails a mismatch before CDC starts or a
         // listener exists.
         let commands = compile_command_manifest(&prepared.registry, config)?;
+        let defaulted: BTreeSet<QualifiedTable> = config
+            .crud_commands
+            .iter()
+            .filter(|command| !command.database_defaults.is_empty())
+            .map(|command| QualifiedTable {
+                schema: command.relation.schema.clone(),
+                table: command.relation.table.clone(),
+            })
+            .collect();
+        if !defaulted.is_empty() {
+            let database_url = self.database_url.clone();
+            let catalog =
+                run_blocking(move || inspect_local_column_defaults(&database_url, &defaulted))
+                    .await?;
+            check_database_defaults(&config.crud_commands, &catalog)?;
+        }
         let mount = MutationMount::compile(&commands);
         let partitioned = config.partition_attribute.is_some();
 
@@ -680,8 +705,11 @@ impl GenerationSource for ServeSource {
         // A fence order publishes its generation's artifact in the background,
         // through the same snapshot path startup just ran.
         let publisher = Arc::new(GenerationArtifactPublisher::new(builder));
-        // The command registry registers only the advertised operations.
-        let mutation_support = {
+        // The command registry registers only the advertised operations, and a
+        // manifest with no command needs no writer connection.
+        let mutation_support = if commands.is_empty() {
+            None
+        } else {
             let mutation_database_url = self.database_url.clone();
             let mutation_prepared = prepared.clone();
             let registration = mount.registration.clone();
@@ -694,7 +722,7 @@ impl GenerationSource for ServeSource {
             })
             .await
             {
-                Ok(support) => support,
+                Ok(support) => Some(support),
                 Err(error) => return Err(shutdown_after(runtime, error).await),
             }
         };
@@ -763,7 +791,10 @@ impl GenerationSource for ServeSource {
         // read authorization never implies write authority. A grant with no
         // write capability gets a 404 before its body is read, so it cannot
         // tell that a write surface exists.
-        let mutations = match LocalMutationBackend::new(backend.clone(), mutation_support) {
+        let mutations = match mutation_support
+            .map(|support| LocalMutationBackend::new(backend.clone(), support))
+            .transpose()
+        {
             Ok(mutations) => mutations,
             Err(error) => return Err(shutdown_after(runtime, error.into()).await),
         };
@@ -881,8 +912,7 @@ fn share_a_port(first: SocketAddr, second: SocketAddr) -> bool {
 }
 
 /// The mutation route this process mounts, compiled once at startup from the
-/// validated manifest. `validate_commands` refuses a manifest with no crud
-/// command, so a running server always mounts one.
+/// validated manifest. A manifest with no command mounts none.
 struct MutationMount {
     /// The collections and operations a signed command capability is narrowed
     /// to.
@@ -1432,6 +1462,7 @@ fn validate_commands(
                 collection,
                 operations,
                 writable_columns,
+                database_defaults,
             }) => {
                 require_command_id(&mut ids, id)?;
                 let target = collections
@@ -1509,6 +1540,26 @@ fn validate_commands(
                         "E_SERVE_COMMAND_INVALID command={id} declares update with no writable column"
                     )));
                 }
+                if !database_defaults.is_empty()
+                    && !operations.contains(&CrudOperationManifest::Insert)
+                {
+                    return Err(ServeError::InvalidCommands(format!(
+                        "E_SERVE_COMMAND_INVALID command={id} names databaseDefaults without insert; only an insert leaves a column to its default"
+                    )));
+                }
+                let mut defaulted = BTreeSet::new();
+                for column in database_defaults {
+                    if !unique.contains(column.as_str()) {
+                        return Err(ServeError::InvalidCommands(format!(
+                            "E_SERVE_COMMAND_INVALID command={id} column={column} is in databaseDefaults but not in writableColumns"
+                        )));
+                    }
+                    if !defaulted.insert(column.clone()) {
+                        return Err(ServeError::InvalidCommands(format!(
+                            "E_SERVE_COMMAND_INVALID command={id} names column {column} twice in databaseDefaults"
+                        )));
+                    }
+                }
                 crud_commands.push(ValidatedCrudCommand {
                     id: id.clone(),
                     collection: collection.clone(),
@@ -1519,6 +1570,7 @@ fn validate_commands(
                         .iter()
                         .map(|column| (*column).to_owned())
                         .collect(),
+                    database_defaults: defaulted,
                 });
             }
             CommandManifest::Backend { id } => {
@@ -1527,11 +1579,6 @@ fn validate_commands(
                 )));
             }
         }
-    }
-    if crud_commands.is_empty() {
-        return Err(ServeError::InvalidCommands(
-            "E_SERVE_COMMAND_INVALID the manifest advertises no crud command, so the mutation route would mount a writable surface nothing declares".to_owned(),
-        ));
     }
     Ok(crud_commands)
 }
@@ -1613,18 +1660,40 @@ fn compile_command_manifest(
             },
         );
     }
-    let unadvertised = registrable
-        .keys()
-        .filter(|relation| !advertised.contains_key(*relation))
-        .map(QualifiedTable::display_name)
-        .collect::<Vec<_>>();
-    if !unadvertised.is_empty() {
-        return Err(ServeError::InvalidCommands(format!(
-            "E_SERVE_COMMAND_TABLE_UNADVERTISED tables={} the catalog registers one crud command per enrolled table, so every one of them must be advertised by a crud command in the manifest",
-            unadvertised.join(",")
-        )));
-    }
     Ok(advertised.into_values().collect())
+}
+
+/// Every column a command leaves to its database default must have one:
+/// otherwise each insert that uses it is refused, one page at a time.
+fn check_database_defaults(
+    commands: &[ValidatedCrudCommand],
+    catalog: &BTreeMap<QualifiedTable, BTreeSet<String>>,
+) -> Result<(), ServeError> {
+    for command in commands {
+        let table = QualifiedTable {
+            schema: command.relation.schema.clone(),
+            table: command.relation.table.clone(),
+        };
+        let missing = command
+            .database_defaults
+            .iter()
+            .filter(|column| {
+                !catalog
+                    .get(&table)
+                    .is_some_and(|defaults| defaults.contains(*column))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            return Err(ServeError::InvalidCommands(format!(
+                "E_SERVE_COMMAND_COLUMN_WITHOUT_DEFAULT command={} collection={} columns={} have no default in PostgreSQL, so an insert cannot leave them out",
+                command.id,
+                command.collection,
+                missing.join(","),
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The advertised writable columns must equal the catalog's, less the primary
@@ -2946,14 +3015,14 @@ mod tests {
             &mut commands,
             registry.tables(),
             &everything,
-            &mutation_crud::DisclosedConstraints::default(),
+            &mutation_crud::CrudCatalog::default(),
         )
         .expect("the enrolled tables register");
         let error = mutation_crud::register_crud_commands_per_table(
             &mut commands,
             registry.tables(),
             &everything,
-            &mutation_crud::DisclosedConstraints::default(),
+            &mutation_crud::CrudCatalog::default(),
         )
         .expect_err("the same table cannot register twice");
         assert!(
@@ -3195,7 +3264,7 @@ mod tests {
     }
 
     #[test]
-    fn an_enrolled_table_no_command_advertises_is_refused_at_startup() {
+    fn an_enrolled_table_no_command_advertises_is_read_only() {
         let registry = registry_of(vec![
             smoke_projects(),
             enrolled_table_with(
@@ -3217,15 +3286,19 @@ mod tests {
                 ],
             ),
         ]);
-        let error = compile_command_manifest(&registry, &source_wide_config())
-            .expect_err("an unadvertised writable table is refused");
-        let rendered = error.to_string();
-        assert!(
-            rendered.starts_with("E_SERVE_COMMAND_TABLE_UNADVERTISED"),
-            "{rendered}"
-        );
-        assert!(rendered.contains("public.notes"), "{rendered}");
-        assert!(!rendered.contains("public.tasks"), "{rendered}");
+        let commands = compile_command_manifest(&registry, &source_wide_config()).unwrap();
+        let notes = registry
+            .tables()
+            .iter()
+            .find(|table| table.inspection.table.table == "notes")
+            .unwrap();
+        let mount = MutationMount::compile(&commands);
+        let PerTableOperations::ByTable(registered) = &mount.registration else {
+            panic!("a mount registers operations table by table");
+        };
+        assert_eq!(registered.len(), 2);
+        assert!(!registered.contains_key(&notes.table_id));
+        assert!(!mount.commands.contract_value().contains("notes"));
     }
 
     #[test]
@@ -3799,21 +3872,15 @@ mod tests {
         );
     }
 
-    /// With backend commands refused, the only manifest that advertises no
-    /// crud command is one with no command at all, and it is refused for that.
     #[test]
-    fn a_manifest_with_no_command_is_refused() {
+    fn a_manifest_with_no_command_mounts_none() {
         let mut manifest: ServeManifest =
             serde_json::from_str(SOURCE_WIDE_MANIFEST).expect("fixture manifest parses");
         manifest.commands.clear();
-        let rendered = validate_manifest(manifest)
-            .err()
-            .expect("a manifest with no command is refused")
-            .to_string();
-        assert_eq!(
-            rendered,
-            "E_SERVE_COMMAND_INVALID the manifest advertises no crud command, so the mutation route would mount a writable surface nothing declares"
-        );
+        let config = validate_manifest(manifest).unwrap();
+        assert!(compile_command_manifest(&smoke_registry(), &config)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

@@ -7,12 +7,13 @@
     "./bootstrap-render",
     "./vite"
   ],
-  "reachableDeclarationGraphSha256": "ce6a913503a942484b82cd19bc17e71543097e310606b65f2a73d72961233d6a",
+  "reachableDeclarationGraphSha256": "526658962eb7735d5dcbd7e193a6c7c94c2740562899db635bf07b17dae21405",
   "rootValues": [
     "MutationSubmissionError",
     "SyncError",
     "and",
     "createSyncClient",
+    "databaseDefault",
     "eq",
     "gt",
     "gte",
@@ -31,6 +32,7 @@
     "CollectionFacades",
     "CollectionShape",
     "CollectionShapes",
+    "DatabaseDefault",
     "GrantVerificationKey",
     "GroupedQueryBuilder",
     "JoinSource",
@@ -65,7 +67,8 @@
     "SyncErrorScope",
     "SyncPublication",
     "SyncRecovery",
-    "SyncStatus"
+    "SyncStatus",
+    "WithDatabaseDefaults"
   ],
   "syncClientMembers": [
     "clearStoredRows",

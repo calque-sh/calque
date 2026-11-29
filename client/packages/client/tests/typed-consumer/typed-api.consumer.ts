@@ -7,11 +7,13 @@
 import {
   and,
   createSyncClient,
+  databaseDefault,
   eq,
   gte,
   isNull,
   type LiveQueryResource,
   type SyncClient,
+  type WithDatabaseDefaults,
 } from "@calque/client";
 import {
   schema,
@@ -148,6 +150,23 @@ export async function typedReads(
   // @ts-expect-error a patch sets writable columns, and the key is not one.
   await client.db.issues.update({ id: issue }, { id: issue });
   await client.db.issues.delete({ id: issue });
+}
+
+/** An insert type as the bindings write it for a command's databaseDefaults. */
+export function databaseDefaults(
+  row: IssuesInsert,
+): WithDatabaseDefaults<IssuesInsert, "updated_at"> {
+  // @ts-expect-error the placeholder is a value of the column.
+  void (databaseDefault(3) satisfies WithDatabaseDefaults<
+    IssuesInsert,
+    "updated_at"
+  >["updated_at"]);
+  // @ts-expect-error a column outside databaseDefaults takes a value.
+  void ({ ...row, title: databaseDefault("") } satisfies WithDatabaseDefaults<
+    IssuesInsert,
+    "updated_at"
+  >);
+  return { ...row, updated_at: databaseDefault("2026-10-17T12:00:00Z") };
 }
 
 /** The bindings register their collections, so no type argument is needed. */

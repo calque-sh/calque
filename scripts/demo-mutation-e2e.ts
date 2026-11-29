@@ -53,6 +53,9 @@ const bindingsModule = pathToFileURL(join(root, DEMO_BINDINGS.output)).href;
 const clientModule = pathToFileURL(
   join(root, "client/packages/client/dist/client.js"),
 ).href;
+const clientRootModule = pathToFileURL(
+  join(root, "client/packages/client/dist/index.js"),
+).href;
 const workerBootstrap = pathToFileURL(
   join(root, "scripts/columnar-worker-node-bootstrap.mjs"),
 );
@@ -644,12 +647,15 @@ async function proveInsertAndDelete(current: HarnessClient): Promise<{
     "the key the insert claims must not already exist",
   );
 
+  const { databaseDefault } = (await import(clientRootModule)) as {
+    readonly databaseDefault: (placeholder: unknown) => unknown;
+  };
   const title = `inserted through the generated facade at ${Date.now()}`;
   const inserted = await current.db.tasks.insert({
     id: INSERTED_TASK_ID,
     project_id: SEEDED_PROJECT_ID,
     title,
-    done: false,
+    done: databaseDefault(true),
   });
   assert.equal(
     inserted.state,
@@ -663,16 +669,17 @@ async function proveInsertAndDelete(current: HarnessClient): Promise<{
     "canonical",
     "the insert was canonical before its echo",
   );
-  assert(
-    (await readRows(current)).has(INSERTED_TASK_ID),
-    "the optimistic insert was not readable",
+  assert.equal(
+    (await readRows(current)).get(INSERTED_TASK_ID)?.done,
+    true,
+    "the optimistic insert does not show its placeholder",
   );
   await awaitCanonical(current, inserted.mutationId, 30_000);
   const echoed = (await readRows(current)).get(INSERTED_TASK_ID);
   assert.deepEqual(
     echoed,
     { projectId: SEEDED_PROJECT_ID, title, done: false },
-    "the echoed insert does not carry the row the facade sent",
+    "the echoed insert does not carry the row PostgreSQL stored",
   );
   assert.equal(
     psql(`SELECT count(*) FROM tasks WHERE id = ${INSERTED_TASK_ID}`).trim(),

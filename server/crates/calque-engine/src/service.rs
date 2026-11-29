@@ -198,7 +198,7 @@ pub fn local_router(
     max_inflight_requests: usize,
 ) -> Router {
     protect_local_router(
-        generation_routes(backend, mutations, artifacts, health, metrics),
+        generation_routes(backend, Some(mutations), artifacts, health, metrics),
         binding,
         origins,
         max_inflight_requests,
@@ -235,20 +235,23 @@ impl GenerationRoutes {
     }
 }
 
-/// One generation's application routes, the mutation route included. While
+/// One generation's application routes, with the mutation route when the
+/// deployment mounts a command. While
 /// the runtime's replication session is not connected, the bootstrap answers
 /// `503 INTERNAL_RETRYABLE`, which the client asks again for, artifact objects
 /// are served, and every other `/v1/` route answers an empty `503`.
 pub fn generation_routes(
     backend: LocalBackend,
-    mutations: LocalMutationBackend,
+    mutations: Option<LocalMutationBackend>,
     artifacts: ArtifactService,
     health: LocalSourceHealth,
     metrics: OperationsMetrics,
 ) -> Router {
-    application_router(backend, artifacts, health.clone(), metrics)
-        .merge(mutation_http::router(mutations))
-        .layer(middleware::from_fn_with_state(health, refuse_unconnected))
+    let mut routes = application_router(backend, artifacts, health.clone(), metrics);
+    if let Some(mutations) = mutations {
+        routes = routes.merge(mutation_http::router(mutations));
+    }
+    routes.layer(middleware::from_fn_with_state(health, refuse_unconnected))
 }
 
 async fn refuse_unconnected(

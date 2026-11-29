@@ -221,6 +221,53 @@ describe("generateBindings", () => {
     );
   });
 
+  it("lets an insert leave the columns the command names to their default", async () => {
+    const columns: ColumnDefinition[] = [
+      { name: "id", postgresType: "int8", nullable: false },
+      { name: "created_at", postgresType: "timestamptz", nullable: false },
+      { name: "title", postgresType: "text", nullable: false },
+    ];
+    const definition = await workItems(columns, ["insert"]);
+    const [command] = definition.commands;
+    if (!command) throw new Error("fixture command is missing");
+    const { bindings } = generateBindings(
+      compileConfig({
+        ...definition,
+        commands: [{ ...command, databaseDefaults: ["created_at"] }],
+      }),
+    );
+
+    expect(bindings).toContain(
+      'import type { CollectionShape, WithDatabaseDefaults } from "@calque/client";',
+    );
+    expect(bindings).toContain(
+      'export type WorkItemsInsert = WithDatabaseDefaults<WorkItemsRow, "created_at">;',
+    );
+    expect(bindings).toContain(
+      [
+        '        writableColumns: ["created_at", "title"],',
+        '        databaseDefaults: ["created_at"],',
+      ].join("\n"),
+    );
+  });
+
+  it("gives a collection without a command no write type and no writes", async () => {
+    const columns: ColumnDefinition[] = [
+      { name: "id", postgresType: "int8", nullable: false },
+      { name: "title", postgresType: "text", nullable: false },
+    ];
+    const bindings = generateBindings(
+      compileConfig({ ...(await workItems(columns, [])), commands: [] }),
+    ).bindings;
+
+    expect(bindings).not.toContain("WorkItemsInsert");
+    expect(bindings).not.toContain("WorkItemsPatch");
+    expect(bindings).not.toContain("writes");
+    expect(bindings).toContain(
+      "  readonly work_items: CollectionShape<WorkItemsRow, WorkItemsKey, never, never>;",
+    );
+  });
+
   it("names the int2 and int4 columns after the delete flag", async () => {
     const columns: ColumnDefinition[] = [
       { name: "id", postgresType: "int8", nullable: false },

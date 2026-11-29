@@ -48,7 +48,11 @@ refuses a name outside the identifier grammar rather than lowering it;
 that share a name in different schemas are refused by `init`, which names both,
 and by `calque dev` and `calque serve`. A table whose publication column list
 leaves out a `NOT NULL` column with no default gets no insert command, since
-an insert through Calque could not give that column a value.
+an insert through Calque could not give that column a value. A command that
+inserts lists the table's columns with a PostgreSQL default or identity under
+`databaseDefaults`, so the page may leave them to PostgreSQL. A collection
+whose key cannot carry a write gets no command and is read-only; remove a
+command to make any other collection read-only.
 
 `calque destroy` removes the state directory, the replication slot and the
 source's rows in Calque's own schemas. It drops the publication only when

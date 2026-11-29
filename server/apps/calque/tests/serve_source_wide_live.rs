@@ -375,12 +375,21 @@ fn keep_stderr_tail(pipe: ChildStderr) -> (StderrTail, std::thread::JoinHandle<(
 /// Runs `calque serve` to completion, for the refusal cases, and returns
 /// `(success, stdout, stderr)`.
 ///
-/// The grant verification key is absent, so a manifest that passes every
-/// check stops at the grant configuration instead of serving forever; the
-/// control case reaches that later refusal.
-fn serve_to_completion(fixture: &Fixture, commands: Value, state: &str) -> (bool, String, String) {
+/// Without `grant_key`, a manifest that passes the checks of its own text
+/// stops at the grant configuration instead of serving forever.
+fn serve_to_completion(
+    fixture: &Fixture,
+    commands: Value,
+    state: &str,
+    grant_key: Option<&str>,
+) -> (bool, String, String) {
     let port = reserved_port();
-    let output = Command::new(env!("CARGO_BIN_EXE_calque"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_calque"));
+    match grant_key {
+        Some(key) => command.env("CALQUE_ABSENT_SOURCE_WIDE_GRANT_KEY", key),
+        None => command.env_remove("CALQUE_ABSENT_SOURCE_WIDE_GRANT_KEY"),
+    };
+    let output = command
         .args([
             "serve",
             "--config",
@@ -397,7 +406,6 @@ fn serve_to_completion(fixture: &Fixture, commands: Value, state: &str) -> (bool
             &port.to_string(),
         ])
         .env(DATABASE_ENV, database_url())
-        .env_remove("CALQUE_ABSENT_SOURCE_WIDE_GRANT_KEY")
         .output()
         .unwrap();
     (
@@ -458,10 +466,22 @@ fn http_to_host(
     headers: &[(&str, String)],
     body: Option<&[u8]>,
 ) -> HttpResponse {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    try_http_to_host(port, host, method, path, headers, body).unwrap()
+}
+
+/// [`http_to_host`], for a server that may be closing its listener.
+fn try_http_to_host(
+    port: u16,
+    host: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, String)],
+    body: Option<&[u8]>,
+) -> std::io::Result<HttpResponse> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
     let timeout = Duration::from_secs(120);
-    stream.set_read_timeout(Some(timeout)).unwrap();
-    stream.set_write_timeout(Some(timeout)).unwrap();
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
     let mut request = format!("{method} {path} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n");
     if let Some(body) = body {
         request.push_str(&format!("content-length: {}\r\n", body.len()));
@@ -470,14 +490,14 @@ fn http_to_host(
         request.push_str(&format!("{name}: {value}\r\n"));
     }
     request.push_str("\r\n");
-    stream.write_all(request.as_bytes()).unwrap();
+    stream.write_all(request.as_bytes())?;
     if let Some(body) = body {
-        stream.write_all(body).unwrap();
+        stream.write_all(body)?;
     }
-    stream.flush().unwrap();
+    stream.flush()?;
 
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).unwrap();
+    stream.read_to_end(&mut raw)?;
     let split = raw
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -489,10 +509,10 @@ fn http_to_host(
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse().ok())
         .expect("response has no status code");
-    HttpResponse {
+    Ok(HttpResponse {
         status,
         body: raw[split + 4..].to_vec(),
-    }
+    })
 }
 
 /// A bootstrap request in the shape `bootstrap-http` accepts: the artifact
@@ -500,6 +520,16 @@ fn http_to_host(
 /// the server resolves to a wire table id. `accept_encoding` narrows what the
 /// server may choose, which is how a test asks for the container itself.
 fn bootstrap(port: u16, grant: &str, relation: &str, accept_encoding: &str) -> HttpResponse {
+    try_bootstrap(port, grant, relation, accept_encoding).unwrap()
+}
+
+/// [`bootstrap`], for a server that may be closing its listener.
+fn try_bootstrap(
+    port: u16,
+    grant: &str,
+    relation: &str,
+    accept_encoding: &str,
+) -> std::io::Result<HttpResponse> {
     let document = serde_json::json!({
         "protocolVersion": 1,
         "requiredTables": [relation],
@@ -510,8 +540,9 @@ fn bootstrap(port: u16, grant: &str, relation: &str, accept_encoding: &str) -> H
         "clientInstanceId": "source-wide-live",
         "deviceId": "source-wide-live-device",
     });
-    http(
+    try_http_to_host(
         port,
+        &format!("127.0.0.1:{port}"),
         "POST",
         "/v1/bootstrap",
         &[
@@ -864,15 +895,18 @@ fn a_column_list_keeps_hidden_values_in_postgres_and_enums_arrive_as_labels() {
         },
     );
     // A renamed label is a schema change, so serve moves the source to its
-    // next schema generation, whose plans name the new label.
+    // next schema generation, whose plans name the new label. The move closes
+    // the listener, which resets a connection it had not accepted.
     let renamed_labels = serde_json::json!(["idle", "calm", "away", "swamped"]);
     wait_until("a plan names the renamed label", &serving.stderr, || {
-        let response = bootstrap(
+        let Ok(response) = try_bootstrap(
             serving.port,
             &fixture.grant(1, 600),
             &format!("public.{}", fixture.table()),
             "identity",
-        );
+        ) else {
+            return false;
+        };
         if response.status != 200 {
             return false;
         }
@@ -1306,32 +1340,32 @@ fn serve_serves_the_scrape_on_its_metrics_listener_alone() {
     fixture.drop_source();
 }
 
-/// A manifest whose commands do not match the enrolled tables is refused
+/// A manifest whose command does not match the enrolled table is refused
 /// before CDC, the listener, and readiness -- not at the first request that
 /// names a command.
 #[test]
 #[ignore = "requires TEST_DATABASE_URL"]
-fn serve_refuses_an_unadvertised_enrolled_table_before_binding() {
+fn serve_refuses_a_command_that_does_not_match_its_table_before_binding() {
     let _exclusive = exclusive();
-    let fixture = Fixture::new("unadvertised");
+    let fixture = Fixture::new("mismatched");
     fixture.seed(4);
-
-    // The control: a manifest that advertises the enrolled table, with the
-    // writable columns the catalog gives it, passes the command check and
-    // stops at the absent grant key instead.
-    let (success, stdout, stderr) = serve_to_completion(
-        &fixture,
+    let commands = |writable: &[&str]| {
         serde_json::json!([
             {
                 "id": "edit-task",
                 "kind": "crud",
                 "collection": fixture.table(),
                 "operations": ["update"],
-                "writableColumns": ["title", "status"],
+                "writableColumns": writable,
             },
-        ]),
-        "control",
-    );
+        ])
+    };
+
+    // The control: a manifest that names the writable columns the catalog
+    // gives the table passes the command check and stops at the absent grant
+    // key instead.
+    let (success, stdout, stderr) =
+        serve_to_completion(&fixture, commands(&["title", "status"]), "control", None);
     assert!(!success);
     assert!(
         !stderr.contains("E_SERVE_COMMAND"),
@@ -1343,19 +1377,111 @@ fn serve_refuses_an_unadvertised_enrolled_table_before_binding() {
     );
     assert!(!stdout.contains("ready=true"), "{stdout}");
 
-    // Nothing advertises crud for the enrolled table the mutation route would
-    // mount one for.
-    let (success, stdout, stderr) = serve_to_completion(&fixture, serde_json::json!([]), "refused");
+    let (success, stdout, stderr) =
+        serve_to_completion(&fixture, commands(&["title", "missing"]), "refused", None);
     assert!(!success);
-    assert!(
-        stderr.contains("E_SERVE_COMMAND_INVALID"),
-        "a manifest with no crud command is refused: {stderr}"
-    );
+    assert!(stderr.contains("E_SERVE_COMMAND_INVALID"), "{stderr}");
     assert!(
         !stderr.contains("CALQUE_ABSENT_SOURCE_WIDE_GRANT_KEY"),
         "the command manifest is refused before the grant configuration: {stderr}"
     );
     assert!(!stdout.contains("ready=true"), "{stdout}");
+    fixture.drop_source();
+}
+
+/// A command that leaves a column to a default the table does not have is
+/// refused before CDC, the listener, and readiness.
+#[test]
+#[ignore = "requires TEST_DATABASE_URL"]
+fn serve_refuses_a_command_that_names_a_default_its_table_lacks() {
+    let _exclusive = exclusive();
+    let fixture = Fixture::new("defaulted");
+    fixture.seed(4);
+    let commands = serde_json::json!([{
+        "id": "edit-task",
+        "kind": "crud",
+        "collection": fixture.table(),
+        "operations": ["insert"],
+        "writableColumns": ["title", "status"],
+        "databaseDefaults": ["status"],
+    }]);
+
+    let key = fixture.issuer.verification_key_environment().unwrap();
+    let (success, stdout, stderr) =
+        serve_to_completion(&fixture, commands.clone(), "state", Some(&key));
+    assert!(!success);
+    assert!(
+        stderr.contains("E_SERVE_COMMAND_COLUMN_WITHOUT_DEFAULT command=edit-task")
+            && stderr.contains("columns=status"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("ready=true"), "{stdout}");
+
+    Client::connect(&database_url(), NoTls)
+        .unwrap()
+        .batch_execute(&format!(
+            "ALTER TABLE {} ALTER COLUMN status SET DEFAULT 'open'",
+            fixture.table()
+        ))
+        .unwrap();
+    let serving = serve(&fixture, commands);
+    assert_eq!(serving.line("commands"), Some("1"));
+    assert!(serving.shutdown(), "serve must exit cleanly on SIGTERM");
+    fixture.drop_source();
+}
+
+/// A manifest with no command serves its collections read-only: no mutation
+/// route exists, whoever asks, and no connection opens to write through.
+#[test]
+#[ignore = "requires TEST_DATABASE_URL"]
+fn serve_without_a_command_serves_its_collections_read_only() {
+    let _exclusive = exclusive();
+    let fixture = Fixture::new("read_only");
+    fixture.seed(4);
+    let serving = serve(&fixture, serde_json::json!([]));
+
+    assert_eq!(serving.line("commands"), Some("0"));
+    assert_eq!(serving.line("mutations"), Some("none"));
+    assert_eq!(serving.line("mutation_commands"), Some(""));
+    let grant = fixture.grant(1, 600);
+    let response = bootstrap(
+        serving.port,
+        &grant,
+        &format!("public.{}", fixture.table()),
+        "zstd, br, identity",
+    );
+    assert_eq!(
+        response.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    // A forged bearer gets the same 404: a mounted route answers it 401.
+    for bearer in [grant.as_str(), "forged"] {
+        let mutation = http(
+            serving.port,
+            "POST",
+            "/v1/mutations",
+            &[
+                ("content-type", "application/octet-stream".to_owned()),
+                ("authorization", format!("Bearer {bearer}")),
+            ],
+            Some(b""),
+        );
+        assert_eq!(mutation.status, 404);
+    }
+    let writers: i64 = Client::connect(&database_url(), NoTls)
+        .unwrap()
+        .query_one(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND application_name = 'calque-mutations'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(writers, 0);
+
+    assert!(serving.shutdown(), "serve must exit cleanly on SIGTERM");
     fixture.drop_source();
 }
 

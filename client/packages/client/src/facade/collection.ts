@@ -1,6 +1,7 @@
 import { sealOptionalAbortSignal } from "../abort-signal.js";
 import type { GeneratedClientCollectionDescriptor } from "../generated-schema.js";
 import type { MutationAccepted } from "../mutation.js";
+import { placeholderOf } from "./database-default.js";
 import { cellReader, type FacadePort, type QueryRow } from "./port.js";
 import { createQueryBuilder } from "./query-builder.js";
 import { registerFacade } from "./registry.js";
@@ -60,6 +61,21 @@ function requireEvery(
     if (!Object.hasOwn(captured, column))
       throw new TypeError(`${label} must carry ${column}`);
 }
+
+/** Refuses `databaseDefault` for any column but those in `allowed`. */
+function refuseDefaultsOutside(
+  captured: Readonly<Record<string, unknown>>,
+  allowed: ReadonlySet<string>,
+  label: string,
+): void {
+  for (const [column, value] of Object.entries(captured))
+    if (!allowed.has(column) && placeholderOf(value) !== undefined)
+      throw new TypeError(
+        `${label} cannot leave ${column} to a database default`,
+      );
+}
+
+const NO_COLUMNS: ReadonlySet<string> = new Set();
 
 /**
  * Builds the frozen facade for one generated collection. Its members close
@@ -131,6 +147,7 @@ export function createCollectionFacade(
       .filter((column) => !keyColumns.has(column) && !writable.has(column))
       .sort();
     const allowed = new Set([...keyColumns, ...writable]);
+    const defaults = new Set(descriptor.writes?.databaseDefaults);
     facade.insert = async (row: unknown): Promise<MutationAccepted> => {
       if (omitted.length > 0)
         throw new TypeError(
@@ -138,6 +155,7 @@ export function createCollectionFacade(
         );
       const values = captureRecord(row, allowed, "insert row");
       requireEvery(values, columns, "insert row");
+      refuseDefaultsOutside(values, defaults, "insert row");
       const key: Record<string, unknown> = Object.create(null) as Record<
         string,
         unknown
@@ -155,6 +173,7 @@ export function createCollectionFacade(
       const values = captureRecord(patch, writable, "update patch");
       if (Object.keys(values).length === 0)
         throw new TypeError("update patch must change at least one column");
+      refuseDefaultsOutside(values, NO_COLUMNS, "update patch");
       return port.mutate(descriptor.id, "update", captured, values);
     };
   if (operations.has("delete"))

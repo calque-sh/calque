@@ -429,7 +429,8 @@ type InsertMethod<Insert> = [Insert] extends [never]
   : {
       /**
        * Inserts `row`, which carries every column: a nullable one takes
-       * `null` when it has no value. No PostgreSQL column default applies.
+       * `null` when it has no value, and one its command lists under
+       * `databaseDefaults` may take `databaseDefault` instead.
        * Resolves once the server commits it; rejects with a
        * `MutationSubmissionError` when the server refuses it.
        */

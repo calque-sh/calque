@@ -4,6 +4,7 @@ import { change, decodePrimaryKey } from "@calque/protocol";
 import type { ColumnarChangeTableBinding } from "@calque/worker/columnar";
 import { describe, expect, it } from "vitest";
 
+import { databaseDefault } from "../facade/database-default.js";
 import type { GeneratedClientCollectionDescriptor } from "../generated-schema.js";
 import { encodeCrudOperation } from "./mutation-encoding.js";
 
@@ -102,6 +103,49 @@ describe("encodeCrudOperation", () => {
       [5, "jsonText", '{"tags":["a"]}'],
       [6, "uuid16", new Uint8Array(16).fill(0xab)],
     ]);
+  });
+
+  it("sends an insert without its defaulted columns and shows their placeholders", () => {
+    const encoded = encode(
+      "insert",
+      { id: 1n },
+      {
+        id: 1n,
+        title: "t",
+        done: databaseDefault(false),
+        due: databaseDefault(null),
+        meta: null,
+        owner: null,
+      },
+    );
+    const columns = (bytes: Uint8Array) => {
+      const { payload } = fromBinary(change.OperationSchema, bytes);
+      if (payload.case !== "insert") throw new Error("not an insert");
+      return payload.value.columns.map((column) => [
+        column.columnId,
+        column.value?.kind.case,
+      ]);
+    };
+    expect(columns(encoded.bytes)).toEqual([
+      [1, "int64Value"],
+      [2, "textValue"],
+      [5, "nullValue"],
+      [6, "nullValue"],
+    ]);
+    expect(columns(encoded.optimisticBytes)).toEqual([
+      [1, "int64Value"],
+      [2, "textValue"],
+      [3, "boolValue"],
+      [4, "nullValue"],
+      [5, "nullValue"],
+      [6, "nullValue"],
+    ]);
+    expect(() =>
+      encode("insert", { id: 1n }, { id: 1n, title: databaseDefault(7) }),
+    ).toThrow("title must be a string");
+
+    const plain = encode("update", { id: 1n }, { title: "t" });
+    expect(plain.optimisticBytes).toBe(plain.bytes);
   });
 
   it("encodes a full row, a null in a nullable column, and a delete", () => {

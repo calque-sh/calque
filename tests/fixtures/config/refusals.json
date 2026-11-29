@@ -614,17 +614,6 @@
       ]
     },
     {
-      "name": "no commands",
-      "base": "source-wide",
-      "patch": [
-        {
-          "op": "replace",
-          "path": "/commands",
-          "value": []
-        }
-      ]
-    },
-    {
       "name": "a command on an unknown collection",
       "base": "source-wide",
       "patch": [
@@ -732,6 +721,46 @@
           "value": [
             "name",
             "name"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a database default on a command without insert",
+      "base": "source-wide",
+      "patch": [
+        {
+          "op": "add",
+          "path": "/commands/0/databaseDefaults",
+          "value": [
+            "status"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a database default outside the writable columns",
+      "base": "source-wide",
+      "patch": [
+        {
+          "op": "add",
+          "path": "/commands/1/databaseDefaults",
+          "value": [
+            "id"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a database default named twice",
+      "base": "source-wide",
+      "patch": [
+        {
+          "op": "add",
+          "path": "/commands/1/databaseDefaults",
+          "value": [
+            "done",
+            "done"
           ]
         }
       ]
@@ -868,6 +897,40 @@
     }
   ],
   "accepted": [
+    {
+      "name": "no commands",
+      "base": "source-wide",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/commands",
+          "value": []
+        }
+      ]
+    },
+    {
+      "name": "a collection no command writes",
+      "base": "source-wide",
+      "patch": [
+        {
+          "op": "remove",
+          "path": "/commands/1"
+        }
+      ]
+    },
+    {
+      "name": "a writable column an insert may leave to its default",
+      "base": "source-wide",
+      "patch": [
+        {
+          "op": "add",
+          "path": "/commands/1/databaseDefaults",
+          "value": [
+            "done"
+          ]
+        }
+      ]
+    },
     {
       "name": "a key-only collection whose command inserts and deletes with no writable column",
       "base": "source-wide",

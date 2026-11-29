@@ -91,7 +91,8 @@ export interface FacadePort {
    * `key` holds exactly the collection's key columns; `values` is the patch
    * for `update`, the whole row for `insert`, and absent for `delete`. Both
    * are captured plain data the facade already checked against the
-   * collection's writes.
+   * collection's writes, but for a column of an insert that holds a
+   * `databaseDefault`.
    */
   readonly mutate: (
     collection: string,

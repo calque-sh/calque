@@ -90,6 +90,8 @@ struct Command {
     collection: String,
     operations: Vec<String>,
     writable_columns: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    database_defaults: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -431,6 +433,16 @@ pub fn build(
         } else {
             Vec::new()
         };
+        let database_defaults = if operations.iter().any(|operation| operation == "insert") {
+            relation
+                .columns
+                .iter()
+                .filter(|column| column.has_default && writable_columns.contains(&column.name))
+                .map(|column| column.name.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         if !operations.is_empty() {
             commands.push(Command {
                 id: format!("edit-{collection_id}"),
@@ -438,6 +450,7 @@ pub fn build(
                 collection: collection_id.clone(),
                 operations,
                 writable_columns,
+                database_defaults,
             });
         }
 
@@ -476,14 +489,6 @@ pub fn build(
             )
             .into());
         }
-    }
-
-    if commands.is_empty() {
-        return Err(
-            "no table admits a CRUD command, so no command can be generated; \
-             a configuration requires at least one command"
-                .into(),
-        );
     }
 
     let slot = match &options.slot {
@@ -572,6 +577,7 @@ mod tests {
             generated: false,
             primary_key_position: primary,
             carried_as: None,
+            has_default: false,
         }
     }
 
@@ -1197,8 +1203,42 @@ mod tests {
         );
     }
 
+    /// An insert may leave out the writable columns PostgreSQL gives a value,
+    /// and never the key.
+    #[test]
+    fn a_command_that_inserts_names_the_columns_with_a_default() {
+        let mut columns = vec![
+            column("id", "int8", Some(1)),
+            column("title", "text", None),
+            column("created_at", "timestamptz", None),
+        ];
+        columns[0].has_default = true;
+        columns[2].has_default = true;
+        let mut relation = RelationOutput {
+            schema: "public".to_owned(),
+            table: "notes".to_owned(),
+            replica_identity: "default".to_owned(),
+            columns,
+            unlisted_required_columns: Vec::new(),
+        };
+        let command = |relation: &RelationOutput| {
+            let relation = serde_json::from_value(serde_json::to_value(relation).unwrap()).unwrap();
+            let manifest: serde_json::Value =
+                serde_json::from_str(&build(&inspection(vec![relation]), &options()).unwrap())
+                    .unwrap();
+            manifest["commands"][0].clone()
+        };
+        assert_eq!(
+            command(&relation)["databaseDefaults"],
+            serde_json::json!(["created_at"])
+        );
+
+        relation.unlisted_required_columns = vec!["owner".to_owned()];
+        assert!(command(&relation).get("databaseDefaults").is_none());
+    }
+
     /// A key the version-1 codec cannot carry registers no command at all, so
-    /// the manifest must not declare one either.
+    /// the manifest declares none either and serves the table read-only.
     #[test]
     fn a_key_the_wire_codec_cannot_carry_declares_no_command() {
         let unsupported = RelationOutput {
@@ -1216,13 +1256,11 @@ mod tests {
             crud_command_summaries(std::slice::from_ref(&table), CrudOperations::ALL).is_empty(),
             "the registry must refuse this key, or the test proves nothing"
         );
-        let error = build(&inspection(vec![unsupported]), &options())
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("no table admits a CRUD command"),
-            "unexpected error: {error}"
-        );
+        let manifest: serde_json::Value =
+            serde_json::from_str(&build(&inspection(vec![unsupported]), &options()).unwrap())
+                .unwrap();
+        assert_eq!(manifest["commands"], serde_json::json!([]));
+        assert_eq!(manifest["collections"][0]["id"], "ledger");
     }
 
     #[test]

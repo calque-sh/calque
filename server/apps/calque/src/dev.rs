@@ -524,7 +524,7 @@ impl GenerationSource for DevSource {
         };
         let routes = generation_routes(
             backend.clone(),
-            mutations,
+            Some(mutations),
             backend.artifact_service(),
             runtime.health(),
             metrics,

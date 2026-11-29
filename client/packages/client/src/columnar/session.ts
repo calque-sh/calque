@@ -731,7 +731,9 @@ export class ColumnarSession {
     const createdAtUnixMicros = BigInt(Date.now()) * 1_000n;
     let applied: { readonly state: ColumnarMountState };
     try {
-      applied = await activation.engine.mutate(mutationId, [encoded.bytes]);
+      applied = await activation.engine.mutate(mutationId, [
+        encoded.optimisticBytes,
+      ]);
     } catch (error) {
       if (this.#activation !== activation) throw cancelled("mutation");
       throw optimismRefused(error);

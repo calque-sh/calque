@@ -53,6 +53,22 @@ it to the server. The call resolves once the server has committed it. The row
 stays pending, as `client.mutationStatus(result.mutationId)` reports, until
 the change comes back from PostgreSQL, which is when every other page sees it.
 
+An insert carries every column, except that a column its collection's command
+lists under `databaseDefaults` may be left to PostgreSQL:
+
+```ts
+import { databaseDefault } from "@calque/client";
+
+await client.db.tasks.insert({
+  id,
+  title,
+  created_at: databaseDefault(new Date().toISOString()),
+});
+```
+
+The page shows the value given to `databaseDefault` until the stored row
+arrives with the one PostgreSQL chose.
+
 When no answer arrives, or the server answers that it is temporarily
 unavailable, the client sends the same write again under the same mutation
 id, up to four times: after 250 ms, 500 ms, 1 s and 2 s, or after the wait the

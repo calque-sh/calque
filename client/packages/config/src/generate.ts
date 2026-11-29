@@ -103,7 +103,9 @@ function collectionTypes(
     `export type ${names.key} = Pick<${names.row}, ${union(collection.primaryKey)}>;`,
   );
   if (crud?.operations.includes("insert"))
-    lines.push(`export type ${names.insert} = ${names.row};`);
+    lines.push(
+      `export type ${names.insert} = ${crud.databaseDefaults ? `WithDatabaseDefaults<${names.row}, ${union(crud.databaseDefaults)}>` : names.row};`,
+    );
   if (crud?.operations.includes("update"))
     lines.push(
       `export type ${names.patch} = Partial<Pick<${names.row}, ${union(crud.writableColumns)}>>;`,
@@ -153,6 +155,9 @@ function collectionDescriptor(
           "      writes: {",
           `        operations: ${list(crud.operations)},`,
           `        writableColumns: ${list(crud.writableColumns)},`,
+          ...(crud.databaseDefaults
+            ? [`        databaseDefaults: ${list(crud.databaseDefaults)},`]
+            : []),
           "      },",
         ]
       : []),
@@ -170,7 +175,7 @@ export function generateBindings(manifest: CalqueManifest): GeneratedBindings {
   checkNames(collections);
   const bindings = [
     HEADER,
-    'import type { CollectionShape } from "@calque/client";',
+    `import type { CollectionShape${manifest.commands.some(({ databaseDefaults }) => databaseDefaults) ? ", WithDatabaseDefaults" : ""} } from "@calque/client";`,
     'import { createGeneratedClientSchema } from "@calque/client/generated";',
     "",
     ...collections.flatMap((collection) =>

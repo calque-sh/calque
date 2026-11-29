@@ -135,7 +135,7 @@ export interface CrudCommandDefinition {
   readonly collection: string;
   /**
    * The facade methods the command enables. Listing `insert` requires every
-   * non-key column in `writableColumns`.
+   * non-key column in `writableColumns`, one left to its default included.
    */
   readonly operations: readonly CrudOperation[];
   /**
@@ -143,6 +143,11 @@ export interface CrudCommandDefinition {
    * key columns are never writable.
    */
   readonly writableColumns: readonly string[];
+  /**
+   * The writable columns an `insert` may leave to their PostgreSQL default.
+   * `calque serve` refuses to start when the table gives one no default.
+   */
+  readonly databaseDefaults?: readonly string[];
 }
 
 export type CommandDefinition = CrudCommandDefinition;
@@ -159,7 +164,7 @@ export interface CalqueConfigDefinition {
   readonly scopes: readonly ScopeDefinition[];
   /** The tables the client loads; at least one. */
   readonly collections: readonly CollectionDefinition[];
-  /** The write commands; at least one. */
+  /** The write commands; a collection without one is read-only. */
   readonly commands: readonly CommandDefinition[];
 }
 

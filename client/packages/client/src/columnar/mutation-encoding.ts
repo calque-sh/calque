@@ -3,6 +3,7 @@ import type { DirectColumnarTableSchema } from "@calque/core";
 import { change, encodePrimaryKey } from "@calque/protocol";
 import type { ColumnarChangeTableBinding } from "@calque/worker/columnar";
 
+import { placeholderOf } from "../facade/database-default.js";
 import type {
   GeneratedClientCollectionDescriptor,
   GeneratedClientColumnKind,
@@ -21,8 +22,13 @@ interface EncodedCrudOperation {
   readonly tableId: string;
   /** Canonical `PrimaryKey` bytes, the footprint row the server checks. */
   readonly primaryKey: Uint8Array;
-  /** Canonical `Operation` bytes. */
+  /** Canonical `Operation` bytes, as the server receives them. */
   readonly bytes: Uint8Array;
+  /**
+   * The operation the overlay applies: `bytes`, unless an insert leaves
+   * columns to their default, whose placeholders it then holds.
+   */
+  readonly optimisticBytes: Uint8Array;
 }
 
 interface CrudEncoding {
@@ -48,7 +54,6 @@ export function encodeCrudOperation(input: CrudEncoding): EncodedCrudOperation {
   const { descriptor, schema, binding } = input;
   const columns = bindColumns(descriptor, schema, binding);
   const label = descriptor.id;
-  const values = input.values ?? {};
   const keyParts: change.ColumnValue[] = [];
   for (const name of descriptor.primaryKey) {
     const column = columns.get(name);
@@ -66,13 +71,38 @@ export function encodeCrudOperation(input: CrudEncoding): EncodedCrudOperation {
   const primaryKey = encodePrimaryKey(
     create(change.PrimaryKeySchema, { codecVersion: 1, parts: keyParts }),
   );
+  const sent = Object.create(null) as Record<string, unknown>;
+  const shown = Object.create(null) as Record<string, unknown>;
+  for (const [name, value] of Object.entries(input.values ?? {})) {
+    const placeholder = placeholderOf(value);
+    shown[name] = placeholder === undefined ? value : placeholder.value;
+    if (placeholder === undefined) sent[name] = value;
+  }
+  const bytes = operationBytes(input, columns, primaryKey, sent);
+  return Object.freeze({
+    tableId: binding.tableId,
+    primaryKey,
+    bytes,
+    optimisticBytes:
+      Object.keys(sent).length === Object.keys(shown).length
+        ? bytes
+        : operationBytes(input, columns, primaryKey, shown),
+  });
+}
+
+function operationBytes(
+  { descriptor, binding, operation: kind }: CrudEncoding,
+  columns: ReadonlyMap<string, BoundColumn>,
+  primaryKey: Uint8Array,
+  values: Readonly<Record<string, unknown>>,
+): Uint8Array {
   // The wire table id comes from the binding: the descriptor's `tableId` is
   // the source relation, a table the mount never subscribed.
   const operation = create(change.OperationSchema, {
     tableId: binding.tableId,
     primaryKey,
   });
-  switch (input.operation) {
+  switch (kind) {
     case "insert": {
       operation.kind = change.OperationKind.INSERT_FULL_ROW;
       operation.payload = {
@@ -102,12 +132,8 @@ export function encodeCrudOperation(input: CrudEncoding): EncodedCrudOperation {
       break;
     }
   }
-  return Object.freeze({
-    tableId: binding.tableId,
-    primaryKey,
-    bytes: toBinary(change.OperationSchema, operation, {
-      writeUnknownFields: false,
-    }),
+  return toBinary(change.OperationSchema, operation, {
+    writeUnknownFields: false,
   });
 }
 

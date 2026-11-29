@@ -5,6 +5,7 @@ import {
   createCollectionFacade,
   createCollectionFacades,
 } from "./collection.js";
+import { databaseDefault } from "./database-default.js";
 import type { FacadePort } from "./port.js";
 
 function fakePort() {
@@ -80,6 +81,47 @@ describe("collection facades", () => {
     // An insert carries every column: the key and each writable column.
     await expect(insert({ level: "error" })).rejects.toThrow(
       "insert row must carry id",
+    );
+    expect(mutate).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets only an insert, and only a listed column, take a database default", async () => {
+    const { port, mutate } = fakePort();
+    const facade = createCollectionFacade(port, {
+      ...descriptor,
+      columns: [
+        ...descriptor.columns,
+        { name: "at", kind: "timestamp" as const },
+      ],
+      writes: {
+        operations: ["insert" as const, "update" as const],
+        writableColumns: ["at", "level"],
+        databaseDefaults: ["at"],
+      },
+    }) as {
+      insert: (row: unknown) => Promise<unknown>;
+      update: (key: unknown, patch: unknown) => Promise<unknown>;
+    };
+    const at = databaseDefault("2026-11-29T00:00:00Z");
+
+    await expect(
+      facade.insert({ id: 1n, level: "error", at }),
+    ).rejects.toMatchObject({ code: "MUTATION_REJECTED" });
+    expect(mutate).toHaveBeenCalledWith(
+      "events",
+      "insert",
+      { id: 1n },
+      { id: 1n, level: "error", at },
+    );
+    for (const row of [
+      { id: 1n, level: databaseDefault("error"), at },
+      { id: databaseDefault(1n), level: "error", at },
+    ])
+      await expect(facade.insert(row)).rejects.toThrow(
+        /cannot leave (level|id) to a database default/,
+      );
+    await expect(facade.update({ id: 1n }, { at })).rejects.toThrow(
+      "update patch cannot leave at to a database default",
     );
     expect(mutate).toHaveBeenCalledTimes(1);
   });

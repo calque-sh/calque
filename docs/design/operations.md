@@ -185,12 +185,13 @@ it.
 | `collections[].partitionColumn` | Under a partitioned scope, the column that holds the tenant. It must be the first column of `primaryKey`, of type `int2`, `int4`, `int8` or `uuid`, the same type in every partitioned collection. |
 | `collections[].shared` | Under a partitioned scope, `true` for a table no tenant owns: every tenant receives it whole. A collection under a partitioned scope sets exactly one of `partitionColumn` and `shared`. |
 | `collections[].adapter`, `collections[].encoding` | Fixed in the alpha at `direct-columnar` and `calque-columnar`; `calque init` writes them. |
-| `commands` | Exactly one `crud` command per collection. `serve` refuses a manifest that leaves an enrolled table without one, or gives a table two. |
+| `commands` | The write commands, at most one per collection. A collection without one is read-only: its bindings have no `insert`, `update` or `delete`, and no grant can write it. |
 | `commands[].id` | Unique. It names the command in `serve`'s errors and in the generated bindings; `calque init` writes `edit-<collection id>`. |
 | `commands[].kind` | `crud`, the kind `calque init` writes and `serve` runs. Backend commands are not supported: `serve` refuses a `backend` command (`E_SERVE_COMMAND_INVALID`), and so does `compileConfig`. |
 | `commands[].collection` | The collection's `id`. |
 | `commands[].operations` | A set drawn from `insert`, `update` and `delete`, without repeats: the most any grant can do on this collection, because a grant's command capability is intersected with it. `calque init` writes every operation the catalog admits for the table. |
 | `commands[].writableColumns` | Exactly the collection's columns less its primary key; `serve` refuses any other set. It must not be empty when `operations` includes `update`. |
+| `commands[].databaseDefaults` | Optional. The writable columns an insert may leave to their PostgreSQL default, which the bindings type as `databaseDefault(placeholder)`. `serve` refuses to start when one has no default, no identity and no domain default (`E_SERVE_COMMAND_COLUMN_WITHOUT_DEFAULT`), and `calque init` lists every one that has. |
 
 ### TLS at the edge
 
@@ -278,9 +279,8 @@ mutations=mounted-per-collection-command-grant
 mutation_commands=projects:update,tasks:insert+update+delete
 ```
 
-`calque serve` refuses to start on a manifest that advertises no crud command
-(`E_SERVE_COMMAND_INVALID`), so a running deployment always prints
-`mutations=mounted-per-collection-command-grant`.
+A manifest with no command prints `mutations=none`: `serve` mounts no mutation
+route and opens no connection to write through.
 
 The advertised ceiling is enforced in two independent places. It narrows the
 capability a presented grant is intersected with, and it narrows the command

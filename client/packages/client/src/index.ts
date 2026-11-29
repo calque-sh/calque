@@ -14,6 +14,11 @@ export { SyncError } from "./error.js";
 export type { SyncErrorCode, SyncErrorScope, SyncRecovery } from "./error.js";
 export type { LiveQueryResource, LiveQuerySnapshot } from "./resource.js";
 export type { ClientSchema } from "./schema.js";
+export { databaseDefault } from "./facade/database-default.js";
+export type {
+  DatabaseDefault,
+  WithDatabaseDefaults,
+} from "./facade/database-default.js";
 export {
   and,
   eq,

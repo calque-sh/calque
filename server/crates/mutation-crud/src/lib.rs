@@ -18,7 +18,9 @@ use mutation_api::{
 };
 use postgres::{error::DbError, types::ToSql, GenericClient, Transaction};
 use prost::Message;
-use source_control::{quote_identifier, ColumnInspection, PostgresTypeCodec, RegisteredTable};
+use source_control::{
+    inspect_column_defaults, quote_identifier, ColumnInspection, PostgresTypeCodec, RegisteredTable,
+};
 use sync_protocol::{
     change::{cell_value::Kind, operation::Payload, ColumnValue, Operation, OperationKind},
     decode_primary_key,
@@ -137,6 +139,8 @@ struct CrudColumn {
     nullable: bool,
     key: bool,
     writable: bool,
+    /// An insert may leave the column to its database default.
+    defaulted: bool,
 }
 
 /// The command `crud:<table id>` for one registered table.
@@ -193,6 +197,7 @@ impl CrudCommand {
                 nullable: inspection.nullable,
                 key,
                 writable: role.writable,
+                defaulted: false,
             });
         }
         if key_ordinals.is_empty() {
@@ -221,17 +226,23 @@ impl CrudCommand {
         })
     }
 
-    /// This command, reporting the constraint names `disclosed` loaded for
-    /// its table and no other.
-    fn disclosing(mut self, disclosed: &DisclosedConstraints) -> Self {
-        if let Some(loaded) = disclosed.0.get(&self.table_id) {
+    /// This command, reporting the constraint names `catalog` holds for its
+    /// table and no other, and letting an insert leave out the columns it says
+    /// have a default. The row's key is always sent.
+    fn with_catalog(mut self, catalog: &CrudCatalog) -> Self {
+        if let Some(loaded) = catalog.constraints.get(&self.table_id) {
             self.disclosed_constraints.clone_from(loaded);
+        }
+        if let Some(defaults) = catalog.defaults.get(&self.table_id) {
+            for column in &mut self.columns {
+                column.defaulted = !column.key && defaults.contains(&column.name);
+            }
         }
         self
     }
 
     /// Whether a refusal may name the constraint `error` reports: one of this
-    /// table's own that [`DisclosedConstraints`] loaded, so the constraint of
+    /// table's own that [`CrudCatalog`] loaded, so the constraint of
     /// a referencing table or of a table a trigger writes stays unnamed.
     fn names_constraint(&self, error: &DbError) -> bool {
         let Some(constraint) = error.constraint() else {
@@ -398,7 +409,12 @@ impl CrudCommand {
         }
         match rule {
             ColumnRule::Patch if cells.is_empty() => Err(CommandFailure::Validation),
-            ColumnRule::FullRow(_) if seen.len() != self.columns.len() => {
+            ColumnRule::FullRow(_)
+                if self
+                    .columns
+                    .iter()
+                    .any(|column| !column.defaulted && !seen.contains(&column.column_id)) =>
+            {
                 Err(CommandFailure::Validation)
             }
             _ => Ok(cells),
@@ -632,28 +648,58 @@ pub fn register_crud_commands_per_table(
     registry: &mut mutation_api::CommandRegistry,
     tables: &[RegisteredTable],
     operations: &PerTableOperations,
-    disclosed: &DisclosedConstraints,
+    catalog: &CrudCatalog,
 ) -> Result<(), mutation_api::MutationBatchError> {
     for command in crud_commands_per_table(tables, operations) {
-        registry.register(command.disclosing(disclosed))?;
+        registry.register(command.with_catalog(catalog))?;
     }
     Ok(())
 }
 
-/// The constraint names a refused write may report on each table: those of
-/// the table's own constraints and indexes that read served columns alone, as
-/// the catalog holds them when the commands are registered. A constraint made
-/// later goes unnamed until the next start, and the default reports none, so a
-/// name that could spell out a column the client is never sent does not reach
-/// it.
+/// What the commands take from the catalog besides the registered columns, as
+/// it stands when they are registered. A change made later reaches them at the
+/// next start, and the default names no constraint and no column default.
 #[derive(Debug, Clone, Default)]
-pub struct DisclosedConstraints(BTreeMap<TableId, BTreeSet<String>>);
+pub struct CrudCatalog {
+    /// The constraint names a refused write may report on each table: those
+    /// of the table's own constraints and indexes that read served columns
+    /// alone, so a name that could spell out a column the client is never sent
+    /// does not reach it.
+    constraints: BTreeMap<TableId, BTreeSet<String>>,
+    /// Each table's columns that have a default, by name.
+    defaults: BTreeMap<TableId, BTreeSet<String>>,
+}
 
-impl DisclosedConstraints {
+impl CrudCatalog {
     pub fn load(
         client: &mut impl GenericClient,
         tables: &[RegisteredTable],
     ) -> Result<Self, postgres::Error> {
+        Ok(Self {
+            constraints: Self::disclosed_constraints(client, tables)?,
+            defaults: Self::column_defaults(client, tables)?,
+        })
+    }
+
+    fn column_defaults(
+        client: &mut impl GenericClient,
+        tables: &[RegisteredTable],
+    ) -> Result<BTreeMap<TableId, BTreeSet<String>>, postgres::Error> {
+        let mut defaults =
+            inspect_column_defaults(client, tables.iter().map(|table| &table.inspection.table))?;
+        Ok(tables
+            .iter()
+            .filter_map(|table| {
+                let columns = defaults.remove(&table.inspection.table)?;
+                Some((table.table_id.clone(), columns))
+            })
+            .collect())
+    }
+
+    fn disclosed_constraints(
+        client: &mut impl GenericClient,
+        tables: &[RegisteredTable],
+    ) -> Result<BTreeMap<TableId, BTreeSet<String>>, postgres::Error> {
         let relations: Vec<String> = tables.iter().map(relation).collect();
         let (served_relations, served_columns): (Vec<&str>, Vec<&str>) = tables
             .iter()
@@ -678,7 +724,7 @@ impl DisclosedConstraints {
                 .collect();
             by_table.insert(table.table_id.clone(), names);
         }
-        Ok(Self(by_table))
+        Ok(by_table)
     }
 }
 
@@ -1587,6 +1633,64 @@ mod tests {
     /// so PostgreSQL checks the label. A column the publication's column list
     /// leaves out that an insert needs takes insert away, at parse as in the
     /// summary.
+    /// An insert may leave out a column the catalog defaults and no other: not
+    /// one without a default, and never the key.
+    #[test]
+    fn an_insert_leaves_out_only_a_defaulted_non_key_column() {
+        let mut notes = table();
+        notes.inspection.columns.pop();
+        notes.column_ids.pop();
+        let insert = |columns: &[(u32, Kind)]| {
+            operation(
+                OperationKind::InsertFullRow,
+                key(7),
+                Payload::Insert(FullRow {
+                    columns: columns
+                        .iter()
+                        .map(|(id, kind)| cell(*id, kind.clone()))
+                        .collect(),
+                }),
+            )
+        };
+        let id = (1, Kind::Int64Value(7));
+        let title = (2, Kind::TextValue("calm".to_owned()));
+        let done = (3, Kind::BoolValue(false));
+        let due = (4, Kind::NullValue(0));
+        let whole = insert(&[id.clone(), title.clone(), done.clone(), due.clone()]);
+        let without_due = insert(&[id.clone(), title.clone(), done.clone()]);
+        let without_done = insert(&[id.clone(), title.clone(), due.clone()]);
+        let without_key = insert(&[title, done, due]);
+
+        let bare = CrudCommand::for_table(&notes, CrudOperations::ALL).unwrap();
+        let catalog = CrudCatalog {
+            constraints: BTreeMap::new(),
+            defaults: BTreeMap::from([(
+                notes.table_id.clone(),
+                BTreeSet::from(["id".to_owned(), "due".to_owned()]),
+            )]),
+        };
+        let command = CrudCommand::for_table(&notes, CrudOperations::ALL)
+            .unwrap()
+            .with_catalog(&catalog);
+
+        assert!(bare.parse(&whole).is_ok());
+        assert_eq!(
+            bare.parse(&without_due).err(),
+            Some(CommandFailure::Validation)
+        );
+        assert!(command.parse(&whole).is_ok());
+        let parsed = command.parse(&without_due).unwrap();
+        assert_eq!(parsed.written, BTreeSet::from([1, 2, 3]));
+        let sql = command.statement(&parsed).sql;
+        assert!(sql.contains(r#"("id", "title", "done")"#), "{sql}");
+        for refused in [&without_done, &without_key] {
+            assert_eq!(
+                command.parse(refused).err(),
+                Some(CommandFailure::Validation)
+            );
+        }
+    }
+
     #[test]
     fn enum_columns_bind_through_their_type_and_unlisted_required_columns_refuse_insert() {
         let mut enum_table = table();
@@ -1670,6 +1774,66 @@ mod tests {
         table
     }
 
+    #[test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    fn the_catalog_names_the_columns_postgres_fills_in() {
+        let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL");
+        let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        let tag = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            .to_string();
+        let [t, bare, inner, outer] =
+            ["t", "bare", "inner", "outer"].map(|name| format!("defaults_{name}_{tag}"));
+        let cleanup = format!(
+            "DROP TABLE IF EXISTS {t}, {bare};
+             DROP DOMAIN IF EXISTS {outer};
+             DROP DOMAIN IF EXISTS {inner};"
+        );
+        client
+            .batch_execute(&format!(
+                "CREATE DOMAIN {inner} AS text DEFAULT 'inner';
+                 CREATE DOMAIN {outer} AS {inner};
+                 CREATE TABLE {bare} (id text PRIMARY KEY, title text);
+                 CREATE TABLE {t} (
+                     id text PRIMARY KEY,
+                     literal text DEFAULT 'x',
+                     computed timestamptz NOT NULL DEFAULT now(),
+                     identity bigint GENERATED ALWAYS AS IDENTITY,
+                     by_default bigint GENERATED BY DEFAULT AS IDENTITY,
+                     domain {inner},
+                     domain_of_domain {outer},
+                     generated text GENERATED ALWAYS AS (literal || '!') STORED,
+                     nullable text,
+                     required text NOT NULL,
+                     dropped text DEFAULT 'gone');
+                 ALTER TABLE {t} DROP COLUMN dropped;"
+            ))
+            .unwrap();
+        let tables = [served(&t, &["id", "literal"]), served(&bare, &["id"])];
+        let loaded = CrudCatalog::load(&mut client, &tables);
+        client.batch_execute(&cleanup).unwrap();
+        let loaded = loaded.unwrap();
+
+        assert_eq!(
+            loaded.defaults,
+            BTreeMap::from([(
+                tables[0].table_id.clone(),
+                [
+                    "literal",
+                    "computed",
+                    "identity",
+                    "by_default",
+                    "domain",
+                    "domain_of_domain",
+                ]
+                .map(str::to_owned)
+                .into(),
+            )])
+        );
+    }
+
     /// Every shape whose name could spell out a column the client is never
     /// sent stays out: a hidden column in a key, an included column, a check,
     /// a predicate or an expression, a whole-row reference beside a served
@@ -1728,11 +1892,11 @@ mod tests {
             served(&w, &["id", "code"]),
             served(&v, &["id"]),
         ];
-        let loaded = DisclosedConstraints::load(&mut client, &tables);
+        let loaded = CrudCatalog::load(&mut client, &tables);
         client.batch_execute(&cleanup).unwrap();
         let loaded = loaded.unwrap();
         let disclosed = |table: &RegisteredTable, name: &str| {
-            loaded.0[&table.table_id].contains(&format!("{name}_{tag}"))
+            loaded.constraints[&table.table_id].contains(&format!("{name}_{tag}"))
         };
 
         for name in [

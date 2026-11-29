@@ -105,7 +105,8 @@
       "kind": "crud",
       "collection": "tasks",
       "operations": ["insert", "update", "delete"],
-      "writableColumns": ["project_id", "title", "done"]
+      "writableColumns": ["project_id", "title", "done"],
+      "databaseDefaults": ["done"]
     }
   ]
 }
