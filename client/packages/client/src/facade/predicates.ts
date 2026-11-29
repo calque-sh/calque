@@ -1,9 +1,27 @@
-import { CONTROL_CHARACTER } from "../limits.js";
+import { CONTROL_CHARACTER, utf8ByteLengthAtMost } from "../limits.js";
 import type { QueryPredicate } from "./types.js";
 
 type PredicateLiteral = boolean | number | bigint | string | Uint8Array;
 
 type PredicateOperator = "eq" | "neq" | "lt" | "lte" | "gt" | "gte";
+
+type TextOperator = "contains" | "starts-with" | "ilike";
+
+/** The columns of `Row` that hold text. */
+export type TextColumn<Row extends object> = {
+  [Column in keyof Row & string]: NonNullable<Row[Column]> extends string
+    ? Column
+    : never;
+}[keyof Row & string];
+
+/** How `contains` and `startsWith` compare. */
+export interface TextMatchOptions {
+  /**
+   * Compare each character's Unicode simple lower case, as `lower()` does
+   * under a libc UTF-8 collation or `pg_c_utf8`. The default is `false`.
+   */
+  readonly ignoreCase?: boolean;
+}
 
 /**
  * The inert description behind a sealed predicate. Column references are
@@ -27,11 +45,19 @@ export type PredicateNode =
       readonly column: string;
       readonly values: readonly PredicateLiteral[];
     }
+  | {
+      readonly kind: "text";
+      readonly operator: TextOperator;
+      readonly column: string;
+      readonly text: string;
+      readonly ignoreCase: boolean;
+    }
   | { readonly kind: "and"; readonly predicates: readonly PredicateNode[] }
   | { readonly kind: "or"; readonly predicates: readonly PredicateNode[] }
   | { readonly kind: "not"; readonly predicate: PredicateNode };
 
 const MAX_COLUMN_CODE_UNITS = 256;
+const MAX_TEXT_BYTES = 1_024;
 const nodes = new WeakMap<object, PredicateNode>();
 
 function seal<Row extends object>(node: PredicateNode): QueryPredicate<Row> {
@@ -191,6 +217,93 @@ export function inList<Row extends object, Column extends keyof Row & string>(
       ),
     ),
   });
+}
+
+function textMatch<Row extends object>(
+  operator: TextOperator,
+  name: string,
+  column: unknown,
+  value: unknown,
+  ignoreCase: unknown,
+): QueryPredicate<Row> {
+  if (typeof value !== "string")
+    throw new TypeError(`${name}() needs a string to look for`);
+  if (utf8ByteLengthAtMost(value, MAX_TEXT_BYTES) > MAX_TEXT_BYTES)
+    throw new TypeError(
+      `${name}() takes at most ${MAX_TEXT_BYTES} bytes of UTF-8`,
+    );
+  if (typeof ignoreCase !== "boolean")
+    throw new TypeError(`${name}() ignoreCase must be a boolean`);
+  return seal({
+    kind: "text",
+    operator,
+    column: sealColumnName(column),
+    text: value,
+    ignoreCase,
+  });
+}
+
+function ignoreCaseOf(options: TextMatchOptions | undefined): unknown {
+  if (options === undefined) return false;
+  if (typeof options !== "object" || options === null)
+    throw new TypeError("text match options must be an object");
+  return options.ignoreCase ?? false;
+}
+
+/**
+ * Matches rows whose `column` holds `text` anywhere, as PostgreSQL's
+ * `strpos(column, text) > 0` does, or `strpos(lower(column), lower(text)) > 0`
+ * with `ignoreCase`. `text` is literal: `%` and `_` stand for themselves. An
+ * empty `text` matches every row whose `column` is not NULL. A row whose
+ * `column` is NULL matches neither it nor its `not`.
+ */
+export function contains<Row extends object>(
+  column: TextColumn<Row>,
+  text: string,
+  options?: TextMatchOptions,
+): QueryPredicate<Row> {
+  return textMatch("contains", "contains", column, text, ignoreCaseOf(options));
+}
+
+/**
+ * Matches rows whose `column` begins with `text`, as PostgreSQL's
+ * `starts_with(column, text)` does, or `starts_with(lower(column),
+ * lower(text))` with `ignoreCase`. NULL is treated as in `contains`.
+ */
+export function startsWith<Row extends object>(
+  column: TextColumn<Row>,
+  text: string,
+  options?: TextMatchOptions,
+): QueryPredicate<Row> {
+  return textMatch(
+    "starts-with",
+    "startsWith",
+    column,
+    text,
+    ignoreCaseOf(options),
+  );
+}
+
+/**
+ * Matches rows whose `column` matches `pattern` ignoring case, as
+ * PostgreSQL's `column ILIKE pattern` does: `%` stands for any text, `_` for
+ * one character, and `\` before a character for that character. A pattern
+ * that ends in a lone `\` is refused, where PostgreSQL raises. NULL is
+ * treated as in `contains`.
+ */
+export function ilike<Row extends object>(
+  column: TextColumn<Row>,
+  pattern: string,
+): QueryPredicate<Row> {
+  if (typeof pattern === "string" && endsInLoneBackslash(pattern))
+    throw new TypeError("ilike() pattern ends in a lone backslash");
+  return textMatch("ilike", "ilike", column, pattern, true);
+}
+
+function endsInLoneBackslash(pattern: string): boolean {
+  let index = pattern.length;
+  while (index > 0 && pattern[index - 1] === "\\") index--;
+  return (pattern.length - index) % 2 === 1;
 }
 
 /** Matches rows whose `column` is NULL. */

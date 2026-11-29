@@ -25,6 +25,23 @@ specification limit at a few hundred ids. A NULL column matches neither
 `inList` nor `not(inList(...))`; an empty list matches no row, so its `not`
 matches every row.
 
+`contains("title", text)`, `startsWith("title", text)` and
+`ilike("title", pattern)` match a text column as PostgreSQL's
+`strpos(title, text) > 0`, `starts_with(title, text)` and `title ILIKE pattern`
+do. `contains` and `startsWith` take the text as typed, so a search box passes
+its value with nothing to escape, and `{ ignoreCase: true }` compares both
+sides in lower case, as `strpos(lower(title), lower(text)) > 0` does. `ilike`
+takes PostgreSQL's pattern: `%` for any run of characters, `_` for one, and
+`\` before either or before itself. A pattern that ends in a lone `\` throws,
+as PostgreSQL raises, and a text or a pattern takes at most 1,024 bytes of
+UTF-8. A NULL column matches neither a text predicate nor its `not`. The
+engine searches the column's bytes where it holds them, in the same slices as
+any other filter, so a search over every row does not hold up live changes.
+Lower case is each character's Unicode simple lower case, which is what
+PostgreSQL gives under a libc UTF-8 collation such as `en_US.utf8` and under
+`pg_c_utf8`; [Case in text predicates](../../../docs/postgresql.md#case-in-text-predicates)
+lists where other collations differ.
+
 An `int2` or `int4` column is a `number` in TypeScript and an `int8` one a
 `bigint`. `sum` over any of the three is a `bigint`, as PostgreSQL's `sum`
 over `int2` and `int4` is, and over a `float4` or `float8` column a `number`.

@@ -205,6 +205,12 @@ export type ArtifactEncodedColumn =
       readonly rows: number;
       /** Codes run from 0 to `codes - 1`. */
       readonly codes: number;
+      /**
+       * Entry `code` is `bytes[offsets[code]]` up to
+       * `bytes[offsets[code + 1]]`.
+       */
+      readonly offsets: Uint32Array;
+      readonly bytes: Uint8Array;
       validAt(index: number): boolean;
       codeAt(index: number): number;
       /** The code whose entry reads back as exactly `value`, if one does. */
@@ -2043,6 +2049,8 @@ function loadColumn(
       kind: "dict",
       rows,
       codes: dictionaryCount,
+      offsets,
+      bytes: dataPart.bytes,
       validAt: isValid,
       codeAt,
       codeOf,

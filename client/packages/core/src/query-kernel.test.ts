@@ -281,6 +281,7 @@ function readsEventOnly(predicate: QueryPredicate): boolean {
     case "is-null":
       return reads(predicate.expression);
     case "in-list":
+    case "text":
       return predicate.field.source === "event";
     case "not":
       return readsEventOnly(predicate.predicate);

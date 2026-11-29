@@ -1,4 +1,4 @@
-import { eq } from "@calque/client";
+import { and, contains, eq } from "@calque/client";
 import { useLiveWindow } from "@calque/react";
 import {
   DataEditorCore,
@@ -46,10 +46,16 @@ const RENDERERS = [
 ] as NonNullable<DataEditorCoreProps["renderers"]>;
 const LOADING: GridCell = { kind: GridCellKind.Loading, allowOverlay: false };
 
-function eventsQuery(level: Level, order: Order) {
+type Predicate = Parameters<ReturnType<typeof db.events.query>["where"]>[0];
+
+function eventsQuery(level: Level, search: string, order: Order) {
+  const conditions: Predicate[] = [];
+  if (level !== "all") conditions.push(eq("level", level));
+  if (search !== "")
+    conditions.push(contains("message", search, { ignoreCase: true }));
   const query = db.events.query();
   const filtered = (
-    level === "all" ? query : query.where(eq("level", level))
+    conditions.length === 0 ? query : query.where(and(...conditions))
   ).select(...FIELDS);
   if (order === "engine") return filtered;
   const direction = order === "newest" ? "desc" : "asc";
@@ -58,10 +64,15 @@ function eventsQuery(level: Level, order: Order) {
 
 export function EventsGrid() {
   const [level, setLevel] = useState<Level>("all");
+  const [search, setSearch] = useState("");
   const [order, setOrder] = useState<Order>("engine");
   const [top, setTop] = useState(0);
   const offset = Math.max(0, (Math.floor(top / BLOCK) - 1) * BLOCK);
-  const shown = useLiveWindow(eventsQuery(level, order), offset, 3 * BLOCK);
+  const shown = useLiveWindow(
+    eventsQuery(level, search, order),
+    offset,
+    3 * BLOCK,
+  );
   const events = shown.status === "ready" ? shown.result : undefined;
   const editor = useRef<DataEditorRef>(null);
   const [images] = useState(() => new ImageWindowLoaderImpl());
@@ -112,6 +123,20 @@ export function EventsGrid() {
           </select>
         </label>
         <label>
+          Message
+          <input
+            type="search"
+            data-control="search"
+            placeholder="contains…"
+            maxLength={256}
+            value={search}
+            onChange={(event) => {
+              setSearch(event.target.value);
+              scrollToTop();
+            }}
+          />
+        </label>
+        <label>
           Order
           <select
             data-control="sort"
@@ -129,7 +154,7 @@ export function EventsGrid() {
         <output>
           {events === undefined
             ? "Loading events…"
-            : `${events.total.toLocaleString()} ${level === "all" ? "events" : "events match"}`}
+            : `${events.total.toLocaleString()} ${level === "all" && search === "" ? "events" : "events match"}`}
         </output>
       </div>
       <DataEditorCore

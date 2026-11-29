@@ -14,6 +14,12 @@ import {
   type OverlayQueryValue,
   type SqlValue,
 } from "./overlay.js";
+import {
+  compileTextTest,
+  isIlikePattern,
+  type TextOperator,
+  type TextTest,
+} from "./text-match.js";
 
 const encoder = new TextEncoder();
 const MISSING_ADDRESS = 0xffff_ffff;
@@ -46,6 +52,8 @@ export const MAX_QUERY_SPEC_BYTES = 64 * 1024;
 export const MAX_QUERY_LIST_VALUES = 50_000;
 /** Canonical bytes of the values of every in-list predicate of one specification. */
 export const MAX_QUERY_LIST_BYTES = 4 * 1024 * 1024;
+/** The UTF-8 bytes of one text predicate's text or pattern. */
+export const MAX_QUERY_TEXT_BYTES = 1_024;
 export const MAX_QUERY_RESULT_ROWS = 10_000;
 export const MAX_QUERY_RESULT_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_QUERY_RESULT_ROWS = 1_000;
@@ -80,6 +88,11 @@ type Sliced<T> = Generator<void, T, void>;
  * each costs nothing measurable.
  */
 const SLICE_ROWS = 4_096;
+/**
+ * Text a filter's text predicates test between two yields, in bytes. A value
+ * longer than that is tested in one step.
+ */
+const SLICE_TEXT_BYTES = 128 * 1024;
 
 /**
  * How many times a task restarts because a collection it reads moved before
@@ -156,6 +169,18 @@ export type QueryPredicate =
       readonly kind: "in-list";
       readonly field: QueryField;
       readonly values: readonly QueryLiteral[];
+    }
+  | {
+      /**
+       * `contains` and `starts-with` compare literal text, `ilike`
+       * PostgreSQL's pattern, which always ignores case. A field that is not
+       * text matches neither the predicate nor its `not`, as a NULL does.
+       */
+      readonly kind: "text";
+      readonly operator: TextOperator;
+      readonly field: QueryField;
+      readonly text: string;
+      readonly ignoreCase: boolean;
     }
   | { readonly kind: "and"; readonly predicates: readonly QueryPredicate[] }
   | { readonly kind: "or"; readonly predicates: readonly QueryPredicate[] }
@@ -470,6 +495,8 @@ function validatePredicate(
       "predicate",
       "field",
       "values",
+      "text",
+      "ignoreCase",
     ],
     "predicate",
     state,
@@ -539,6 +566,28 @@ function validatePredicate(
       kind: "in-list",
       field,
       values: Object.freeze(values),
+    });
+  }
+  if (raw.kind === "text") {
+    const { operator, text, ignoreCase } = raw;
+    if (
+      Object.keys(raw).length !== 5 ||
+      (operator !== "contains" &&
+        operator !== "starts-with" &&
+        operator !== "ilike") ||
+      typeof text !== "string" ||
+      typeof ignoreCase !== "boolean" ||
+      (operator === "ilike" && (!ignoreCase || !isIlikePattern(text)))
+    )
+      invalid("text predicate is invalid");
+    if (utf8Length(text) > MAX_QUERY_TEXT_BYTES)
+      invalid(`text predicate exceeds ${MAX_QUERY_TEXT_BYTES} bytes`);
+    return Object.freeze({
+      kind: "text",
+      operator,
+      field: validateField(raw.field, "predicate.field", state),
+      text,
+      ignoreCase,
     });
   }
   if (raw.kind === "and" || raw.kind === "or") {
@@ -876,6 +925,12 @@ type CompiledPredicate =
       readonly negated: boolean;
     }
   | {
+      readonly kind: "text";
+      readonly field: CompiledField;
+      readonly test: TextTest;
+      readonly negated: boolean;
+    }
+  | {
       readonly kind: "and";
       readonly predicates: readonly CompiledPredicate[];
     }
@@ -1069,6 +1124,17 @@ function compileQuery(
         field: compileField(predicate.field),
         values: predicate.values,
         members: new LiteralSet(predicate.values),
+        negated,
+      };
+    if (predicate.kind === "text")
+      return {
+        kind: "text",
+        field: compileField(predicate.field),
+        test: compileTextTest(
+          predicate.operator,
+          predicate.text,
+          predicate.ignoreCase,
+        ),
         negated,
       };
     return {
@@ -1496,6 +1562,25 @@ function matchesPredicate(
     const value = relationValue(relation, row, predicate.field, snapshots);
     return value !== null && predicate.members.has(value) !== predicate.negated;
   }
+  if (predicate.kind === "text") {
+    const address = fieldAddress(relation, row, predicate.field);
+    const snapshot = snapshots[predicate.field.source];
+    const decision =
+      address === undefined || address === MISSING_ADDRESS || !snapshot
+        ? UNDECIDED
+        : (encodedText(predicate, snapshot)?.decide(address) ?? UNDECIDED);
+    if (decision !== UNDECIDED) {
+      inspection.encodedComparisons++;
+      return decision === TRUE;
+    }
+    inspection.materializedComparisons++;
+    const value = relationValue(relation, row, predicate.field, snapshots);
+    // UNKNOWN, as for a NULL: PostgreSQL text holds no lone surrogate.
+    if (typeof value !== "string" || !value.isWellFormed()) return false;
+    const bytes = encoder.encode(value);
+    textBytesTested += bytes.length;
+    return predicate.test(bytes, 0, bytes.length) !== predicate.negated;
+  }
   if (predicate.kind === "rank") {
     inspection.materializedComparisons++;
     const value = relationValue(relation, row, predicate.field, snapshots);
@@ -1862,7 +1947,11 @@ function predicateReadsOnly(
     );
   if (predicate.kind === "is-null")
     return expressionReadsOnly(predicate.expression, source);
-  if (predicate.kind === "rank" || predicate.kind === "in-list")
+  if (
+    predicate.kind === "rank" ||
+    predicate.kind === "in-list" ||
+    predicate.kind === "text"
+  )
     return predicate.field.source === source;
   return (
     expressionReadsOnly(predicate.left, source) &&
@@ -1910,10 +1999,15 @@ function* applyFilter(
       ? predicateChunkRows(predicate, snapshots[0])
       : undefined;
   let pace = 0;
+  let textPace = textBytesTested;
   for (let row = 0; row < relation.rows; row++) {
-    if (++pace === SLICE_ROWS) {
+    if (
+      ++pace >= SLICE_ROWS ||
+      textBytesTested - textPace >= SLICE_TEXT_BYTES
+    ) {
       pace = 0;
       yield;
+      textPace = textBytesTested;
     }
     if (features.chunkPruning && single) {
       const address = input?.[row];
@@ -2000,13 +2094,25 @@ function* filterBlocks(
   let activeChunkEnd = 0;
   let activeChunkMayMatch = true;
   let sliceStart = 0;
+  let textPace = textBytesTested;
   let row = 0;
   while (row < relation.rows) {
-    if (row - sliceStart >= SLICE_ROWS) {
+    if (
+      row - sliceStart >= SLICE_ROWS ||
+      textBytesTested - textPace >= SLICE_TEXT_BYTES
+    ) {
       sliceStart = row;
       yield;
+      textPace = textBytesTested;
     }
-    const limit = Math.min(relation.rows, row + FILTER_BLOCK_ROWS);
+    let limit = Math.min(relation.rows, row + FILTER_BLOCK_ROWS);
+    if (block.textBytes) {
+      let bytes = 0;
+      let rows = row;
+      while (rows < limit && bytes < SLICE_TEXT_BYTES)
+        bytes += block.textBytes(input[rows++] ?? 0);
+      limit = rows;
+    }
     let end = limit;
     if (chunkRows !== undefined)
       for (end = row; end < limit; end++) {
@@ -2166,6 +2272,8 @@ function labelRanks(
   };
 }
 
+type RankNode = Extract<CompiledPredicate, { readonly kind: "rank" }>;
+
 /**
  * A rank leaf's decision at a base address: `FALSE` or `TRUE`, or `UNDECIDED`
  * for an overlay row, a dirty cell, or a text outside the labels when the
@@ -2173,10 +2281,9 @@ function labelRanks(
  * `undefined` when the encoded form cannot tell which label a cell holds.
  */
 function prepareRankLeaf(
-  leaf: Extract<CompiledPredicate, { readonly kind: "rank" }>,
+  leaf: RankNode,
   snapshot: OverlayQuerySnapshot,
 ): ((address: number) => number) | undefined {
-  if (leaf.field.source !== 0) return undefined;
   const base = snapshot.baseEncoded(leaf.field.column);
   if (!base) return undefined;
   const { cells, dirty } = base;
@@ -2194,6 +2301,89 @@ function prepareRankLeaf(
     if (rank < 0) return unlabelled;
     if (literal === undefined) return below ? TRUE : FALSE;
     return rangeHolds(leaf.operator, rank - literal) ? TRUE : FALSE;
+  };
+}
+
+type TextNode = Extract<CompiledPredicate, { readonly kind: "text" }>;
+
+/** Bytes every text predicate so far has tested, by which slices end. */
+let textBytesTested = 0;
+
+interface EncodedText {
+  /**
+   * `FALSE` or `TRUE` at a base address, or `UNDECIDED` for an overlay row or
+   * a dirty cell.
+   */
+  decide(address: number): number;
+  /** The bytes `decide` would test there. */
+  bytesAt(address: number): number;
+}
+
+const ENCODED_TEXT = new WeakMap<TextNode, EncodedText | null>();
+
+/**
+ * A text leaf over the base's bytes, prepared once, or `undefined` when its
+ * column is not text. A dictionary's entry is tested once, on the first row
+ * that holds it.
+ */
+function encodedText(
+  leaf: TextNode,
+  snapshot: OverlayQuerySnapshot,
+): EncodedText | undefined {
+  let prepared = ENCODED_TEXT.get(leaf);
+  if (prepared === undefined) {
+    prepared = prepareText(leaf, snapshot) ?? null;
+    ENCODED_TEXT.set(leaf, prepared);
+  }
+  return prepared ?? undefined;
+}
+
+function prepareText(
+  leaf: TextNode,
+  snapshot: OverlayQuerySnapshot,
+): EncodedText | undefined {
+  const base = snapshot.baseEncoded(leaf.field.column);
+  if (!base) return undefined;
+  const { cells, dirty } = base;
+  if (cells.kind !== "dict" && cells.kind !== "text") return undefined;
+  const { offsets, bytes } = cells;
+  const { baseRows } = snapshot;
+  const decided =
+    cells.kind === "dict" ? new Uint8Array(cells.codes).fill(UNDECIDED) : null;
+  const entryAt = (address: number): number =>
+    cells.kind === "dict" ? cells.codeAt(address) : address;
+  const test = (entry: number): number => {
+    let start = offsets[entry] ?? 0;
+    const end = offsets[entry + 1] ?? 0;
+    textBytesTested += end - start;
+    // Reading the value strips a leading byte-order mark. Its bytes are
+    // PostgreSQL text, so they are otherwise the string reading returns.
+    if (
+      bytes[start] === 0xef &&
+      bytes[start + 1] === 0xbb &&
+      bytes[start + 2] === 0xbf &&
+      end - start >= 3
+    )
+      start += 3;
+    return leaf.test(bytes, start, end) === leaf.negated ? FALSE : TRUE;
+  };
+  return {
+    decide: (address) => {
+      if (address >= baseRows || dirty?.(address)) return UNDECIDED;
+      if (!cells.validAt(address)) return FALSE;
+      const entry = entryAt(address);
+      if (!decided) return test(entry);
+      let decision = decided[entry] ?? UNDECIDED;
+      if (decision === UNDECIDED) decision = decided[entry] = test(entry);
+      return decision;
+    },
+    bytesAt: (address) => {
+      if (address >= baseRows || !cells.validAt(address)) return 0;
+      const entry = entryAt(address);
+      return decided && decided[entry] !== UNDECIDED
+        ? 0
+        : (offsets[entry + 1] ?? 0) - (offsets[entry] ?? 0);
+    },
   };
 }
 
@@ -2224,6 +2414,19 @@ function encodedIn(
   return prepared ?? undefined;
 }
 
+/** A leaf decided a cell at a time, whose text leaf `texts` then holds. */
+function prepareCellLeaf(
+  leaf: RankNode | TextNode,
+  snapshot: OverlayQuerySnapshot,
+  texts?: EncodedText[],
+): ((address: number) => number) | undefined {
+  if (leaf.field.source !== 0) return undefined;
+  if (leaf.kind === "rank") return prepareRankLeaf(leaf, snapshot);
+  const text = encodedText(leaf, snapshot);
+  if (text) texts?.push(text);
+  return text?.decide;
+}
+
 interface BlockPredicate {
   /** `FALSE`, `UNDECIDED` or `TRUE` per position after `evaluate`. */
   readonly out: Uint8Array;
@@ -2233,6 +2436,8 @@ interface BlockPredicate {
    * longer block throws.
    */
   evaluate(addresses: Uint32Array): number;
+  /** The most bytes its text leaves would test at an address. */
+  readonly textBytes?: (address: number) => number;
 }
 
 /**
@@ -2265,6 +2470,7 @@ function prepareBlockPredicate(
   // The block `evaluate` was last given, which every leaf reads.
   let addresses: Uint32Array = new Uint32Array();
   const levels: { selection: Uint32Array; out: Uint8Array }[] = [];
+  const texts: EncodedText[] = [];
   const compile = (
     node: CompiledPredicate,
     depth: number,
@@ -2317,8 +2523,8 @@ function prepareBlockPredicate(
         return decided;
       };
     }
-    if (node.kind === "rank") {
-      const decide = prepareRankLeaf(node, snapshot);
+    if (node.kind === "rank" || node.kind === "text") {
+      const decide = prepareCellLeaf(node, snapshot, texts);
       if (!decide) return undefined;
       return (selection, count, out) => {
         let decided = count;
@@ -2385,6 +2591,13 @@ function prepareBlockPredicate(
   const out = new Uint8Array(FILTER_BLOCK_ROWS);
   return {
     out,
+    ...(texts.length > 0 && {
+      textBytes: (address: number) => {
+        let bytes = 0;
+        for (const text of texts) bytes += text.bytesAt(address);
+        return bytes;
+      },
+    }),
     evaluate: (block) => {
       // Past `FILTER_BLOCK_ROWS`, every selection would read position 0 and
       // `out` would drop the decisions.
@@ -2465,8 +2678,8 @@ function prepareEncodedPredicate(
       return undecided ? undefined : !decisive;
     };
   }
-  if (predicate.kind === "rank") {
-    const decide = prepareRankLeaf(predicate, snapshot);
+  if (predicate.kind === "rank" || predicate.kind === "text") {
+    const decide = prepareCellLeaf(predicate, snapshot);
     if (!decide) return undefined;
     return (address) => {
       const value = decide(address);
@@ -2624,8 +2837,9 @@ function predicateChunkMayMatch(
     // only null count here, so negated null predicates conservatively scan.
     return predicate.negated ? undefined : contains;
   }
-  // A chunk's bounds are text bounds, which say nothing of declaration order.
-  if (predicate.kind === "rank") return undefined;
+  // A chunk's bounds are text bounds, which say nothing of declaration order
+  // or of what a text holds.
+  if (predicate.kind === "rank" || predicate.kind === "text") return undefined;
   if (predicate.kind === "in-list")
     return predicate.values.length === 0
       ? predicate.negated

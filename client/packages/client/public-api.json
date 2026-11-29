@@ -7,16 +7,18 @@
     "./bootstrap-render",
     "./vite"
   ],
-  "reachableDeclarationGraphSha256": "3ee0702aa9b9d8ddbbcdb45fc14b0aa772da23b53b071f1f0aec3d78aad04b11",
+  "reachableDeclarationGraphSha256": "f4e810188225612540251cfc65c2d0292e0be13da923daf3152e87a9962d7d33",
   "rootValues": [
     "MutationSubmissionError",
     "SyncError",
     "and",
+    "contains",
     "createSyncClient",
     "databaseDefault",
     "eq",
     "gt",
     "gte",
+    "ilike",
     "inList",
     "isNotNull",
     "isNull",
@@ -24,7 +26,8 @@
     "lte",
     "neq",
     "not",
-    "or"
+    "or",
+    "startsWith"
   ],
   "rootTypes": [
     "ClientSchema",
@@ -76,6 +79,8 @@
     "SyncPublication",
     "SyncRecovery",
     "SyncStatus",
+    "TextColumn",
+    "TextMatchOptions",
     "WithDatabaseDefaults"
   ],
   "syncClientMembers": [

@@ -298,6 +298,28 @@ address, so `inet_server_addr()` is deliberately not required to be loopback;
 treat any local TCP forwarder and the PostgreSQL instance behind it as part of
 the trusted environment.
 
+## Case in text predicates
+
+`contains` and `startsWith` with `ignoreCase`, and `ilike`, lower each
+character to its Unicode simple lower case in the browser. PostgreSQL lowers
+by the column's collation, so the page and the database select the same rows
+under some collations and not under others. On PostgreSQL 17.12 and 18.7:
+
+| Collation | Where the page and PostgreSQL differ |
+| --- | --- |
+| libc UTF-8, such as `en_US.utf8`, and builtin `pg_c_utf8` | Nowhere among the values tested. |
+| ICU, such as `und-x-icu`, and builtin `pg_unicode_fast` (18) | `İ`, which PostgreSQL lowers to `i̇` and the page to `i`, and a final `Σ`, which PostgreSQL lowers to `ς` and the page, like any `Σ`, to `σ`. |
+| `C` and `POSIX` | Every letter outside ASCII: PostgreSQL lowers only `A` to `Z`. |
+
+ICU was tried with its root locale, `und-x-icu`. A locale with its own case
+rules, such as Turkish or Lithuanian, differs on more letters. The page lowers
+by the browser's Unicode tables, so a character one of the two sides does not
+know yet can lower differently. Calque refuses no collation for this: a text
+predicate over any text column works, with the differences above.
+
+`_` matches one character, as it does in a UTF-8 database, whatever the number
+of bytes the character takes.
+
 ## When Calque refuses a table or a setting
 
 `calque inspect` lists every refusal at once, each with a code, and `calque

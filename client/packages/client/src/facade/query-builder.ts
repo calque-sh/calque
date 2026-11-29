@@ -169,6 +169,20 @@ function compilePredicate(
         values: node.values.map((value) => literal(resolved, value)),
       };
     }
+    case "text": {
+      const resolved = resolve(state, port, node.column);
+      if (resolved.kind !== "text")
+        invalid(
+          `${resolved.source}.${resolved.column} holds ${resolved.kind}, not text`,
+        );
+      return {
+        kind: "text",
+        operator: node.operator,
+        field: field(resolved),
+        text: node.text,
+        ignoreCase: node.ignoreCase,
+      };
+    }
     case "and":
     case "or":
       return {

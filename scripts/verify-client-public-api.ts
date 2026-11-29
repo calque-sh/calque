@@ -784,7 +784,7 @@ const CORE_ROOT_TYPES: readonly string[] = [
 // Every declaration reachable from `dist/index.d.ts`, digested, so a changed
 // field type or a widened union fails the gate.
 const CORE_DECLARATION_GRAPH_SHA256 =
-  "2c8d1761f97c5960a8334126ebe9347908e725ca68cdb376e3e76412e2d3a744";
+  "ec8a4f78429a8136b3e616fb7204f2a90efe2ac8da3698ffbc6fceea3416f314";
 // Core is the bottom of the client stack and names no package above it.
 const CORE_FORBIDDEN_UPWARD_PACKAGES: readonly string[] = [
   "@calque/client",

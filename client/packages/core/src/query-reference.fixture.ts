@@ -18,6 +18,7 @@ import type {
   QuerySource,
   QuerySpecification,
 } from "./query.js";
+import { referenceTextMatch } from "./text-match.fixture.js";
 
 export interface QueryReferenceSchema {
   readonly name: string;
@@ -212,6 +213,16 @@ function predicateTruth(
     const isNull =
       expressionValue(predicate.expression, binding, sources) === null;
     return predicate.negated ? !isNull : isNull;
+  }
+  if (predicate.kind === "text") {
+    const value = fieldValue(predicate.field, binding, sources);
+    if (typeof value !== "string" || !value.isWellFormed()) return null;
+    return referenceTextMatch(
+      predicate.operator,
+      value,
+      predicate.text,
+      predicate.ignoreCase,
+    );
   }
   if (predicate.kind === "in-list") {
     // `column = ANY(values)`, read as the disjunction of `column = value`: an

@@ -29,6 +29,7 @@
     "lint": "cargo clippy --workspace --all-targets -- -D warnings && pnpm lint:rust-production && pnpm -r --if-present lint",
     "lint:rust-production": "cargo clippy --workspace --lib --bins -- -D clippy::unwrap_used -D clippy::panic -D clippy::todo -D clippy::unimplemented -D clippy::dbg_macro",
     "selfhost:e2e": "node --import ./scripts/register.mjs scripts/selfhost-compose-e2e.ts",
+    "text-predicates:oracle": "node --import ./scripts/register.mjs scripts/text-predicates-oracle.ts",
     "getting-started:e2e": "node --import ./scripts/register.mjs scripts/getting-started-e2e.ts",
     "quickstart:e2e": "node --import ./scripts/register.mjs scripts/quickstart-e2e.ts",
     "serve:e2e": "node --import ./scripts/register.mjs scripts/serve-mutation-e2e.ts && node --import ./scripts/register.mjs scripts/serve-commands-e2e.ts && node --import ./scripts/register.mjs scripts/serve-narrow-e2e.ts && node --import ./scripts/register.mjs scripts/serve-revocation-e2e.ts && node --import ./scripts/register.mjs scripts/serve-tenants-e2e.ts",

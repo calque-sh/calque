@@ -28,9 +28,11 @@ export type {
 } from "./facade/database-default.js";
 export {
   and,
+  contains,
   eq,
   gt,
   gte,
+  ilike,
   inList,
   isNotNull,
   isNull,
@@ -39,7 +41,9 @@ export {
   neq,
   not,
   or,
+  startsWith,
 } from "./facade/predicates.js";
+export type { TextColumn, TextMatchOptions } from "./facade/predicates.js";
 export type {
   CollectionDraft,
   CollectionDrafts,

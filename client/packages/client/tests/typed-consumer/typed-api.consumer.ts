@@ -6,11 +6,15 @@
  */
 import {
   and,
+  contains,
   createSyncClient,
   databaseDefault,
   eq,
   gte,
+  ilike,
   isNull,
+  not,
+  startsWith,
   type LiveQueryResource,
   type SyncClient,
   type WithDatabaseDefaults,
@@ -44,6 +48,17 @@ export async function typedReads(
     .run({ maxRows: 100 });
   const firstId: bigint | undefined = errors[0]?.id;
   void firstId;
+  const searched: readonly EventsRow[] = await client.db.events
+    .query()
+    .where(
+      and(
+        contains("message", "timeout", { ignoreCase: true }),
+        startsWith("level", "err"),
+        not(ilike("message", "%retry_%")),
+      ),
+    )
+    .run();
+  void searched;
 
   const projected = await client.db.events.query().select("id", "level").run();
   const level: string | undefined = projected[0]?.level;
@@ -188,6 +203,14 @@ export function refusedAtTheType(client: SyncClient<CalqueCollections>): void {
   client.db.issues.query().where(gte("priority", 3n));
   // @ts-expect-error an int8 column holds bigints, not numbers.
   client.db.issues.query().where(gte("bench_index", 3));
+  // @ts-expect-error a text predicate matches a column of strings.
+  client.db.events.query().where(contains("bench_index", "1"));
+  client.db.events.query().where(
+    // @ts-expect-error ilike folds case already, so it takes no options.
+    ilike("message", "%a%", { ignoreCase: false }),
+  );
+  // @ts-expect-error contains looks for a string.
+  client.db.events.query().where(contains("message", 1));
   // @ts-expect-error sum adds numeric columns only.
   client.db.issues.query().sum("title");
   client.db.issues.query().join(client.db.projects, "project", {

@@ -279,6 +279,8 @@ export function sql(
     }
     case "not":
       return `(NOT ${sql(predicate.predicate, parameters)})`;
+    case "text":
+      throw new Error("the differential has no text predicate");
     default:
       return `(${predicate.predicates
         .map((child) => sql(child, parameters))

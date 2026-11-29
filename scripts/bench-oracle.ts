@@ -977,16 +977,28 @@ export async function pageOracle(
   };
 }
 
+/** What the grid's message search keeps: `contains(..., { ignoreCase: true })`. */
+export function messageContainsSql(search: string): string {
+  return `strpos(lower(message), lower('${search.replaceAll("'", "''")}')) > 0`;
+}
+
 /** The rows the events grid shows in `ids`, as PostgreSQL orders the same view. */
+
 export function gridWindowSql(
   level: string,
   sort: "newest" | "oldest",
   offset: number,
   limit: number,
+  search = "",
 ): string {
   if (!/^[a-z]+$/u.test(level)) throw new Error(`unexpected level ${level}`);
   const direction = sort === "newest" ? "DESC" : "ASC";
-  const where = level === "all" ? "" : ` WHERE level = '${level}'`;
+  const conditions = [
+    ...(level === "all" ? [] : [`level = '${level}'`]),
+    ...(search === "" ? [] : [messageContainsSql(search)]),
+  ];
+  const where =
+    conditions.length === 0 ? "" : ` WHERE ${conditions.join(" AND ")}`;
   return (
     `SELECT id FROM incidents.events${where}` +
     ` ORDER BY occurred_at ${direction}, id ${direction}` +

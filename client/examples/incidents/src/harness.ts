@@ -9,6 +9,7 @@ import { client } from "./client.js";
 
 interface GridView {
   readonly level: string;
+  readonly search: string;
   readonly sort: string;
 }
 
@@ -111,10 +112,15 @@ function readGrid() {
     text(row.querySelector(`#glide-cell-${ID_COLUMN}-${top + index}`)),
   );
   if (ids.some((id) => id === "")) return null;
-  const select = (name: string) =>
-    panel.querySelector<HTMLSelectElement>(`select[data-control=${name}]`)
-      ?.value ?? "";
-  const view: GridView = { level: select("level"), sort: select("sort") };
+  const control = (name: string) =>
+    panel.querySelector<HTMLInputElement | HTMLSelectElement>(
+      `[data-control=${name}]`,
+    )?.value ?? "";
+  const view: GridView = {
+    level: control("level"),
+    search: control("search"),
+    sort: control("sort"),
+  };
   return { view, rows, top, ids };
 }
 

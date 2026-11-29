@@ -32,7 +32,7 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import type { Browser, Page } from "playwright";
 
-import { gridWindowSql } from "./bench-oracle.ts";
+import { gridWindowSql, messageContainsSql } from "./bench-oracle.ts";
 import {
   incidentsComposeEnvironment,
   incidentsDatasetVersion,
@@ -77,7 +77,11 @@ interface IncidentsView {
   readonly status: string;
   readonly error: string | null;
   readonly grid: {
-    readonly view: { readonly level: string; readonly sort: string };
+    readonly view: {
+      readonly level: string;
+      readonly search: string;
+      readonly sort: string;
+    };
     readonly rows: number;
     readonly top: number;
     readonly ids: readonly string[];
@@ -562,13 +566,18 @@ async function setGridView(
   page: Page,
   level: string,
   sort: string,
+  search = "",
 ): Promise<Grid> {
   await page.selectOption("select[data-control=level]", level);
+  await page.fill("input[data-control=search]", search);
   await page.selectOption("select[data-control=sort]", sort);
   return settledGrid(
     page,
     (grid) =>
-      grid.view.level === level && grid.view.sort === sort && grid.top === 0,
+      grid.view.level === level &&
+      grid.view.search === search &&
+      grid.view.sort === sort &&
+      grid.top === 0,
   );
 }
 
@@ -1047,6 +1056,26 @@ async function main(): Promise<void> {
         .map(([id]) => id),
       "the newest errors equal SQL's",
     );
+    // The message search, one character at a time as a person types it, and
+    // its case folded as lower() folds it.
+    for (const typed of ["T", "T-", "T-1", "T-12"])
+      await pageA.fill("input[data-control=search]", typed);
+    const searched = await setGridView(pageA, "error", "newest", "T-12");
+    assert.equal(
+      searched.rows,
+      count(
+        oracle,
+        `SELECT count(*) FROM incidents.events WHERE level = 'error' AND ${messageContainsSql("T-12")}`,
+      ),
+      "the search's rows equal SQL's count",
+    );
+    assert.deepEqual(
+      searched.ids,
+      oracle
+        .sql(gridWindowSql("error", "newest", 0, searched.ids.length, "T-12"))
+        .map(([id]) => id),
+      "the newest errors containing the text equal SQL's",
+    );
     const oldest = await setGridView(pageA, "all", "oldest");
     assert.equal(oldest.rows, eventTotal);
     assert.deepEqual(
@@ -1311,6 +1340,7 @@ async function main(): Promise<void> {
       coldLoadMs: { A: coldA, B: coldB },
       plans: { A: plansA, B: plansB },
       gridScrolls: scrolled,
+      gridSearch: { level: "error", text: "T-12", rows: searched.rows },
       artifactsA: artifactA,
       writes: {
         rounds,
