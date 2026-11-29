@@ -93,6 +93,7 @@ interface MutationResultSample {
     readonly applicationPayload: Uint8Array;
   };
   readonly retryAfterMs?: bigint;
+  readonly rejectionCode?: string;
 }
 
 interface ClientMutationRuntime {
@@ -109,7 +110,7 @@ interface ClientGeneratedRuntime {
 // The digest of the built `@calque/react` declaration graph. It covers the
 // declarations' doc comments as well as their shapes.
 const CURRENT_REACT_DECLARATION_GRAPH_SHA256 =
-  "857aa9c90a4f99f19486d563537d22f6b765aec9da2632c2241a407412bf4f04";
+  "1cab9784812f55ed06a3caa4bb851ef9a1d06855dd49cfebbc104baefcf13110";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const clientRoot = join(root, "client/packages/client");
@@ -213,6 +214,7 @@ assertExactInterfacePropertyTypes(clientDeclaration, "SyncClientOptions", {
   // A named type lets the pin hold it to two strings with no callback.
   grantVerificationKey: { optional: true, type: "GrantVerificationKey" },
   storeRows: { optional: true, type: "boolean" },
+  commandExecutor: { optional: true, type: "CommandExecutor" },
 });
 assertExact(
   "GrantVerificationKey members",
@@ -381,6 +383,7 @@ const mutationResultSamples = {
     mutationId: "api-verifier-rejected",
     state: "rejected",
     message: "rejected",
+    rejectionCode: "out_of_stock",
   },
   retryable: {
     mutationId: "api-verifier-retryable",
@@ -1418,7 +1421,7 @@ function assertMutationSubmissionErrorShape(
     parameters[3]?.name.getText(source) !== "options" ||
     !parameters[3]?.questionToken ||
     parameters[3]?.type?.getText(source).replace(/\s+/g, " ") !==
-      'ErrorOptions & { readonly recovery?: "none"; readonly conflict?: MutationConflict; }'
+      'ErrorOptions & { readonly recovery?: "none"; readonly conflict?: MutationConflict; readonly rejectionCode?: string; }'
   ) {
     throw new Error("MutationSubmissionError constructor surface drifted");
   }

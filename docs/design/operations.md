@@ -185,9 +185,9 @@ it.
 | `collections[].partitionColumn` | Under a partitioned scope, the column that holds the tenant. It must be the first column of `primaryKey`, of type `int2`, `int4`, `int8` or `uuid`, the same type in every partitioned collection. |
 | `collections[].shared` | Under a partitioned scope, `true` for a table no tenant owns: every tenant receives it whole. A collection under a partitioned scope sets exactly one of `partitionColumn` and `shared`. |
 | `collections[].adapter`, `collections[].encoding` | Fixed in the alpha at `direct-columnar` and `calque-columnar`; `calque init` writes them. |
-| `commands` | The write commands, at most one per collection. A collection without one is read-only: its bindings have no `insert`, `update` or `delete`, and no grant can write it. |
-| `commands[].id` | Unique. It names the command in `serve`'s errors and in the generated bindings; `calque init` writes `edit-<collection id>`. |
-| `commands[].kind` | `crud`, the kind `calque init` writes and `serve` runs. Backend commands are not supported: `serve` refuses a `backend` command (`E_SERVE_COMMAND_INVALID`), and so does `compileConfig`. |
+| `commands` | The `crud` commands, at most one per collection, and the backend commands. A collection without a `crud` command is read-only through Calque: its bindings have no `insert`, `update` or `delete`, and no grant can write it. |
+| `commands[].id` | Unique. It names the command in `serve`'s errors and in the generated bindings, and a backend command in `client.execute`; `calque init` writes `edit-<collection id>`. |
+| `commands[].kind` | `crud`, the kind `calque init` writes and `serve` runs, or `backend`, a command the application's backend executes (see [Backend commands](../backend-commands.md)). A `backend` command has only `id` and `kind`; the settings below are a `crud` command's. |
 | `commands[].collection` | The collection's `id`. |
 | `commands[].operations` | A set drawn from `insert`, `update` and `delete`, without repeats: the most any grant can do on this collection, because a grant's command capability is intersected with it. `calque init` writes every operation the catalog admits for the table. |
 | `commands[].writableColumns` | Exactly the collection's columns less its primary key; `serve` refuses any other set. It must not be empty when `operations` includes `update`. |
@@ -279,8 +279,33 @@ mutations=mounted-per-collection-command-grant
 mutation_commands=projects:update,tasks:insert+update+delete
 ```
 
-A manifest with no command prints `mutations=none`: `serve` mounts no mutation
-route and opens no connection to write through.
+A manifest with no `crud` command prints `mutations=none`: `serve` mounts no
+mutation route and opens no connection to write through.
+
+A manifest with backend commands needs `--command-role`, the PostgreSQL role the
+application's backend connects as, and refuses to start without it
+(`E_SERVE_COMMAND_ROLE_MISSING`); the flag without a backend command is refused
+too (`E_SERVE_COMMAND_ROLE_UNUSED`). `serve` grants that role `USAGE` on
+`calque_commands` and `EXECUTE` on `calque_commands.accept`, and prints both:
+
+```text
+backend_commands=close-issue
+command_role=app
+```
+
+No grant's command capability covers a backend command: the backend decides who
+may execute one, and a fence does not reach it. Naming another role leaves the
+first one its access until its owner revokes it:
+
+```sql
+REVOKE EXECUTE ON FUNCTION calque_commands.accept(jsonb, text) FROM app;
+REVOKE USAGE ON SCHEMA calque_commands FROM app;
+```
+
+`calque destroy` waits for a transaction that accepted a command, and refuses
+when one stays open past its lock timeout. A page loaded before it has its
+later commands refused, because the receipts that kept one from running twice
+are gone.
 
 The advertised ceiling is enforced in two independent places. It narrows the
 capability a presented grant is intersected with, and it narrows the command

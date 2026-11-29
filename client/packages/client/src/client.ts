@@ -1,5 +1,6 @@
 import type { SyncAuth } from "./bootstrap-start.js";
 import { SyncError } from "./error.js";
+import type { CommandExecutor } from "./command.js";
 import type { MutationAccepted, MutationStatus } from "./mutation.js";
 import { publicColumnarClient } from "./columnar/public-columnar-client.js";
 import { ColumnarSession } from "./columnar/session.js";
@@ -13,7 +14,11 @@ import {
   type ColumnarHasherWorker,
 } from "./columnar/worker.js";
 import { browserRowStore, type RowStore } from "./columnar/stored-rows.js";
-import type { CollectionFacades, CollectionShapes } from "./facade/types.js";
+import type {
+  CollectionDrafts,
+  CollectionFacades,
+  CollectionShapes,
+} from "./facade/types.js";
 import type { ClientSchema } from "./schema.js";
 import {
   sealInternalSyncClientOptions,
@@ -80,6 +85,12 @@ export interface SyncClientOptions<
    * `clearStoredRows()` still erases what an earlier page kept.
    */
   readonly storeRows?: boolean;
+  /**
+   * Sends a command `execute` was given to the application's backend, over
+   * whatever the application authenticates its own requests with. `execute`
+   * rejects without it.
+   */
+  readonly commandExecutor?: CommandExecutor;
 }
 
 /**
@@ -163,7 +174,8 @@ export interface SyncPublication {
 
 /**
  * Generated bindings add `collections: CalqueCollections` here, so a
- * `SyncClient` without a type argument, and `useSyncClient()`, are typed.
+ * `SyncClient` without a type argument, and `useSyncClient()`, are typed, and
+ * `commands`, the names `execute` takes.
  */
 // eslint-disable-next-line @typescript-eslint/no-empty-object-type -- filled by module augmentation
 export interface Register {}
@@ -174,6 +186,29 @@ export type RegisteredCollections = Register extends {
 }
   ? Collections
   : never;
+
+/** The backend commands the generated bindings registered, or `never`. */
+export type RegisteredCommands = Register extends {
+  readonly commands: infer Names extends string;
+}
+  ? Names
+  : never;
+
+/** `execute`'s options. */
+export interface ExecuteOptions<
+  Collections extends CollectionShapes = RegisteredCollections,
+> {
+  /**
+   * Writes the rows the page shows while the command is pending, which it
+   * shows as they were again if the command is rejected. The rows the
+   * backend wrote replace them.
+   */
+  readonly optimistic?: (
+    db: [Collections] extends [never]
+      ? Readonly<Record<string, never>>
+      : CollectionDrafts<Collections>,
+  ) => void;
+}
 
 /**
  * The facades of one client's generated collections, or an empty record
@@ -214,6 +249,18 @@ export interface SyncClient<
    * `db.events.query().where(...).run()`.
    */
   readonly db: SyncClientCollections<Collections>;
+  /**
+   * Has the application's backend execute a command, with `input` as JSON,
+   * and settles as a write's call does: it resolves once the backend accepted
+   * the command, and rejects with `MUTATION_REJECTED` and the backend's
+   * `rejectionCode` when it did not. An undecided command is resent under the
+   * same id, so the backend executes it at most once.
+   */
+  readonly execute: (
+    name: RegisteredCommands,
+    input?: unknown,
+    options?: ExecuteOptions<Collections>,
+  ) => Promise<MutationAccepted>;
   /**
    * The latest status of the mutation with this id, or `undefined` for an id
    * the client has not issued or has dropped. Past 512 statuses it drops the

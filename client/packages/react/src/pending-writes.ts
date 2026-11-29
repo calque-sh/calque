@@ -29,7 +29,11 @@ class PendingWrites {
   }
 
   #record(status: MutationStatus): void {
-    const row = rowId(status.collection, status.key);
+    for (const { collection, key } of status.rows)
+      this.#recordRow(rowId(collection, key), status);
+  }
+
+  #recordRow(row: string, status: MutationStatus): void {
     if (status.state === "submitting") this.#latest.set(row, status);
     else if (this.#latest.get(row)?.mutationId !== status.mutationId) return;
     else if (status.state === "canonical") this.#latest.delete(row);

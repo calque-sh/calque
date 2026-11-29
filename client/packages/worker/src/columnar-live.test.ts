@@ -2527,7 +2527,15 @@ describe("a mutation applies optimistically through the wire operation grammar",
     ).toBe("");
   });
 
-  test("a truncate, an unbound table, a non-canonical encoding and an empty mutation are refused", () => {
+  test("a mutation that changes no row has no actions", () => {
+    const binding = compileColumnarChangeBinding(WORKSPACE_CONTRACT, CONTRACT);
+    expect(decodeOptimisticMutation("m-1", [], binding)).toEqual({
+      mutationId: "m-1",
+      actions: [],
+    });
+  });
+
+  test("a truncate, an unbound table and a non-canonical encoding are refused", () => {
     const binding = compileColumnarChangeBinding(WORKSPACE_CONTRACT, CONTRACT);
     const truncate = toBinary(
       change.OperationSchema,
@@ -2555,9 +2563,6 @@ describe("a mutation applies optimistically through the wire operation grammar",
     padded.set([0xf8, 0x7f, 0x01], canonical.byteLength);
     expect(() => decodeOptimisticMutation("m-1", [padded], binding)).toThrow(
       /not canonical/u,
-    );
-    expect(() => decodeOptimisticMutation("m-1", [], binding)).toThrow(
-      /at least one operation/u,
     );
   });
 });

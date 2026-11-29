@@ -19,6 +19,8 @@ export function publicColumnarClient<Collections extends CollectionShapes>(
       session.subscribeMutation(mutationId, listener),
     subscribeMutations: (listener: (status: MutationStatus) => void) =>
       session.subscribeMutations(listener),
+    execute: (name: string, input?: unknown, options?: unknown) =>
+      session.execute(name, input, options),
     retryMutation: (mutationId: string) => session.retryMutation(mutationId),
     refresh: (signal?: AbortSignal) => session.refresh(signal),
     reset: () => session.reset(),

@@ -417,8 +417,7 @@ describe("direct-columnar session", () => {
     );
     expect(seen[0]).toEqual({
       mutationId,
-      collection: "events",
-      key: { id: 1n },
+      rows: [{ collection: "events", key: { id: 1n } }],
       state: "submitting",
     });
     // The subscribed query re-ran against the overlay before any POST.
@@ -490,7 +489,11 @@ describe("direct-columnar session", () => {
     ]);
     expect(
       seen.every(
-        ({ collection, key }) => collection === "events" && key.id === 1n,
+        ({ command, rows }) =>
+          command === undefined &&
+          rows.length === 1 &&
+          rows[0]?.collection === "events" &&
+          rows[0].key.id === 1n,
       ),
     ).toBe(true);
     stopWatching();
@@ -527,8 +530,7 @@ describe("direct-columnar session", () => {
     )?.mutationId as string;
     expect(worker.pendingIds).toEqual([]);
     expect(client.mutationStatus(mutationId)).toMatchObject({
-      collection: "events",
-      key: { id: 2n },
+      rows: [{ collection: "events", key: { id: 2n } }],
       state: "rejected",
       result: { mutationId, state: "rejected" },
     });
@@ -563,8 +565,7 @@ describe("direct-columnar session", () => {
     const mutationId = (refusal as MutationSubmissionError).mutationId;
     expect(worker.pendingIds).toEqual([]);
     expect(client.mutationStatus(mutationId)).toMatchObject({
-      collection: "events",
-      key: { id: 9n },
+      rows: [{ collection: "events", key: { id: 9n } }],
       state: "conflict",
     });
     await client.close();
@@ -1155,10 +1156,12 @@ describe("direct-columnar session", () => {
     // The resend is in flight again, for the same row, until it is answered.
     stopWatching();
     expect(states).toMatchObject([
-      { collection: "events", key: { id: 1n }, state: "submitting" },
       {
-        collection: "events",
-        key: { id: 1n },
+        rows: [{ collection: "events", key: { id: 1n } }],
+        state: "submitting",
+      },
+      {
+        rows: [{ collection: "events", key: { id: 1n } }],
         state: "awaiting_canonical_echo",
       },
     ]);

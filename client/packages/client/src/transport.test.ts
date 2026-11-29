@@ -17,7 +17,6 @@ import {
   exactResponseBuffers,
   exactResponsePieces,
   fetchArtifact,
-  mutationOutcomeIsDefinitive,
   mutationOutcomeResult,
   requestBootstrapPlan,
   submitMutationBatch,
@@ -860,14 +859,6 @@ describe("submitMutationBatch", () => {
         message: expect.stringContaining("retry delay"),
       }),
     );
-    expect(
-      mutationOutcomeIsDefinitive(
-        mutation.MutationOutcomeCode.RETRYABLE_FAILURE,
-      ),
-    ).toBe(false);
-    expect(
-      mutationOutcomeIsDefinitive(mutation.MutationOutcomeCode.CONFLICT),
-    ).toBe(true);
   });
 });
 

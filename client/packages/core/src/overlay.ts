@@ -1111,11 +1111,6 @@ export class OverlayEngine {
         "CAPACITY_EXCEEDED",
         `at most ${MAX_PENDING_MUTATIONS} mutations may be pending`,
       );
-    if (mutation.actions.length === 0)
-      throw new OverlayError(
-        "INVALID_REQUEST",
-        "optimistic mutation must carry at least one action",
-      );
     if (mutation.actions.length > MAX_OPTIMISTIC_ACTIONS)
       throw new OverlayError(
         "CAPACITY_EXCEEDED",

@@ -24,7 +24,7 @@ import {
 } from "../src/index.js";
 
 /** The row the mutation statuses below write. */
-const TASK_ONE = { collection: "tasks", key: { id: 1n } } as const;
+const TASK_ONE = { rows: [{ collection: "tasks", key: { id: 1n } }] } as const;
 
 /** The rows the stub resource publishes; a generated facade's row shape. */
 type CountRows = readonly { readonly count: number }[];
@@ -565,6 +565,46 @@ describe("usePendingWrite", () => {
     expect(pendingOf(1n)).toBe("none");
   });
 
+  it("shows a command's pending write on every row it wrote", () => {
+    const sync = client();
+    render(
+      <SyncProvider client={sync}>
+        <Pending id={1n} />
+        <Pending id={2n} />
+        <Pending id={3n} />
+      </SyncProvider>,
+    );
+    const command = {
+      mutationId: "c1",
+      command: "task.swap",
+      rows: [
+        { collection: "tasks", key: { id: 1n } },
+        { collection: "tasks", key: { id: 2n } },
+      ],
+    };
+    act(() => sync.setMutationStatus({ ...command, state: "submitting" }));
+    expect([1n, 2n, 3n].map(pendingOf)).toEqual([
+      "submitting",
+      "submitting",
+      "none",
+    ]);
+    act(() =>
+      sync.setMutationStatus({
+        mutationId: "m1",
+        ...TASK_ONE,
+        state: "submitting",
+      }),
+    );
+    act(() =>
+      sync.setMutationStatus({
+        ...command,
+        state: "canonical",
+        result: accepted("c1"),
+      }),
+    );
+    expect([1n, 2n, 3n].map(pendingOf)).toEqual(["submitting", "none", "none"]);
+  });
+
   it("shows the latest write to a row and ignores what an earlier one does next", () => {
     const sync = client();
     render(
@@ -731,14 +771,19 @@ describe("usePendingWrite", () => {
     act(() => {
       sync.setMutationStatus({
         mutationId: "text-key",
-        collection: "memberships",
-        key: { project_id: "7", user_id: "u-1" },
+        rows: [
+          {
+            collection: "memberships",
+            key: { project_id: "7", user_id: "u-1" },
+          },
+        ],
         state: "submitting",
       });
       sync.setMutationStatus({
         mutationId: "other-collection",
-        collection: "projects",
-        key: { project_id: 7n, user_id: "u-1" },
+        rows: [
+          { collection: "projects", key: { project_id: 7n, user_id: "u-1" } },
+        ],
         state: "submitting",
       });
     });
@@ -746,8 +791,12 @@ describe("usePendingWrite", () => {
     act(() =>
       sync.setMutationStatus({
         mutationId: "same-row",
-        collection: "memberships",
-        key: { project_id: 7n, user_id: "u-1" },
+        rows: [
+          {
+            collection: "memberships",
+            key: { project_id: 7n, user_id: "u-1" },
+          },
+        ],
         state: "submitting",
       }),
     );

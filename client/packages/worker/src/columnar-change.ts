@@ -453,11 +453,6 @@ export function decodeOptimisticMutation(
   operations: readonly Uint8Array[],
   binding: CompiledColumnarChangeBinding,
 ): OptimisticMutation {
-  if (operations.length === 0)
-    throw new RuntimeError(
-      "INVALID_REQUEST",
-      "a mutation must carry at least one operation",
-    );
   const actions = operations.map((bytes, index): OptimisticAction => {
     let operation: Operation;
     try {

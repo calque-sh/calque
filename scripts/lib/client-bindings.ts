@@ -42,6 +42,10 @@ export const PINNED_BINDINGS: readonly PinnedBindings[] = Object.freeze([
   },
   DEMO_BINDINGS,
   {
+    config: "tests/fixtures/config/serve-commands.config.json",
+    output: "client/packages/client/tests/serve-commands/calque.generated.ts",
+  },
+  {
     config: "tests/fixtures/config/serve-tenants.config.json",
     output: "client/packages/client/tests/serve-tenants/calque.generated.ts",
   },

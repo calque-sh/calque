@@ -99,6 +99,29 @@ A write can also reject with a plain `SyncError` before anything is sent:
 again is the retry, or the client's own error while its status is `error`,
 `locked` or `closed`.
 
+## Backend commands
+
+`client.execute` has your backend execute a command: a write that checks more
+than a grant can, or changes several tables. `optimistic` writes the rows the
+page shows meanwhile, and `commandExecutor`, an option of `createSyncClient`,
+sends the command:
+
+```ts
+await client.execute(
+  "close-issue",
+  { id },
+  {
+    optimistic: (db) => {
+      db.issues.update({ id }, { status: "closed" });
+    },
+  },
+);
+```
+
+It settles, resends and is confirmed as a write is, and a command the backend
+refuses rejects with `MUTATION_REJECTED`, its code in `error.rejectionCode`.
+[Backend commands](../../../docs/backend-commands.md) has both sides.
+
 ## The grant verification key
 
 In production, create the client with `grantVerificationKey`: the

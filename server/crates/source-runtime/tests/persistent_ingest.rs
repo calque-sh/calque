@@ -12,7 +12,7 @@ use authz::{AuthorizationPolicy, PolicyDefinition, TablePermitDefinition};
 use canonical_log::{
     FencedWriterIdentity, LogError, PostgresDatastoreIdentity, PostgresFencedCanonicalLog,
 };
-use mutation_api::install_metadata;
+use mutation_api::{install_backend_commands, install_metadata};
 use pg_walstream::parse_lsn;
 use postgres::{Client, NoTls};
 use prost::Message;
@@ -659,7 +659,7 @@ impl GroupFixture {
         let publication = format!("rm_{name}_pub_{suffix}");
         let slot = format!("rm_{name}_slot_{suffix}");
         let source_id = SourceId::new(format!("{name}-source-{suffix}")).unwrap();
-        let epoch = SourceEpoch::new("epoch-1").unwrap();
+        let epoch = SourceEpoch::new(format!("epoch-{suffix}")).unwrap();
         let mut source = Client::connect(&source_url, NoTls).unwrap();
         source
             .batch_execute(&format!(
@@ -1016,6 +1016,92 @@ fn a_marker_of_another_source_is_appended_and_marks_nothing() {
     assert_eq!(stats.committed_transactions, 2);
     assert_eq!(session.slot().confirmed_flush_lsn, stats.flushed_lsn);
     assert_eq!(fixture.take_receipt(&mutation_id), None);
+    fixture.remove(session);
+}
+
+/// `calque_commands.accept` leaves what a CRUD command leaves, whether its
+/// transaction changes a row of the source, none, or one it takes back.
+#[test]
+#[ignore = "requires CALQUE_SOURCE_DATABASE_URL or TEST_DATABASE_URL"]
+fn a_backend_command_is_marked_at_its_transactions_cursor() {
+    let _logical_stream = LogicalStreamLock::acquire(&database_url().unwrap());
+    let mut fixture = GroupFixture::start("backend_command");
+    let role: String = fixture
+        .source
+        .query_one("SELECT current_user::text", &[])
+        .unwrap()
+        .get(0);
+    install_backend_commands(
+        &mut fixture.source,
+        &fixture.source_id,
+        &fixture.epoch,
+        &role,
+    )
+    .unwrap();
+    let run = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos() & 0xffff_ffff_ffff;
+    let accept = |transaction: &mut postgres::Transaction<'_>, id: u64| {
+        let mutation_id = format!("{id:08x}-0000-4000-8000-{run:012x}");
+        let request = format!(
+            r#"{{"protocol":1,"mutationId":"{mutation_id}","command":"test.accept","input":null,
+                "sourceEpoch":"{}","authorizationGeneration":1,"policyHash":"sha256:{2}",
+                "scopeHash":"sha256:{2}","deviceId":"device","clientInstanceId":"{1}"}}"#,
+            fixture.epoch.as_str(),
+            fixture.source_id.as_str(),
+            "1".repeat(64),
+        );
+        let accepted: bool = transaction
+            .query_one(
+                "SELECT calque_commands.accept($1::text::jsonb, 'user')",
+                &[&request],
+            )
+            .unwrap()
+            .get(0);
+        assert!(accepted);
+        mutation_id
+    };
+    let mut ids = Vec::new();
+
+    let mut transaction = fixture.source.transaction().unwrap();
+    ids.push(accept(&mut transaction, 1));
+    transaction
+        .execute(
+            &format!(
+                "INSERT INTO public.{} VALUES (1, 'commanded')",
+                fixture.table
+            ),
+            &[],
+        )
+        .unwrap();
+    transaction.commit().unwrap();
+
+    let mut transaction = fixture.source.transaction().unwrap();
+    ids.push(accept(&mut transaction, 2));
+    transaction.commit().unwrap();
+
+    let mut transaction = fixture.source.transaction().unwrap();
+    let mut savepoint = transaction.transaction().unwrap();
+    accept(&mut savepoint, 3);
+    savepoint.rollback().unwrap();
+    ids.push(accept(&mut transaction, 4));
+    transaction.commit().unwrap();
+
+    let mut session = fixture.establish();
+    let stats = session
+        .ingest_bounded(&fixture.registry, &fixture.policy, fixture.config(3))
+        .unwrap();
+    assert_eq!(stats.committed_transactions, 3);
+    let cursors = ids
+        .iter()
+        .map(|id| fixture.take_receipt(id).expect("the command is marked"))
+        .collect::<BTreeSet<_>>();
+    assert_eq!(cursors.len(), 3, "one cursor per transaction");
+    fixture
+        .source
+        .execute(
+            "DELETE FROM calque_commands.sources WHERE source_id = $1",
+            &[&fixture.source_id.as_str()],
+        )
+        .unwrap();
     fixture.remove(session);
 }
 

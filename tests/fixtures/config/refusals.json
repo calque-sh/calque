@@ -820,7 +820,7 @@
       ]
     },
     {
-      "name": "a backend command",
+      "name": "a backend command with a crud command's fields",
       "base": "source-wide",
       "patch": [
         {
@@ -831,7 +831,7 @@
       ]
     },
     {
-      "name": "a command kind other than crud",
+      "name": "a command kind other than crud and backend",
       "base": "source-wide",
       "patch": [
         {

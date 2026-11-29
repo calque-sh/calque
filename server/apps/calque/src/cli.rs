@@ -128,6 +128,11 @@ pub struct ServeCommand {
     /// loopback one. Repeat when needed.
     #[arg(long = "allow-origin", value_name = "ORIGIN", required = true)]
     pub allowed_origins: Vec<String>,
+    /// PostgreSQL role the application's backend connects as, which is granted
+    /// calque_commands.accept. Required when the manifest declares a backend
+    /// command.
+    #[arg(long, value_name = "ROLE")]
+    pub command_role: Option<String>,
     /// HTTP port.
     #[arg(long, default_value_t = 8787)]
     pub port: u16,
@@ -262,6 +267,10 @@ pub struct DevCommand {
         value_parser = parse_origin
     )]
     pub allowed_origins: Vec<AllowedOrigin>,
+    /// PostgreSQL role the application's backend connects as, which is granted
+    /// calque_commands.accept, so the backend can execute commands.
+    #[arg(long, value_name = "ROLE")]
+    pub command_role: Option<String>,
     /// HTTP port. Browsers address it as 127.0.0.1 on this port, whatever
     /// the bind address is.
     #[arg(long, default_value_t = 8787)]

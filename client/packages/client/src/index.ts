@@ -2,6 +2,8 @@ export { createSyncClient } from "./client.js";
 export type {
   Register,
   RegisteredCollections,
+  RegisteredCommands,
+  ExecuteOptions,
   GrantVerificationKey,
   SyncAuth,
   SyncClient,
@@ -10,6 +12,11 @@ export type {
   SyncPublication,
   SyncStatus,
 } from "./client.js";
+export type {
+  CommandAnswer,
+  CommandExecutor,
+  CommandRequest,
+} from "./command.js";
 export { SyncError } from "./error.js";
 export type { SyncErrorCode, SyncErrorScope, SyncRecovery } from "./error.js";
 export type { LiveQueryResource, LiveQuerySnapshot } from "./resource.js";
@@ -34,6 +41,8 @@ export {
   or,
 } from "./facade/predicates.js";
 export type {
+  CollectionDraft,
+  CollectionDrafts,
   CollectionFacade,
   CollectionFacades,
   CollectionShape,
@@ -59,6 +68,7 @@ export type {
   MutationAccepted,
   MutationConflict,
   MutationResult,
+  MutationRow,
   MutationState,
   MutationStatus,
   MutationSubmissionErrorCode,

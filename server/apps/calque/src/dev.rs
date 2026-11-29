@@ -448,9 +448,14 @@ impl GenerationSource for DevSource {
         let started = Instant::now();
         let mutation_database_url = self.database_url.clone();
         let mutation_prepared = prepared.clone();
+        let mutation_source = self.state.names.source_id.clone();
+        let command_role = command.command_role.clone();
         let mutation_support = match run_blocking(move || {
-            LocalMutationSupport::open(&mutation_database_url, &mutation_prepared)
-                .map_err(DevError::from)
+            let support = LocalMutationSupport::open(&mutation_database_url, &mutation_prepared)?;
+            if let Some(role) = command_role {
+                support.accept_backend_commands(&mutation_source, &mutation_prepared, &role)?;
+            }
+            Ok::<_, DevError>(support)
         })
         .await
         {
@@ -1301,6 +1306,7 @@ mod tests {
                 table: "tasks".to_owned(),
             }],
             allowed_origins: vec![AllowedOrigin::parse("http://127.0.0.1:5173").unwrap()],
+            command_role: None,
             port: 8787,
             bind_address: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             metrics_port: None,

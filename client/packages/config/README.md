@@ -47,8 +47,11 @@ collection id `issues` in PascalCase:
   `@calque/client`, which leaves its value to PostgreSQL.
 - `IssuesPatch`, when a command allows updates: any of the writable columns.
 
-A collection no command names is read-only: it has neither of the last two,
-and its facade has no `insert`, `update` or `delete`.
+A collection no `crud` command names is read-only: it has neither of the last
+two, and its facade has no `insert`, `update` or `delete`. A `backend` command,
+`{ "id": "close-issue", "kind": "backend" }`, adds its id to the names
+`client.execute` takes
+([Backend commands](../../../docs/backend-commands.md)).
 
 It also exports `CalqueCollections`, registers it with `@calque/client` so
 `SyncClient` and the `@calque/react` hooks are typed without a type argument,

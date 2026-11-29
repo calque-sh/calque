@@ -138,8 +138,9 @@ Before you point it at your own schema:
   password hash, out of its `columns`.
 - Visibility is per tenant, not per user. Finer rules need a projection table
   your application maintains.
-- Writes are inserts, updates and deletes checked against the grant. No
-  backend code runs on a write yet.
+- A page's own writes are inserts, updates and deletes checked against the
+  grant. Any other write is a [backend command](docs/backend-commands.md), which
+  runs in your backend.
 - Table names must be lowercase ASCII, and arrays, ranges, extension types
   and partitioned tables are refused.
   [What Calque needs from PostgreSQL](docs/postgresql.md) has the full list.

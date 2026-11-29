@@ -39,6 +39,22 @@ export type CollectionShapes = {
   >;
 };
 
+/** One collection's rows, as `execute`'s `optimistic` writes them. */
+export interface CollectionDraft<Row extends object, Key extends object> {
+  readonly insert: (row: Row) => void;
+  /** Changes the given columns of the row under `key`. */
+  readonly update: (key: Key, patch: Partial<Omit<Row, keyof Key>>) => void;
+  readonly delete: (key: Key) => void;
+}
+
+/** A draft of every collection, read-only ones included. */
+export type CollectionDrafts<Collections extends CollectionShapes> = {
+  readonly [Name in keyof Collections]: CollectionDraft<
+    Collections[Name]["row"],
+    Collections[Name]["key"]
+  >;
+};
+
 declare const predicateCapability: unique symbol;
 
 /**

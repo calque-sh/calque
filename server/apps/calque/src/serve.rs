@@ -78,10 +78,15 @@ struct ServeManifest {
 enum CommandManifest {
     #[serde(rename = "crud")]
     Crud(CrudCommandManifest),
-    /// Backend commands are not supported. The kind parses only so the refusal
-    /// can name the command, as `compileConfig`'s does.
     #[serde(rename = "backend")]
-    Backend { id: String },
+    Backend(BackendCommandManifest),
+}
+
+/// A command the application's backend executes; Calque only acknowledges it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackendCommandManifest {
+    id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -247,9 +252,32 @@ struct ValidatedServeConfig {
     authorization_generation: u64,
     collections: Vec<CollectionManifest>,
     tables: Vec<QualifiedTable>,
-    /// The `crud` commands the manifest advertises. `backend` commands are
-    /// validated and then dropped: Calque never executes one.
-    crud_commands: Vec<ValidatedCrudCommand>,
+    commands: ValidatedCommands,
+}
+
+/// The commands the manifest declares.
+#[derive(Default)]
+struct ValidatedCommands {
+    crud: Vec<ValidatedCrudCommand>,
+    /// The ids of the `backend` commands.
+    backend: Vec<String>,
+}
+
+impl ValidatedCommands {
+    /// A backend command is refused by PostgreSQL until its role is granted
+    /// the function that accepts it.
+    fn check_command_role(&self, role: Option<&str>) -> Result<(), ServeError> {
+        match (self.backend.is_empty(), role) {
+            (true, Some(role)) => Err(ServeError::InvalidCommands(format!(
+                "E_SERVE_COMMAND_ROLE_UNUSED --command-role {role} is given, but the manifest declares no backend command"
+            ))),
+            (false, None) => Err(ServeError::InvalidCommands(format!(
+                "E_SERVE_COMMAND_ROLE_MISSING the manifest declares backend commands {}; pass --command-role with the PostgreSQL role the application's backend connects as",
+                self.backend.join(",")
+            ))),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Milliseconds since `started` for the startup timing keys, clamped to `u64`
@@ -273,6 +301,9 @@ async fn serve_configured(
     command: ServeCommand,
     config: ValidatedServeConfig,
 ) -> Result<(), ServeError> {
+    config
+        .commands
+        .check_command_role(command.command_role.as_deref())?;
     let verifier =
         load_grant_verifier(&command.grant_audience, &command.grant_verification_key_env)?;
     let raw_database_url = env::var(&config.source.database_url_env)
@@ -347,6 +378,7 @@ async fn serve_configured(
         configured_generation: config.authorization_generation,
         config,
         verifier,
+        command_role: command.command_role.clone(),
         tenant_settings: tenant_settings(&command.tenants, command.recut.policy()),
         recut_policy: command.recut.policy(),
         max_active_plans: command.max_active_plans,
@@ -450,6 +482,13 @@ async fn serve_configured(
         "mutation_commands={}",
         contract.mutation_commands
     ));
+    if let Some(role) = &source.command_role {
+        print_line(format_args!(
+            "backend_commands={}",
+            config.commands.backend.join(",")
+        ));
+        print_line(format_args!("command_role={role}"));
+    }
     print_line(format_args!("artifact={}", contract.artifact));
     if let FirstGeneration::Serving(generation) = &first {
         print_line(format_args!(
@@ -500,6 +539,7 @@ struct ServeSource {
     /// fence is read against.
     configured_generation: u64,
     verifier: GrantVerifier,
+    command_role: Option<String>,
     tenant_settings: TenantSettings,
     recut_policy: RecutPolicy,
     max_active_plans: usize,
@@ -601,7 +641,8 @@ impl GenerationSource for ServeSource {
         // listener exists.
         let commands = compile_command_manifest(&prepared.registry, config)?;
         let defaulted: BTreeSet<QualifiedTable> = config
-            .crud_commands
+            .commands
+            .crud
             .iter()
             .filter(|command| !command.database_defaults.is_empty())
             .map(|command| QualifiedTable {
@@ -614,7 +655,7 @@ impl GenerationSource for ServeSource {
             let catalog =
                 run_blocking(move || inspect_local_column_defaults(&database_url, &defaulted))
                     .await?;
-            check_database_defaults(&config.crud_commands, &catalog)?;
+            check_database_defaults(&config.commands.crud, &catalog)?;
         }
         let mount = MutationMount::compile(&commands);
         let partitioned = config.partition_attribute.is_some();
@@ -706,19 +747,26 @@ impl GenerationSource for ServeSource {
         // through the same snapshot path startup just ran.
         let publisher = Arc::new(GenerationArtifactPublisher::new(builder));
         // The command registry registers only the advertised operations, and a
-        // manifest with no command needs no writer connection.
-        let mutation_support = if commands.is_empty() {
+        // manifest with no command needs no writer connection. A backend
+        // command needs one to read its receipts.
+        let mutation_support = if commands.is_empty() && self.command_role.is_none() {
             None
         } else {
             let mutation_database_url = self.database_url.clone();
             let mutation_prepared = prepared.clone();
+            let mutation_source = self.state.names.source_id.clone();
+            let command_role = self.command_role.clone();
             let registration = mount.registration.clone();
             match run_blocking(move || {
-                LocalMutationSupport::open_with_operations(
+                let support = LocalMutationSupport::open_with_operations(
                     &mutation_database_url,
                     &mutation_prepared,
                     &registration,
-                )
+                )?;
+                if let Some(role) = command_role {
+                    support.accept_backend_commands(&mutation_source, &mutation_prepared, &role)?;
+                }
+                Ok::<_, LocalMutationError>(support)
             })
             .await
             {
@@ -800,7 +848,7 @@ impl GenerationSource for ServeSource {
         };
         let routes = generation_routes(
             backend.clone(),
-            mutations,
+            mutations.filter(|_| !commands.is_empty()),
             backend.artifact_service(),
             runtime.health(),
             metrics,
@@ -1368,7 +1416,7 @@ fn validate_manifest(manifest: ServeManifest) -> Result<ValidatedServeConfig, Se
     }
     validate_partitions(partition_attribute.as_deref(), &manifest.collections)?;
     tables.sort();
-    let crud_commands = validate_commands(&manifest.commands, &manifest.collections)?;
+    let commands = validate_commands(&manifest.commands, &manifest.collections)?;
     Ok(ValidatedServeConfig {
         application_id: manifest.application.id,
         source,
@@ -1377,7 +1425,7 @@ fn validate_manifest(manifest: ServeManifest) -> Result<ValidatedServeConfig, Se
         authorization_generation: data_version,
         collections: manifest.collections,
         tables,
-        crud_commands,
+        commands,
     })
 }
 
@@ -1451,10 +1499,10 @@ fn validate_partitions(
 fn validate_commands(
     commands: &[CommandManifest],
     collections: &[CollectionManifest],
-) -> Result<Vec<ValidatedCrudCommand>, ServeError> {
+) -> Result<ValidatedCommands, ServeError> {
     let mut ids = BTreeSet::new();
     let mut written_collections = BTreeSet::new();
-    let mut crud_commands = Vec::new();
+    let mut validated = ValidatedCommands::default();
     for command in commands {
         match command {
             CommandManifest::Crud(CrudCommandManifest {
@@ -1560,7 +1608,7 @@ fn validate_commands(
                         )));
                     }
                 }
-                crud_commands.push(ValidatedCrudCommand {
+                validated.crud.push(ValidatedCrudCommand {
                     id: id.clone(),
                     collection: collection.clone(),
                     relation: target.relation.clone(),
@@ -1573,14 +1621,13 @@ fn validate_commands(
                     database_defaults: defaulted,
                 });
             }
-            CommandManifest::Backend { id } => {
-                return Err(ServeError::InvalidCommands(format!(
-                    "E_SERVE_COMMAND_INVALID command={id} backend commands are not supported; declare a crud command"
-                )));
+            CommandManifest::Backend(BackendCommandManifest { id }) => {
+                require_command_id(&mut ids, id)?;
+                validated.backend.push(id.clone());
             }
         }
     }
-    Ok(crud_commands)
+    Ok(validated)
 }
 
 fn require_command_id<'a>(ids: &mut BTreeSet<&'a str>, id: &'a str) -> Result<(), ServeError> {
@@ -1638,7 +1685,7 @@ fn compile_command_manifest(
     }
 
     let mut advertised = BTreeMap::new();
-    for command in &config.crud_commands {
+    for command in &config.commands.crud {
         let relation = QualifiedTable {
             schema: command.relation.schema.clone(),
             table: command.relation.table.clone(),
@@ -2990,12 +3037,12 @@ mod tests {
             expected
         );
         assert_eq!(advertised.len(), registry.tables().len());
-        assert_eq!(advertised.len(), config.crud_commands.len());
+        assert_eq!(advertised.len(), config.commands.crud.len());
         assert!(advertised
             .iter()
             .all(|command| command.command_name.starts_with("crud:")));
         // Every advertised operation, and no other, becomes a mounted one.
-        for (command, validated) in advertised.iter().zip(&config.crud_commands) {
+        for (command, validated) in advertised.iter().zip(&config.commands.crud) {
             assert_eq!(command.collection, validated.collection);
             assert_eq!(
                 command.operations,
@@ -3066,14 +3113,15 @@ mod tests {
         let manifest: ServeManifest =
             serde_json::from_str(SOURCE_WIDE_MANIFEST).expect("fixture manifest parses");
         let config = validate_manifest(manifest).expect("source-wide validates");
-        assert_eq!(config.crud_commands.len(), 2);
+        assert_eq!(config.commands.crud.len(), 2);
         let advertised = compile_command_manifest(&smoke_registry(), &config)
             .expect("every collection is advertised");
         assert_eq!(advertised.len(), 2);
         // `project_id` is a plain foreign key: the catalog counts it writable,
         // so the manifest has to name it.
         let tasks = config
-            .crud_commands
+            .commands
+            .crud
             .iter()
             .find(|command| command.collection == "tasks")
             .expect("the fixture advertises tasks");
@@ -3159,7 +3207,8 @@ mod tests {
             serde_json::from_str(SOURCE_WIDE_MANIFEST).expect("fixture manifest parses");
         let config = validate_manifest(manifest).expect("source-wide validates");
         let tasks = config
-            .crud_commands
+            .commands
+            .crud
             .iter()
             .find(|command| command.collection == "tasks")
             .expect("the fixture advertises tasks");
@@ -3197,7 +3246,8 @@ mod tests {
         // The subset direction is mounted, not refused: `projects` advertises
         // update alone against a catalog that admits all three.
         let projects = config
-            .crud_commands
+            .commands
+            .crud
             .iter()
             .find(|command| command.collection == "projects")
             .expect("the fixture advertises projects");
@@ -3844,31 +3894,45 @@ mod tests {
         );
     }
 
+    /// A backend command mounts nothing, and its role is asked for exactly when
+    /// one is declared.
     #[test]
-    fn a_backend_command_is_refused() {
-        let with_backend = SOURCE_WIDE_MANIFEST.replace(
-            r#""commands": ["#,
-            r#""commands": [
-    {
-      "id": "archive-tasks",
-      "kind": "backend",
-      "executor": "archive",
-      "source": "serve-smoke",
-      "scope": "all",
-      "collections": ["tasks"],
-      "inputVersion": 1
-    },"#,
-        );
-        assert_ne!(with_backend, SOURCE_WIDE_MANIFEST);
-        let manifest: ServeManifest =
-            serde_json::from_str(&with_backend).expect("a backend command parses");
-        let rendered = validate_manifest(manifest)
-            .err()
-            .expect("a backend command is refused")
-            .to_string();
+    fn a_backend_command_needs_the_role_that_executes_it() {
+        let declared = |command: &str| {
+            let manifest = SOURCE_WIDE_MANIFEST
+                .replace(r#""commands": ["#, &format!(r#""commands": [{command},"#));
+            assert_ne!(manifest, SOURCE_WIDE_MANIFEST);
+            serde_json::from_str::<ServeManifest>(&manifest)
+        };
+        let config =
+            validate_manifest(declared(r#"{ "id": "archive-tasks", "kind": "backend" }"#).unwrap())
+                .unwrap();
+        assert_eq!(config.commands.backend, ["archive-tasks"]);
         assert_eq!(
-            rendered,
-            "E_SERVE_COMMAND_INVALID command=archive-tasks backend commands are not supported; declare a crud command"
+            compile_command_manifest(&smoke_registry(), &config).unwrap(),
+            compile_command_manifest(&smoke_registry(), &source_wide_config()).unwrap()
+        );
+        config.commands.check_command_role(Some("app")).unwrap();
+        assert_eq!(
+            config.commands.check_command_role(None).unwrap_err().to_string(),
+            "E_SERVE_COMMAND_ROLE_MISSING the manifest declares backend commands archive-tasks; pass --command-role with the PostgreSQL role the application's backend connects as"
+        );
+        let without = source_wide_config();
+        without.commands.check_command_role(None).unwrap();
+        assert_eq!(
+            without.commands.check_command_role(Some("app")).unwrap_err().to_string(),
+            "E_SERVE_COMMAND_ROLE_UNUSED --command-role app is given, but the manifest declares no backend command"
+        );
+        for id in ["", "Archive", "crud:tasks", "edit-task"] {
+            let command = format!(r#"{{ "id": "{id}", "kind": "backend" }}"#);
+            assert!(
+                validate_manifest(declared(&command).unwrap()).is_err(),
+                "{id}"
+            );
+        }
+        assert!(
+            declared(r#"{ "id": "archive-tasks", "kind": "backend", "collection": "tasks" }"#)
+                .is_err()
         );
     }
 

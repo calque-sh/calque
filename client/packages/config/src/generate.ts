@@ -70,8 +70,9 @@ function crudFor(
   collection: CollectionDefinition,
 ): CrudCommandDefinition | undefined {
   return manifest.commands.find(
-    (command) => command.collection === collection.id,
-  );
+    (command) =>
+      command.kind === "crud" && command.collection === collection.id,
+  ) as CrudCommandDefinition | undefined;
 }
 
 /** Refuses two collections whose ids spell the same type names. */
@@ -173,9 +174,15 @@ function collectionDescriptor(
 export function generateBindings(manifest: CalqueManifest): GeneratedBindings {
   const { collections } = manifest;
   checkNames(collections);
+  const defaults = manifest.commands.some(
+    (command) => command.kind === "crud" && command.databaseDefaults,
+  );
+  const backendCommands = manifest.commands
+    .filter(({ kind }) => kind === "backend")
+    .map(({ id }) => id);
   const bindings = [
     HEADER,
-    `import type { CollectionShape${manifest.commands.some(({ databaseDefaults }) => databaseDefaults) ? ", WithDatabaseDefaults" : ""} } from "@calque/client";`,
+    `import type { CollectionShape${defaults ? ", WithDatabaseDefaults" : ""} } from "@calque/client";`,
     'import { createGeneratedClientSchema } from "@calque/client/generated";',
     "",
     ...collections.flatMap((collection) =>
@@ -190,6 +197,9 @@ export function generateBindings(manifest: CalqueManifest): GeneratedBindings {
     'declare module "@calque/client" {',
     "  interface Register {",
     "    collections: CalqueCollections;",
+    ...(backendCommands.length > 0
+      ? [`    commands: ${union(backendCommands)};`]
+      : []),
     "  }",
     "}",
     "",
@@ -199,6 +209,9 @@ export function generateBindings(manifest: CalqueManifest): GeneratedBindings {
       collectionDescriptor(collection, crudFor(manifest, collection)),
     ),
     "  ],",
+    ...(backendCommands.length > 0
+      ? [`  commands: ${list(backendCommands)},`]
+      : []),
     "});",
     "",
   ];

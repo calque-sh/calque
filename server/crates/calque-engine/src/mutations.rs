@@ -13,8 +13,8 @@
 use std::{future::Future, sync::Arc};
 
 use mutation_api::{
-    execute_batch, install_metadata, CommandCapability, CommandOperation, CommandRegistry,
-    MutationBatchError,
+    execute_batch, install_backend_commands, install_metadata, CommandCapability, CommandOperation,
+    CommandRegistry, MutationBatchError,
 };
 use mutation_crud::{
     crud_command_summaries_per_table, register_crud_commands_per_table, CrudCatalog,
@@ -23,6 +23,7 @@ use mutation_crud::{
 use mutation_http::{BearerToken, MutationHttpBackend, MutationHttpError};
 use postgres_connect::DropOffRuntime;
 use sync_protocol::mutation::{MutationBatchRequest, MutationBatchResponse};
+use sync_types::SourceId;
 use thiserror::Error;
 use tokio::sync::Mutex;
 
@@ -116,6 +117,20 @@ impl LocalMutationSupport {
             registry,
             capability,
         })
+    }
+
+    /// Lets `role` execute backend commands on this source, under the epoch
+    /// `prepared` serves. Called before any plan of that epoch is granted.
+    pub fn accept_backend_commands(
+        &self,
+        source_id: &SourceId,
+        prepared: &PreparedLocalSource,
+        role: &str,
+    ) -> Result<(), LocalMutationError> {
+        self.with_client(|client| {
+            install_backend_commands(client, source_id, prepared.activated.source_epoch(), role)
+        })?;
+        Ok(())
     }
 
     /// The capability naming exactly what this support registered.

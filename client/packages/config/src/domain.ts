@@ -150,7 +150,17 @@ export interface CrudCommandDefinition {
   readonly databaseDefaults?: readonly string[];
 }
 
-export type CommandDefinition = CrudCommandDefinition;
+/**
+ * A command the application's backend executes in its own transaction. The
+ * client calls it with `execute(id, input, options)`.
+ */
+export interface BackendCommandDefinition {
+  readonly id: string;
+  readonly kind: "backend";
+}
+
+export type CommandDefinition =
+  CrudCommandDefinition | BackendCommandDefinition;
 
 /** A `calque.config.json`, as `compileConfig` accepts it. */
 export interface CalqueConfigDefinition {
@@ -164,7 +174,7 @@ export interface CalqueConfigDefinition {
   readonly scopes: readonly ScopeDefinition[];
   /** The tables the client loads; at least one. */
   readonly collections: readonly CollectionDefinition[];
-  /** The write commands; a collection without one is read-only. */
+  /** The write commands; a collection without a crud one is read-only. */
   readonly commands: readonly CommandDefinition[];
 }
 
@@ -181,6 +191,6 @@ export interface CalqueManifest {
   readonly scopes: readonly ScopeDefinition[];
   /** Each collection's columns sorted by name. */
   readonly collections: readonly CollectionDefinition[];
-  /** Each command's lists sorted. */
+  /** Each crud command's lists sorted. */
   readonly commands: readonly CommandDefinition[];
 }

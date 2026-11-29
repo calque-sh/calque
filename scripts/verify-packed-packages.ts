@@ -228,6 +228,7 @@ writeFileSync(
   mintTenantOrder,
   verificationKeyEnvironment,
 } from "@calque/grant";
+import { type CommandAnswer, executeCommand } from "@calque/grant/commands";
 
 const { pem, privateKey } = generateSigningKey();
 const key = loadSigningKey(pem);
@@ -260,6 +261,21 @@ export const order: string = mintTenantOrder(
 export const environment: string = verificationKeyEnvironment("packed", privateKey);
 export const refused = GrantRefused;
 
+export const answer: Promise<CommandAnswer> = executeCommand<{ sql: string }>(
+  { mutationId: "packed" },
+  {
+    principal: "me",
+    transaction: (work) => work({ sql: "" }),
+    accept: async (transaction, request, principal) =>
+      [transaction.sql, request, principal].every(
+        (text) => typeof text === "string",
+      ),
+    commands: { "close-task": async () => undefined },
+  },
+);
+// @ts-expect-error The packed declarations need the authenticated principal.
+void executeCommand({}, { transaction: async () => {}, accept: async () => true, commands: {} });
+
 mintGrant(
   {
     keyId: "packed",
@@ -280,6 +296,7 @@ writeFileSync(
   join(app, "grant-check.mjs"),
   `import assert from "node:assert/strict";
 import { generateSigningKey, loadSigningKey, mintGrant } from "@calque/grant";
+import { CommandRejected, executeCommand } from "@calque/grant/commands";
 
 const { pem } = generateSigningKey();
 const now = Math.floor(Date.now() / 1000);
@@ -296,6 +313,28 @@ assert.match(mintGrant(claims, loadSigningKey(pem)), /^[A-Za-z0-9_-]+\\.[A-Za-z0
 assert.throws(
   () => mintGrant({ ...claims, expiresAtUnixSeconds: now + 901 }, loadSigningKey(pem)),
   { name: "GrantRefused" },
+);
+assert.deepEqual(
+  await executeCommand(
+    { mutationId: "packed", command: "close-task", input: {} },
+    {
+      principal: "me",
+      transaction: (work) => work(undefined),
+      accept: async () => true,
+      commands: {
+        "close-task": () => {
+          throw new CommandRejected("not_open", "closed");
+        },
+      },
+    },
+  ),
+  {
+    protocol: 1,
+    mutationId: "packed",
+    outcome: "rejected",
+    code: "not_open",
+    message: "closed",
+  },
 );
 `,
 );

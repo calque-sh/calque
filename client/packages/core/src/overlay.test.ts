@@ -282,6 +282,21 @@ describe("the pending plane", () => {
     expect(engine.rows("c", 2, 1)[0]?.[TITLE]).toBe("truth");
   });
 
+  test("a mutation that draws no row is pending until its echo or its refusal", () => {
+    const engine = engineOf(50);
+    engine.applyOptimistic({ mutationId: "echoed", actions: [] });
+    engine.applyOptimistic({ mutationId: "refused", actions: [] });
+    expect(engine.pendingMutationIds()).toEqual(["echoed", "refused"]);
+
+    engine.applyCanonical({
+      transactions: [{ operations: [], mutationIds: ["echoed"] }],
+    });
+    expect(engine.pendingMutationIds()).toEqual(["refused"]);
+    engine.dropMutation("refused");
+    expect(engine.pendingMutationIds()).toEqual([]);
+    expect(inspectOverlay(engine, "c").pending.patchedRows).toBe(0);
+  });
+
   test("a pending patch over a canonical tombstone is dropped from the fold", () => {
     const engine = engineOf(20);
     engine.applyOptimistic({

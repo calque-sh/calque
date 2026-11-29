@@ -1,5 +1,5 @@
 import type { GeneratedClientCollectionDescriptor } from "../generated-schema.js";
-import type { MutationStatus } from "../mutation.js";
+import type { MutationRow, MutationStatus } from "../mutation.js";
 
 export const CRUD_COMMAND_VERSION = 1;
 export const CRUD_COMMAND_PREFIX = "crud:";
@@ -14,8 +14,11 @@ export const MUTATION_RESEND_DELAY_MS = 250;
 /** The longest wait the client takes from a server's retry-later answer. */
 export const MAX_MUTATION_RETRY_AFTER_MS = 30_000;
 
-/** The row a mutation writes, as every status of it names the row. */
-export type MutationRow = Pick<MutationStatus, "collection" | "key">;
+/** What a mutation is, as every status of it says. */
+export type MutationTarget = Pick<
+  MutationStatus,
+  "mutationId" | "command" | "rows"
+>;
 
 /** `key` with only the key columns, and uuids as lowercase text like rows. */
 export function rowKey(
@@ -34,6 +37,17 @@ export function rowKey(
         : value;
   }
   return Object.freeze(row);
+}
+
+/** The target `status` is a status of. */
+export function mutationTarget({
+  mutationId,
+  command,
+  rows,
+}: MutationStatus): MutationTarget {
+  return command === undefined
+    ? { mutationId, rows }
+    : { mutationId, command, rows };
 }
 
 export function terminal(status: MutationStatus): boolean {

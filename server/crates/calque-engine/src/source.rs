@@ -465,6 +465,19 @@ fn destroy_local_source_unexplained(
             quote_identifier(&state.names.publication_name)
         ))?;
     }
+    // First, so that a backend command still open, whose receipt the deletion
+    // below could not see, is waited for.
+    if relation_exists(&mut transaction, "calque_commands.sources")? {
+        transaction
+            .execute(
+                "DELETE FROM calque_commands.sources WHERE source_id = $1",
+                &[&state.names.source_id.as_str()],
+            )
+            .map_err(|error| match error.code() {
+                Some(&SqlState::LOCK_NOT_AVAILABLE) => LocalSourceError::OpenBackendCommand,
+                _ => error.into(),
+            })?;
+    }
     for table in [
         "calque_control.canonical_log_plan_retention_lease",
         "calque_control.canonical_log_build_retention_lease",
@@ -2624,6 +2637,8 @@ pub enum LocalSourceError {
     SlotOwnershipMismatch,
     #[error("the local source is still owned by an active runtime; stop the calque process that serves it, wait for it to exit, then retry")]
     ActiveRuntime,
+    #[error("the application's backend has a transaction open that accepted a command of this source; wait for it to end, then rerun destroy")]
+    OpenBackendCommand,
     #[error("persistent CDC thread could not start: {0}")]
     ThreadStart(std::io::Error),
     #[error("persistent CDC thread panicked")]

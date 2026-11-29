@@ -22,7 +22,9 @@ describe("compileConfig", () => {
       "status",
       "title",
     ]);
-    expect(manifest.commands[0]?.operations).toEqual(["delete", "update"]);
+    expect(manifest.commands[0]).toMatchObject({
+      operations: ["delete", "update"],
+    });
     expect(Object.isFrozen(manifest)).toBe(true);
     expect(Object.isFrozen(manifest.collections[0]?.columns)).toBe(true);
   });
@@ -41,11 +43,15 @@ describe("compileConfig", () => {
       ...collection,
       columns: [...collection.columns].reverse(),
     }));
-    right.commands = [...right.commands].reverse().map((command) => ({
-      ...command,
-      operations: [...command.operations].reverse(),
-      writableColumns: [...command.writableColumns].reverse(),
-    }));
+    right.commands = [...right.commands].reverse().map((command) =>
+      command.kind === "crud"
+        ? {
+            ...command,
+            operations: [...command.operations].reverse(),
+            writableColumns: [...command.writableColumns].reverse(),
+          }
+        : command,
+    );
     expect(compileConfig(right)).toEqual(compileConfig(left));
   });
 
@@ -399,27 +405,30 @@ describe("compileConfig", () => {
     );
   });
 
-  test("refuses a backend command, which Calque does not execute", async () => {
+  test("takes a backend command by its id alone", async () => {
     const backend = clone(await load()) as unknown as {
       commands: Array<Record<string, unknown>>;
     };
-    backend.commands.push({
-      id: "resolve-issue",
-      kind: "backend",
-      executor: "application-backend",
-      source: "primary",
-      scope: "organization",
-      collections: ["issues"],
-      inputVersion: 1,
-    });
+    const [crud] = compileConfig(await load()).commands;
+    backend.commands.push({ id: "resolve-issue", kind: "backend" });
+    expect(
+      compileConfig(backend as unknown as CalqueConfigDefinition).commands,
+    ).toEqual([crud, { id: "resolve-issue", kind: "backend" }]);
+
+    Object.assign(backend.commands[1] ?? {}, { collections: ["issues"] });
     expect(() =>
       compileConfig(backend as unknown as CalqueConfigDefinition),
-    ).toThrow(
-      new ConfigError(
-        "$.commands[1].kind",
-        "backend commands are not supported; declare a crud command",
-      ),
-    );
+    ).toThrow(/commands\[1\]/u);
+  });
+
+  test("refuses a kind that is neither crud nor backend", async () => {
+    const other = clone(await load()) as unknown as {
+      commands: Array<Record<string, unknown>>;
+    };
+    other.commands[0] = { ...other.commands[0], kind: "rpc" };
+    expect(() =>
+      compileConfig(other as unknown as CalqueConfigDefinition),
+    ).toThrow(new ConfigError("$.commands[0].kind", "must be crud or backend"));
   });
 
   test("refuses a collection whose adapter is not direct-columnar", async () => {

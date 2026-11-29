@@ -1,6 +1,7 @@
 import { sealOptionalAbortSignal } from "../abort-signal.js";
 import type { GeneratedClientCollectionDescriptor } from "../generated-schema.js";
 import type { MutationAccepted } from "../mutation.js";
+import { captureRecord, requireEvery, requireRecord } from "./capture.js";
 import { placeholderOf } from "./database-default.js";
 import { cellReader, type FacadePort, type QueryRow } from "./port.js";
 import { createQueryBuilder } from "./query-builder.js";
@@ -18,48 +19,6 @@ function sliceBound(value: unknown, label: string, maximum: number): number {
       `${label} must be an integer from 0 through ${maximum}`,
     );
   return value as number;
-}
-
-function requireRecord(value: unknown, label: string): void {
-  if (typeof value !== "object" || value === null || Array.isArray(value))
-    throw new TypeError(`${label} must be an object`);
-}
-
-/**
- * Captures the own data properties of one application record whose keys are
- * all in `allowed`. Accessors never run and the prototype is never read, so
- * the session receives only what the caller wrote down.
- */
-function captureRecord(
-  value: unknown,
-  allowed: ReadonlySet<string>,
-  label: string,
-): Readonly<Record<string, unknown>> {
-  requireRecord(value, label);
-  const captured: Record<string, unknown> = Object.create(null) as Record<
-    string,
-    unknown
-  >;
-  for (const key of Reflect.ownKeys(value as object)) {
-    if (typeof key !== "string" || !allowed.has(key))
-      throw new TypeError(`${label} names a column that is not writable`);
-    const descriptor = Object.getOwnPropertyDescriptor(value, key);
-    if (!descriptor || !("value" in descriptor))
-      throw new TypeError(`${label} columns must be plain data properties`);
-    captured[key] = descriptor.value;
-  }
-  return Object.freeze(captured);
-}
-
-/** Refuses a call that leaves out any column in `required`. */
-function requireEvery(
-  captured: Readonly<Record<string, unknown>>,
-  required: readonly string[],
-  label: string,
-): void {
-  for (const column of required)
-    if (!Object.hasOwn(captured, column))
-      throw new TypeError(`${label} must carry ${column}`);
 }
 
 /** Refuses `databaseDefault` for any column but those in `allowed`. */

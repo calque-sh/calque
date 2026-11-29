@@ -5,6 +5,13 @@
 //! transactionally durable idempotency receipts, and the logical marker that
 //! lets canonical CDC acknowledge an optimistic mutation.
 
+mod backend_commands;
+
+pub use backend_commands::{
+    install_backend_commands, MAX_BACKEND_COMMAND_REQUEST_BYTES, MUTATION_MISMATCH_SQLSTATE,
+    SECOND_MUTATION_SQLSTATE, SOURCE_MOVED_SQLSTATE,
+};
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -556,6 +563,8 @@ pub enum MutationBatchError {
     DuplicateCommandRegistration,
     #[error("PostgreSQL metadata installation failed: {0}")]
     MetadataInstall(#[source] postgres::Error),
+    #[error("the role {0:?}, which executes backend commands, does not exist")]
+    CommandRoleMissing(String),
     #[error("PostgreSQL mutation acknowledgement resolution failed: {0}")]
     AcknowledgementResolution(#[source] postgres::Error),
     #[error("PostgreSQL canonical mutation receipt update failed: {0}")]

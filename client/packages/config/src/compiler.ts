@@ -448,12 +448,11 @@ function command(
       ...(databaseDefaults.length > 0 ? { databaseDefaults } : {}),
     } satisfies CrudCommandDefinition;
   }
-  if (kind === "backend")
-    throw new ConfigError(
-      `${path}.kind`,
-      "backend commands are not supported; declare a crud command",
-    );
-  throw new ConfigError(`${path}.kind`, "must be crud");
+  if (kind === "backend") {
+    exact(item, ["id", "kind"], path);
+    return { id: id(item.id, `${path}.id`), kind };
+  }
+  throw new ConfigError(`${path}.kind`, "must be crud or backend");
 }
 
 function deepFreeze<T>(value: T): Readonly<T> {
@@ -555,14 +554,15 @@ export function compileConfig(
     "$.commands",
   );
   const writer = new Map<string, string>();
-  for (const { id: commandId, collection } of commands) {
-    const other = writer.get(collection);
+  for (const entry of commands) {
+    if (entry.kind !== "crud") continue;
+    const other = writer.get(entry.collection);
     if (other !== undefined)
       throw new ConfigError(
         "$.commands",
-        `commands ${other} and ${commandId} both write collection ${collection}; a collection takes one crud command`,
+        `commands ${other} and ${entry.id} both write collection ${entry.collection}; a collection takes one crud command`,
       );
-    writer.set(collection, commandId);
+    writer.set(entry.collection, entry.id);
   }
   const manifest: CalqueManifest = {
     schemaVersion: "calque.config.v1",

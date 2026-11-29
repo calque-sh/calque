@@ -559,6 +559,8 @@ describe("SyncClient construction sealing", () => {
       { auth: "not-a-function" },
       { worker: "not-a-function" },
       { fetch: "not-a-function" },
+      { commandExecutor: "not-a-function" },
+      { commandExecutor: null },
       { memoryBudgetBytes: "1073741824" },
       { memoryBudgetBytes: 0 },
       { memoryBudgetBytes: Number.MAX_SAFE_INTEGER + 1 },
@@ -680,6 +682,29 @@ describe("SyncClient construction sealing", () => {
       }),
     ).toThrow("client heap reserve");
     expect(collectionDescriptorReads).toBe(readsAfterGeneration);
+  });
+});
+
+describe("generated command names", () => {
+  const { commands: limit } = CLIENT_CONSTRUCTION_LIMITS;
+  const names = Array.from({ length: limit }, (_, index) => `command.${index}`);
+
+  it("seals the names into the frozen descriptor, up to their limit", () => {
+    const sealed = seal({ collections: [], commands: names });
+    expect(sealed.commands).toEqual(names);
+    expect(Object.isFrozen(sealed.commands)).toBe(true);
+    expect(seal({ collections: [] })).not.toHaveProperty("commands");
+  });
+
+  it("rejects a repeated, empty, malformed or one-over name list", () => {
+    for (const commands of [
+      "issue.close",
+      ["issue.close", "issue.close"],
+      [""],
+      [1],
+      [...names, "one_over"],
+    ])
+      expect(() => seal({ collections: [], commands })).toThrow(TypeError);
   });
 });
 

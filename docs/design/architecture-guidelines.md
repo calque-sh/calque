@@ -44,8 +44,6 @@ The rest of this document is the target. These parts of it are not built:
   `CAPACITY_EXCEEDED`, and nothing is evicted (`#mount` in `session.ts`).
 - The active/standby swap: a rebuild closes the old engine before the new one
   opens, so INV-VIS-008 is not met (`#restart` in `session.ts`).
-- Backend commands and the `CommandExecutor` contract: the compiler refuses a
-  backend command (`command` in `compiler.ts`).
 - HTTP Range, artifact caching and a long-lived change stream: the artifact
   route answers `200` with `private, no-store` (`serve_artifact` in
   `server/crates/calque-engine/src/artifacts.rs`), and the change stream holds
@@ -156,7 +154,7 @@ Visibility-projection changes are canonical CDC input. Gaining visibility includ
 - **INV-MUT-004 — Idempotency:** every mutation has a stable identifier; lost responses and retries cannot apply a command twice.
 - **INV-MUT-005 — Server order:** alpha conflict resolution is last-write-wins by PostgreSQL commit order, never device clock. Custom conflict resolution is a future extension.
 
-Generic row CRUD may execute through Calque only when an explicit signed command grant permits it. Business commands execute in the application backend through a pluggable `CommandExecutor` contract. The SDK carries principal context, mutation ID, transaction boundaries and idempotency. A worker executor may implement the same contract later.
+Generic row CRUD may execute through Calque only when an explicit signed command grant permits it. Business commands execute in the application backend through a pluggable `CommandExecutor` contract: the client hands the application its command and mutation ID, and the backend's transaction accepts that ID through `calque_commands.accept` with the principal it authenticated, which leaves the receipt and the marker a CRUD command leaves. A worker executor may implement the same contract later.
 
 Transient disconnects leave writes enabled and queued in memory. A durable offline outbox and long-lived divergent operation are not alpha requirements.
 

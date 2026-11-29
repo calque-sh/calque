@@ -11,6 +11,11 @@ format it implements.
 npm install @calque/grant
 ```
 
+`@calque/grant/commands` is the other thing a backend does for Calque:
+`executeCommand` runs a command a page sent in your own transaction, over any
+PostgreSQL driver
+([Backend commands](https://github.com/calque-sh/calque/blob/main/docs/backend-commands.md)).
+
 It is for a server. The signing key never reaches a browser, so nothing here
 runs in one.
 

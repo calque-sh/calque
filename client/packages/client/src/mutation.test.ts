@@ -91,8 +91,7 @@ describe("public mutation snapshots", () => {
     });
     const status = freezeMutationStatus({
       mutationId: result.mutationId,
-      collection: "issues",
-      key: { id: "issue-1" },
+      rows: [{ collection: "issues", key: { id: "issue-1" } }],
       state: "conflict",
       result,
     });
@@ -128,28 +127,28 @@ describe("public mutation snapshots", () => {
       "MUTATION_AMBIGUOUS",
       "ambiguous",
     );
-    const row = { collection: "issues", key: { id: "issue-1" } };
+    const rows = [{ collection: "issues", key: { id: "issue-1" } }];
     const statuses: MutationStatus[] = [
       {
         mutationId: result.mutationId,
-        ...row,
+        rows,
         state: "submitting",
       },
       {
         mutationId: result.mutationId,
-        ...row,
+        rows,
         state: "awaiting_canonical_echo",
         result,
       },
       {
         mutationId: result.mutationId,
-        ...row,
+        rows,
         state: "canonical",
         result: canonicalResult,
       },
       {
         mutationId: result.mutationId,
-        ...row,
+        rows,
         state: "retryable",
         result: freezeMutationResult({
           ...result,
@@ -159,7 +158,7 @@ describe("public mutation snapshots", () => {
       },
       {
         mutationId: result.mutationId,
-        ...row,
+        rows,
         state: "ambiguous",
         error,
       },
@@ -169,29 +168,28 @@ describe("public mutation snapshots", () => {
       const frozen = freezeMutationStatus(candidate);
       expect(frozen).toBe(candidate);
       expect(Object.isFrozen(frozen)).toBe(true);
+      expect(Object.isFrozen(frozen.rows)).toBe(true);
+      expect(Object.isFrozen(frozen.rows[0])).toBe(true);
       if ("result" in frozen && frozen.result) {
         expect(Object.isFrozen(frozen.result)).toBe(true);
       }
       if (frozen.state === "ambiguous") expect(frozen.error).toBe(error);
     }
     expect(Object.keys(statuses[0] ?? {}).sort()).toEqual([
-      "collection",
-      "key",
       "mutationId",
+      "rows",
       "state",
     ]);
     expect(Object.keys(statuses[1] ?? {}).sort()).toEqual([
-      "collection",
-      "key",
       "mutationId",
       "result",
+      "rows",
       "state",
     ]);
     expect(Object.keys(statuses[4] ?? {}).sort()).toEqual([
-      "collection",
       "error",
-      "key",
       "mutationId",
+      "rows",
       "state",
     ]);
     expect(error).toBeInstanceOf(Error);

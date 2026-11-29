@@ -192,8 +192,7 @@ const rejectedResult: Extract<MutationResult, { state: "rejected" }> = {
 };
 const invalidCanonicalStatus: MutationStatus = {
   mutationId: rejectedResult.mutationId,
-  collection: "tasks",
-  key: { id: 1n },
+  rows: [{ collection: "tasks", key: { id: 1n } }],
   state: "canonical",
   // @ts-expect-error canonical status can retain only awaiting or already-canonical results.
   result: rejectedResult,

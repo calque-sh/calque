@@ -32,7 +32,14 @@ import { isAbortSignalAborted } from "../abort-signal.js";
 import type { SealedSyncClientOptions } from "../client-options.js";
 import type { SyncPublication, SyncStatus } from "../client.js";
 import { SyncError } from "../error.js";
+import {
+  commandInputJson,
+  commandRequestJson,
+  sealOptimistic,
+  submitCommand,
+} from "../command.js";
 import { createCollectionFacades } from "../facade/collection.js";
+import { recordDraft } from "../facade/draft.js";
 import {
   type CellReaders,
   type FacadePort,
@@ -52,6 +59,7 @@ import {
   MutationSubmissionError,
   type MutationAccepted,
   type MutationResult,
+  type MutationRow,
   type MutationStatus,
 } from "../mutation.js";
 import { assertMutationId } from "../mutation-id.js";
@@ -78,7 +86,6 @@ import {
   artifactTransportProfile,
   DIRECT_COLUMNAR_ARTIFACT_MEDIA_TYPE,
   fetchArtifact,
-  mutationOutcomeIsDefinitive,
   mutationOutcomeResult,
   readBootstrapPlan,
   requestBootstrapPlan,
@@ -109,9 +116,10 @@ import {
   MAX_MUTATION_RETRY_AFTER_MS,
   MAX_RESUBMITTABLE_MUTATIONS,
   MAX_RETAINED_MUTATION_STATUSES,
+  mutationTarget,
   rowKey,
   terminal,
-  type MutationRow,
+  type MutationTarget,
 } from "./mutation-tracking.js";
 import {
   bindColumnarPlan,
@@ -162,12 +170,18 @@ type PublicationListener = (publication: SyncPublication) => void;
  * Every public call reads the mount of the current epoch, so a `reset()` or
  * `close()` in flight drops an older result rather than delivering it late.
  */
-/** One submission of a mutation's envelope, under the credentials it goes with. */
-interface MutationAttempt {
+/** One submission of a mutation. */
+interface MutationAttempt extends ResubmittableMutation {
+  /** Sends it and reads the answer. */
+  readonly send: () => Promise<MutationResult>;
+}
+
+/** What the client keeps of an undecided mutation, to send it again. */
+interface ResubmittableMutation {
   readonly activation: Activation;
-  readonly row: MutationRow;
-  readonly request: mutation.MutationBatchRequest;
-  readonly bearerToken: string;
+  readonly target: MutationTarget;
+  /** Fetches what the next submission needs afresh. */
+  readonly prepare: () => Promise<MutationAttempt["send"]>;
 }
 
 export class ColumnarSession {
@@ -237,18 +251,8 @@ export class ColumnarSession {
   readonly #everyMutationListeners = new Set<
     (status: MutationStatus) => void
   >();
-  /**
-   * The envelopes of mutations whose response never arrived, by identifier,
-   * which `retryMutation` resends verbatim.
-   */
-  readonly #resubmittable = new Map<
-    string,
-    {
-      readonly activation: Activation;
-      readonly row: MutationRow;
-      readonly request: mutation.MutationBatchRequest;
-    }
-  >();
+  /** The mutations whose response never arrived, by identifier. */
+  readonly #resubmittable = new Map<string, ResubmittableMutation>();
   readonly db: Readonly<Record<string, object>>;
   /**
    * Aborted when the session moves to another epoch, which ends the load the
@@ -398,12 +402,10 @@ export class ColumnarSession {
   }
 
   /**
-   * The envelope of an undecided mutation, ready to resend under its original
-   * id so a server that committed it answers from its receipt instead of
-   * executing it again. The batch carries the scope token of the plan in
-   * force, which a renewal may have replaced since, and fresh credentials. A
-   * mutation the echo already confirmed returns that result instead. With
-   * `automatic`, an envelope the client no longer holds is ambiguous rather
+   * An undecided mutation, ready to resend under its original id so a server
+   * that committed it answers from its receipt instead of executing it again.
+   * A mutation the echo already confirmed returns that result instead. With
+   * `automatic`, a mutation the client no longer holds is ambiguous rather
    * than rejected: the attempt before it may have committed.
    */
   async #prepareResend(
@@ -437,7 +439,7 @@ export class ColumnarSession {
         `mutation ${mutationId} was submitted before the current activation`,
         { recovery: "none" },
       );
-    const auth = sealAuthSnapshot(await this.#options.auth());
+    const send = await resubmittable.prepare();
     // Recovery `none`: the teardown that replaced the mount cleared the
     // envelope, so a second retry would answer MUTATION_REJECTED.
     if (this.#activation !== activation) throw cancelled("mutation", "none");
@@ -446,20 +448,8 @@ export class ColumnarSession {
     // an echo that has already been applied, and nothing would move it again.
     const confirmed = this.#mutations.get(mutationId);
     if (confirmed?.state === "canonical") return { accepted: confirmed.result };
-    this.#setMutationStatus({
-      mutationId,
-      ...resubmittable.row,
-      state: "submitting",
-    });
-    return {
-      activation,
-      row: resubmittable.row,
-      request: {
-        ...resubmittable.request,
-        authorizationScopeToken: encoder.encode(activation.grant.scopeToken),
-      },
-      bearerToken: auth.bearerToken,
-    };
+    this.#setMutationStatus({ ...resubmittable.target, state: "submitting" });
+    return { ...resubmittable, send };
   }
 
   async refresh(signal?: AbortSignal): Promise<void> {
@@ -688,11 +678,7 @@ export class ColumnarSession {
     ).rows;
   }
 
-  /**
-   * Applies one facade mutation to the overlay, nudges the change stream so
-   * the poll in flight restarts carrying the new pending id, then submits it.
-   * Only the canonical echo confirms it.
-   */
+  /** Writes one row through Calque. */
   async mutateCollection(
     collection: string,
     operation: GeneratedClientCrudOperation,
@@ -717,8 +703,6 @@ export class ColumnarSession {
       key,
       values,
     });
-    const auth = sealAuthSnapshot(await this.#options.auth());
-    if (this.#activation !== activation) throw cancelled("mutation");
     const baseCursor = activation.state.cursor;
     if (!baseCursor)
       throw new SyncError(
@@ -729,28 +713,10 @@ export class ColumnarSession {
       );
     const mutationId = crypto.randomUUID();
     const createdAtUnixMicros = BigInt(Date.now()) * 1_000n;
-    let applied: { readonly state: ColumnarMountState };
-    try {
-      applied = await activation.engine.mutate(mutationId, [
-        encoded.optimisticBytes,
-      ]);
-    } catch (error) {
-      if (this.#activation !== activation) throw cancelled("mutation");
-      throw optimismRefused(error);
-    }
-    if (this.#activation !== activation) throw cancelled("mutation");
-    activation.state = applied.state;
-    this.#unshown.add(mutationId);
-    const row = { collection, key: rowKey(table.descriptor, key) };
-    this.#setMutationStatus({ mutationId, ...row, state: "submitting" });
-    this.#rerun(activation, false);
-    activation.live?.nudge();
-
     const request = create(mutation.MutationBatchRequestSchema, {
       protocolVersion: 1,
       clientInstanceId: this.#clientInstanceId,
       deviceId: this.#deviceId,
-      authorizationScopeToken: encoder.encode(activation.grant.scopeToken),
       mutations: [
         create(mutation.MutationEnvelopeSchema, {
           mutationId,
@@ -772,14 +738,136 @@ export class ColumnarSession {
         }),
       ],
     });
+    return this.#mutate(
+      {
+        activation,
+        target: {
+          mutationId,
+          rows: [{ collection, key: rowKey(table.descriptor, key) }],
+        },
+        // Fresh credentials, and the scope token of the plan in force, which
+        // a renewal may have replaced since the attempt before.
+        prepare: async () => {
+          const { bearerToken } = sealAuthSnapshot(await this.#options.auth());
+          return async () =>
+            mutationOutcomeResult(
+              await submitMutationBatch({
+                fetch: this.#options.fetch,
+                endpoint: this.#options.endpointUrl,
+                bearerToken,
+                request: {
+                  ...request,
+                  authorizationScopeToken: encoder.encode(
+                    activation.grant.scopeToken,
+                  ),
+                },
+              }),
+            );
+        },
+      },
+      [encoded.optimisticBytes],
+    );
+  }
+
+  /** Has the application's backend execute one command. */
+  async execute(
+    command: string,
+    input: unknown,
+    options: unknown,
+  ): Promise<MutationAccepted> {
+    if (!this.#options.schema.commands?.includes(command))
+      throw new TypeError(
+        `${command} is not a backend command the generated schema names`,
+      );
+    const executor = this.#options.commandExecutor;
+    if (!executor)
+      throw new TypeError(
+        "execute needs the commandExecutor option of createSyncClient",
+      );
+    const optimistic = sealOptimistic(options);
+    const draft = optimistic ? recordDraft(this.#collections, optimistic) : [];
+    const inputJson = commandInputJson(input);
+    const activation = await this.#ready(undefined);
+    const rows: MutationRow[] = [];
+    const operations = draft.map(({ collection, operation, key, values }) => {
+      const table = activation.tables.get(collection);
+      if (!table)
+        throw new SyncError(
+          "MUTATION_REJECTED",
+          "mutation",
+          "none",
+          `${command} writes ${collection}, which is not served by this session`,
+        );
+      const { descriptor, schema, binding } = table;
+      rows.push({ collection, key: rowKey(descriptor, key) });
+      return encodeCrudOperation({
+        descriptor,
+        schema,
+        binding,
+        operation,
+        key,
+        values,
+      }).optimisticBytes;
+    });
+    const mutationId = crypto.randomUUID();
+    const { source, scopeHash } = activation.plan;
+    const requestJson = commandRequestJson(inputJson, {
+      protocol: 1,
+      mutationId,
+      command,
+      sourceEpoch: source.sourceEpoch,
+      authorizationGeneration: source.authorizationGeneration,
+      policyHash: source.authorizationPolicyHash,
+      scopeHash,
+      deviceId: this.#deviceId,
+      clientInstanceId: this.#clientInstanceId,
+    });
+    const send = (): Promise<MutationResult> =>
+      submitCommand({
+        executor,
+        requestJson,
+        mutationId,
+        retryAfterMs: this.#options.mutationResends.delayMs,
+      });
+    return this.#mutate(
+      {
+        activation,
+        target: { mutationId, command, rows },
+        prepare: () => Promise.resolve(send),
+      },
+      operations,
+    );
+  }
+
+  /**
+   * Applies one mutation to the overlay, nudges the change stream so the poll
+   * in flight restarts carrying the new pending id, then submits it. Only the
+   * canonical echo confirms it.
+   */
+  async #mutate(
+    written: ResubmittableMutation,
+    operations: readonly Uint8Array[],
+  ): Promise<MutationAccepted> {
+    const { activation, target } = written;
+    const { mutationId } = target;
+    const send = await written.prepare();
+    if (this.#activation !== activation) throw cancelled("mutation");
+    let applied: { readonly state: ColumnarMountState };
+    try {
+      applied = await activation.engine.mutate(mutationId, operations);
+    } catch (error) {
+      if (this.#activation !== activation) throw cancelled("mutation");
+      throw optimismRefused(error);
+    }
+    if (this.#activation !== activation) throw cancelled("mutation");
+    activation.state = applied.state;
+    if (operations.length > 0) this.#unshown.add(mutationId);
+    this.#setMutationStatus({ ...target, state: "submitting" });
+    this.#rerun(activation, false);
+    activation.live?.nudge();
     return this.#track(
       mutationId,
-      this.#submitUntilDecided(mutationId, {
-        activation,
-        row,
-        request,
-        bearerToken: auth.bearerToken,
-      }),
+      this.#submitUntilDecided(mutationId, { ...written, send }),
     );
   }
 
@@ -840,13 +928,7 @@ export class ColumnarSession {
   ): Promise<MutationAccepted | number> {
     let result: MutationResult;
     try {
-      result = await this.#submitMutation(
-        attempt.activation,
-        mutationId,
-        attempt.row,
-        attempt.request,
-        attempt.bearerToken,
-      );
+      result = await this.#submitMutation(attempt);
     } catch (error) {
       if (
         lostResponseWaitMs !== undefined &&
@@ -866,6 +948,9 @@ export class ColumnarSession {
           mutationId,
           "MUTATION_REJECTED",
           result.message,
+          result.rejectionCode === undefined
+            ? undefined
+            : { rejectionCode: result.rejectionCode },
         );
       case "conflict":
         throw new MutationSubmissionError(
@@ -927,29 +1012,15 @@ export class ColumnarSession {
   }
 
   /**
-   * POSTs one mutation envelope and reconciles the answer, for the first
-   * submission and for every resend alike.
+   * Sends one mutation and reconciles the answer, for the first submission
+   * and for every resend alike.
    */
-  async #submitMutation(
-    activation: Activation,
-    mutationId: string,
-    row: MutationRow,
-    request: mutation.MutationBatchRequest,
-    bearerToken: string,
-  ): Promise<MutationResult> {
-    let outcome: mutation.MutationOutcome;
+  async #submitMutation(attempt: MutationAttempt): Promise<MutationResult> {
+    const { activation, target } = attempt;
+    const { mutationId } = target;
     let result: MutationResult;
     try {
-      outcome = await submitMutationBatch({
-        fetch: this.#options.fetch,
-        endpoint: this.#options.endpointUrl,
-        bearerToken,
-        request,
-      });
-      // Mapped inside the try: an outcome the mapping cannot read is a
-      // response the client could not read, so it takes the ambiguous branch
-      // below, which keeps the envelope for `retryMutation`.
-      result = mutationOutcomeResult(outcome);
+      result = await attempt.send();
     } catch (error) {
       const failure =
         error instanceof MutationSubmissionError
@@ -965,8 +1036,7 @@ export class ColumnarSession {
         this.#resubmittable.delete(mutationId);
         await this.#dropMutation(activation, mutationId);
         this.#setMutationStatus({
-          mutationId,
-          ...row,
+          ...target,
           state: "rejected",
           result: freezeMutationResult({
             mutationId,
@@ -987,12 +1057,12 @@ export class ColumnarSession {
           );
       } else {
         // Ambiguous, or the credentials failed: the delta stays so an echo
-        // can still confirm it, and the envelope stays for a resend under the
-        // same id.
-        this.#retain(activation, mutationId, row, request);
+        // can still confirm it, and the mutation stays for a resend under the
+        // same id, unless no resend can decide it.
+        if (failure.recovery === "none") this.#resubmittable.delete(mutationId);
+        else this.#retain(attempt);
         this.#setMutationStatus({
-          mutationId,
-          ...row,
+          ...target,
           state: "ambiguous",
           error: failure,
         });
@@ -1016,52 +1086,31 @@ export class ColumnarSession {
       // canonical.
       if (this.#mutations.get(mutationId)?.state === "submitting")
         this.#setMutationStatus({
-          mutationId,
-          ...row,
+          ...target,
           state: "awaiting_canonical_echo",
-          result,
-        });
-    } else if (mutationOutcomeIsDefinitive(outcome.code)) {
-      await this.#dropMutation(activation, mutationId);
-      if (result.state === "conflict")
-        this.#setMutationStatus({
-          mutationId,
-          ...row,
-          state: "conflict",
-          result,
-        });
-      else if (result.state === "rejected")
-        this.#setMutationStatus({
-          mutationId,
-          ...row,
-          state: "rejected",
           result,
         });
     } else if (result.state === "retryable") {
       // A first submission answered RETRYABLE_FAILURE never passed the
       // ambiguous branch, which retains the others.
-      this.#retain(activation, mutationId, row, request);
-      this.#setMutationStatus({
-        mutationId,
-        ...row,
-        state: "retryable",
-        result,
-      });
+      this.#retain(attempt);
+      this.#setMutationStatus({ ...target, state: "retryable", result });
+    } else {
+      await this.#dropMutation(activation, mutationId);
+      if (result.state === "conflict")
+        this.#setMutationStatus({ ...target, state: "conflict", result });
+      else this.#setMutationStatus({ ...target, state: "rejected", result });
     }
     return result;
   }
 
   /**
-   * Retains one envelope for a later `retryMutation`, dropping the oldest past
-   * the bound. A dropped envelope costs the retry, not correctness: the echo
-   * still confirms a mutation that committed.
+   * Retains one mutation for a later `retryMutation`, dropping the oldest past
+   * the bound. A dropped one costs the retry, not correctness: the echo still
+   * confirms a mutation that committed.
    */
-  #retain(
-    activation: Activation,
-    mutationId: string,
-    row: MutationRow,
-    request: mutation.MutationBatchRequest,
-  ): void {
+  #retain({ activation, target, prepare }: ResubmittableMutation): void {
+    const { mutationId } = target;
     if (
       !this.#resubmittable.has(mutationId) &&
       this.#resubmittable.size >= MAX_RESUBMITTABLE_MUTATIONS
@@ -1069,7 +1118,7 @@ export class ColumnarSession {
       const oldest = this.#resubmittable.keys().next();
       if (!oldest.done) this.#resubmittable.delete(oldest.value);
     }
-    this.#resubmittable.set(mutationId, { activation, row, request });
+    this.#resubmittable.set(mutationId, { activation, target, prepare });
   }
 
   async #dropMutation(
@@ -1129,9 +1178,7 @@ export class ColumnarSession {
             message: "mutation was observed in the canonical change stream",
           });
     this.#setMutationStatus({
-      mutationId,
-      collection: status.collection,
-      key: status.key,
+      ...mutationTarget(status),
       state: "canonical",
       result,
     });
@@ -1151,9 +1198,7 @@ export class ColumnarSession {
     for (const [mutationId, status] of this.#mutations) {
       if (terminal(status)) continue;
       this.#setMutationStatus({
-        mutationId,
-        collection: status.collection,
-        key: status.key,
+        ...mutationTarget(status),
         state: "ambiguous",
         // Recovery `none`: the envelope went with the map cleared above, so
         // `retryMutation` would answer MUTATION_REJECTED.

@@ -7,7 +7,7 @@
     "./bootstrap-render",
     "./vite"
   ],
-  "reachableDeclarationGraphSha256": "526658962eb7735d5dcbd7e193a6c7c94c2740562899db635bf07b17dae21405",
+  "reachableDeclarationGraphSha256": "3ee0702aa9b9d8ddbbcdb45fc14b0aa772da23b53b071f1f0aec3d78aad04b11",
   "rootValues": [
     "MutationSubmissionError",
     "SyncError",
@@ -28,11 +28,17 @@
   ],
   "rootTypes": [
     "ClientSchema",
+    "CollectionDraft",
+    "CollectionDrafts",
     "CollectionFacade",
     "CollectionFacades",
     "CollectionShape",
     "CollectionShapes",
+    "CommandAnswer",
+    "CommandExecutor",
+    "CommandRequest",
     "DatabaseDefault",
+    "ExecuteOptions",
     "GrantVerificationKey",
     "GroupedQueryBuilder",
     "JoinSource",
@@ -42,6 +48,7 @@
     "MutationAccepted",
     "MutationConflict",
     "MutationResult",
+    "MutationRow",
     "MutationState",
     "MutationStatus",
     "MutationSubmissionErrorCode",
@@ -59,6 +66,7 @@
     "QueryWindowOptions",
     "Register",
     "RegisteredCollections",
+    "RegisteredCommands",
     "SyncAuth",
     "SyncClient",
     "SyncClientCollections",
@@ -74,6 +82,7 @@
     "clearStoredRows",
     "close",
     "db",
+    "execute",
     "mutationStatus",
     "refresh",
     "reset",
@@ -88,6 +97,7 @@
   "syncClientReadonlyFunctionMembers": [
     "clearStoredRows",
     "close",
+    "execute",
     "mutationStatus",
     "refresh",
     "reset",
@@ -99,6 +109,7 @@
   ],
   "syncClientOptions": [
     "auth",
+    "commandExecutor",
     "deviceId",
     "endpoint",
     "fetch",
@@ -131,8 +142,8 @@
       "optional": []
     },
     "rejected": {
-      "members": ["message", "mutationId", "state"],
-      "optional": []
+      "members": ["message", "mutationId", "rejectionCode", "state"],
+      "optional": ["rejectionCode"]
     },
     "retryable": {
       "members": ["message", "mutationId", "retryAfterMs", "state"],
@@ -141,40 +152,45 @@
   },
   "mutationStatusVariants": {
     "ambiguous": {
-      "members": ["collection", "error", "key", "mutationId", "state"],
-      "optional": []
+      "members": ["command", "error", "mutationId", "rows", "state"],
+      "optional": ["command"]
     },
     "awaiting_canonical_echo": {
-      "members": ["collection", "key", "mutationId", "result", "state"],
-      "optional": [],
+      "members": ["command", "mutationId", "result", "rows", "state"],
+      "optional": ["command"],
       "resultStates": ["already_canonical", "awaiting_canonical_echo"]
     },
     "canonical": {
-      "members": ["collection", "key", "mutationId", "result", "state"],
-      "optional": [],
+      "members": ["command", "mutationId", "result", "rows", "state"],
+      "optional": ["command"],
       "resultStates": ["already_canonical", "awaiting_canonical_echo"]
     },
     "conflict": {
-      "members": ["collection", "key", "mutationId", "result", "state"],
-      "optional": [],
+      "members": ["command", "mutationId", "result", "rows", "state"],
+      "optional": ["command"],
       "resultStates": ["conflict"]
     },
     "rejected": {
-      "members": ["collection", "key", "mutationId", "result", "state"],
-      "optional": [],
+      "members": ["command", "mutationId", "result", "rows", "state"],
+      "optional": ["command"],
       "resultStates": ["rejected"]
     },
     "retryable": {
-      "members": ["collection", "key", "mutationId", "result", "state"],
-      "optional": [],
+      "members": ["command", "mutationId", "result", "rows", "state"],
+      "optional": ["command"],
       "resultStates": ["retryable"]
     },
     "submitting": {
-      "members": ["collection", "key", "mutationId", "state"],
-      "optional": []
+      "members": ["command", "mutationId", "rows", "state"],
+      "optional": ["command"]
     }
   },
-  "mutationSubmissionErrorMembers": ["code", "mutationId", "conflict"],
+  "mutationSubmissionErrorMembers": [
+    "code",
+    "mutationId",
+    "conflict",
+    "rejectionCode"
+  ],
   "mutationSubmissionErrorCodes": [
     "AUTH_FAILED",
     "MUTATION_AMBIGUOUS",

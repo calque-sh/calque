@@ -54,4 +54,6 @@ export interface GeneratedClientCollectionDescriptor {
 
 export interface GeneratedClientSchemaDescriptor {
   readonly collections: readonly GeneratedClientCollectionDescriptor[];
+  /** The names `execute` takes; absent when there are none. */
+  readonly commands?: readonly string[];
 }

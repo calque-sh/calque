@@ -7,8 +7,8 @@ WAL-sender capacity, and UTF-8. Calque opens every connection with
 matter. The connecting role must be a **non-superuser** with `REPLICATION`: enrollment
 rejects a superuser with `SUPERUSER_NOT_LEAST_PRIVILEGE`, so the bootstrap role
 a stock `postgres` image creates cannot be used. That role also needs `CREATE`
-on the database, for Calque's own `calque_control` and `calque_internal`
-schemas, and `SELECT` on the enrolled tables, with `INSERT`, `UPDATE` and
+on the database, for Calque's own `calque_control`, `calque_internal` and
+`calque_commands` schemas, and `SELECT` on the enrolled tables, with `INSERT`, `UPDATE` and
 `DELETE` when pages write through Calque. Under `calque serve` it needs to own
 nothing.
 

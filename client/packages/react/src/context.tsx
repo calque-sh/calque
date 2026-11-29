@@ -7,17 +7,18 @@ import { createContext, useContext, type PropsWithChildren } from "react";
 
 import { pendingWritesOf } from "./pending-writes.js";
 
+/** What a client has whatever its collections. */
+type AnyClient = Omit<SyncClient, "db" | "execute">;
+
 /** `SyncProvider`'s props: the client its descendants use. */
 export interface SyncProviderProps extends PropsWithChildren {
   /** A client for the registered collections, or any client without them. */
   readonly client: [RegisteredCollections] extends [never]
-    ? Omit<SyncClient, "db">
+    ? AnyClient
     : SyncClient;
 }
 
-const SyncContext = createContext<Omit<SyncClient, "db"> | undefined>(
-  undefined,
-);
+const SyncContext = createContext<AnyClient | undefined>(undefined);
 
 /** Makes `client` the one the Calque hooks below it use. */
 export function SyncProvider({ client, children }: SyncProviderProps) {

@@ -118,6 +118,9 @@ Every plan `calque dev` and `calque serve` issue carries the key a page
 encrypts the copy of its working set with, the copy it keeps for its next
 visit; `--no-stored-rows` leaves the key out, so no page keeps its rows in the
 browser.
+A manifest with backend commands also needs `--command-role`, the role the
+backend that executes them connects as; `calque dev` takes it too
+([Backend commands](backend-commands.md)).
 [Self-host](self-host.md) runs it behind HTTPS, and
 [operations](design/operations.md) lists every setting.
 

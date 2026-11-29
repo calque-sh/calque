@@ -121,6 +121,9 @@ struct Fixture {
     /// The database and role [`Fixture::least_privilege`] made, which
     /// [`Fixture::drop_source`] drops.
     least_privilege: Option<String>,
+    /// The role of the application's backend. With one, the manifest declares
+    /// a backend command and no crud command.
+    command_role: Option<String>,
 }
 
 impl Fixture {
@@ -134,6 +137,7 @@ impl Fixture {
             owner_url: database_url(),
             serve_url: database_url(),
             least_privilege: None,
+            command_role: None,
         }
     }
 
@@ -305,7 +309,7 @@ impl Fixture {
     /// Both collections advertise all three operations, so every refusal below
     /// comes from the grant rather than from the manifest's own ceiling.
     fn config(&self) -> PathBuf {
-        let document = serde_json::json!({
+        let mut document = serde_json::json!({
             "application": { "id": "command-grant-ops", "version": "1.0.0" },
             "protocol": { "manifest": 1, "artifact": 1, "changeStream": 1, "mutation": 1 },
             "sources": [{
@@ -368,9 +372,27 @@ impl Fixture {
                 },
             ],
         });
+        if self.command_role.is_some() {
+            document["commands"] = serde_json::json!([{ "id": "archive-task", "kind": "backend" }]);
+        }
         let path = self.directory.path().join("calque.config.json");
         std::fs::write(&path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
         path
+    }
+
+    fn destroy(&self) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_calque"))
+            .args([
+                "destroy",
+                "--state-dir",
+                self.directory.path().join("state").to_str().unwrap(),
+                "--database-url-env",
+                DATABASE_ENV,
+                "--yes",
+            ])
+            .env(DATABASE_ENV, &self.serve_url)
+            .output()
+            .unwrap()
     }
 
     fn title_of(&self, row: u64) -> Option<String> {
@@ -422,6 +444,25 @@ impl Fixture {
             }
             assert!(Instant::now() < deadline, "{mutation_id} was not echoed");
             std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Waits for a statement on `table` that waits for a lock.
+    fn await_lock_wait(&self, table: &str) {
+        let mut client = Client::connect(&self.serve_url, NoTls).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while client
+            .query_opt(
+                "SELECT FROM pg_stat_activity
+                  WHERE wait_event_type = 'Lock' AND usename = current_user
+                    AND strpos(query, $1) > 0",
+                &[&table],
+            )
+            .unwrap()
+            .is_none()
+        {
+            assert!(Instant::now() < deadline, "nothing waits for {table}");
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -527,6 +568,12 @@ fn serve_with_key(fixture: &Fixture, key_environment: &str) -> Serving {
             "--port",
             &port.to_string(),
         ])
+        .args(
+            fixture
+                .command_role
+                .iter()
+                .flat_map(|role| ["--command-role", role]),
+        )
         .env(DATABASE_ENV, &fixture.serve_url)
         .env(GRANT_KEY_ENV, key_environment)
         .stdout(Stdio::piped())
@@ -650,6 +697,7 @@ fn http(
 /// batch to this plan, the cursor a mutation is based on, and the wire identity
 /// of each collection.
 struct Plan {
+    json: Value,
     scope_token: Vec<u8>,
     activation_cursor: Vec<u8>,
     tables: BTreeMap<String, PlanTable>,
@@ -740,6 +788,7 @@ fn bootstrap(port: u16, grant: &str, relations: &[String]) -> Plan {
             .as_bytes()
             .to_vec(),
         tables,
+        json: plan,
     }
 }
 
@@ -1685,18 +1734,7 @@ fn a_role_that_owns_no_table_serves_writes_and_destroys_without_dropping_the_pub
     );
     assert!(serving.shutdown(), "serve must exit cleanly on SIGTERM");
 
-    let destroyed = Command::new(env!("CARGO_BIN_EXE_calque"))
-        .args([
-            "destroy",
-            "--state-dir",
-            fixture.directory.path().join("state").to_str().unwrap(),
-            "--database-url-env",
-            DATABASE_ENV,
-            "--yes",
-        ])
-        .env(DATABASE_ENV, &fixture.serve_url)
-        .output()
-        .unwrap();
+    let destroyed = fixture.destroy();
     let stdout = String::from_utf8_lossy(&destroyed.stdout);
     assert!(
         destroyed.status.success(),
@@ -1727,6 +1765,147 @@ fn a_role_that_owns_no_table_serves_writes_and_destroys_without_dropping_the_pub
         ),
         0
     );
+    fixture.drop_source();
+}
+
+/// A backend command, end to end but for the browser: the application's role,
+/// which may not read Calque's schemas, accepts a command in its own
+/// transaction, and the change log echoes it. `serve` mounts no mutation route
+/// for it, and `destroy` waits for the transactions that accepted one.
+#[test]
+#[ignore = "requires TEST_DATABASE_URL"]
+fn a_backend_command_is_echoed_and_destroy_waits_for_an_open_one() {
+    let _exclusive = exclusive();
+    let mut fixture = Fixture::least_privilege("backend");
+    fixture.publish();
+    let mut backend = Client::connect(&fixture.owner_url, NoTls).unwrap();
+    let role: String = backend
+        .query_one("SELECT current_user::text", &[])
+        .unwrap()
+        .get(0);
+    fixture.command_role = Some(role.clone());
+    let serving = serve(&fixture);
+    assert_eq!(serving.line("commands"), Some("0"));
+    assert_eq!(serving.line("mutations"), Some("none"));
+    assert_eq!(serving.line("backend_commands"), Some("archive-task"));
+    assert_eq!(serving.line("command_role"), Some(role.as_str()));
+
+    let grant = fixture.grant(
+        vec![capability(
+            &fixture.tasks(),
+            &[GrantCommandOperation::Update],
+        )],
+        1,
+        unix_seconds(),
+        600,
+    );
+    let plan = bootstrap(
+        serving.port,
+        &grant,
+        &[
+            format!("public.{}", fixture.tasks()),
+            format!("public.{}", fixture.notes()),
+        ],
+    );
+    let refused = post_mutation(
+        serving.port,
+        &grant,
+        &plan,
+        update(
+            &plan,
+            plan.table(&fixture.tasks()),
+            row_id(0),
+            "title",
+            "no crud command",
+        ),
+    );
+    assert_eq!(refused.status, 404);
+
+    let request = |mutation_id: &uuid::Uuid| {
+        serde_json::json!({
+            "protocol": 1,
+            "mutationId": mutation_id.to_string(),
+            "command": "archive-task",
+            "input": { "id": row_id(0).to_string() },
+            "sourceEpoch": plan.json["source"]["sourceEpoch"],
+            "authorizationGeneration": plan.json["source"]["authorizationGeneration"],
+            "policyHash": plan.json["authorization"]["policyHash"],
+            "scopeHash": plan.json["authorization"]["scopeHash"],
+            "deviceId": DEVICE,
+            "clientInstanceId": CLIENT_INSTANCE,
+        })
+        .to_string()
+    };
+    const ACCEPT: &str = "SELECT calque_commands.accept($1::text::jsonb, 'member')";
+
+    let archived = uuid::Uuid::new_v4();
+    let mut transaction = backend.transaction().unwrap();
+    let accepted: bool = transaction
+        .query_one(ACCEPT, &[&request(&archived)])
+        .unwrap()
+        .get(0);
+    assert!(accepted);
+    transaction
+        .batch_execute(&format!(
+            "UPDATE {} SET status = 'archived' WHERE id = '{id}';
+             DELETE FROM {} WHERE id = '{id}';",
+            fixture.tasks(),
+            fixture.notes(),
+            id = row_id(0),
+        ))
+        .unwrap();
+    transaction.commit().unwrap();
+    fixture.await_echo(&archived.to_string());
+    let again: bool = backend
+        .query_one(ACCEPT, &[&request(&archived)])
+        .unwrap()
+        .get(0);
+    assert!(!again, "a resent command is not run again");
+    assert_eq!(
+        backend
+            .query_opt("SELECT FROM calque_internal.mutation_receipts", &[])
+            .unwrap_err()
+            .code()
+            .unwrap()
+            .code(),
+        "42501",
+    );
+
+    assert!(serving.shutdown(), "serve must exit cleanly on SIGTERM");
+    let open = uuid::Uuid::new_v4();
+    let mut transaction = backend.transaction().unwrap();
+    transaction.query_one(ACCEPT, &[&request(&open)]).unwrap();
+    let refused = fixture.destroy();
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success());
+    assert!(
+        stderr.contains("the application's backend has a transaction open that accepted a command of this source; wait for it to end, then rerun destroy"),
+        "{stderr}"
+    );
+    // One that ends in time leaves its receipt to the deletion that waited.
+    let destroyed = std::thread::scope(|scope| {
+        let destroying = scope.spawn(|| fixture.destroy());
+        fixture.await_lock_wait("calque_commands.sources");
+        transaction.commit().unwrap();
+        destroying.join().unwrap()
+    });
+    assert!(
+        destroyed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&destroyed.stderr)
+    );
+    assert_eq!(fixture.receipt_count(&open.to_string()), 0);
+    assert_eq!(
+        backend
+            .query_one(ACCEPT, &[&request(&open)])
+            .unwrap_err()
+            .code()
+            .unwrap()
+            .code(),
+        "CQ003",
+        "a page of the destroyed epoch is refused"
+    );
+    drop(backend);
     fixture.drop_source();
 }
 

@@ -5,6 +5,7 @@ import type {
   CalqueConfigDefinition,
   CollectionDefinition,
   ColumnDefinition,
+  CrudOperation,
 } from "./domain.js";
 import { generateBindings } from "./generate.js";
 import { POSTGRES_TYPES } from "./postgres-types.js";
@@ -43,8 +44,7 @@ async function workItems(
         id: "edit-work-items",
         kind: "crud",
         collection: "work_items",
-        operations:
-          operations as CalqueConfigDefinition["commands"][number]["operations"],
+        operations: operations as readonly CrudOperation[],
         writableColumns: columns
           .map(({ name }) => name)
           .filter((name) => name !== "id"),
@@ -229,7 +229,7 @@ describe("generateBindings", () => {
     ];
     const definition = await workItems(columns, ["insert"]);
     const [command] = definition.commands;
-    if (!command) throw new Error("fixture command is missing");
+    if (command?.kind !== "crud") throw new Error("fixture command is missing");
     const { bindings } = generateBindings(
       compileConfig({
         ...definition,
@@ -248,6 +248,26 @@ describe("generateBindings", () => {
         '        writableColumns: ["created_at", "title"],',
         '        databaseDefaults: ["created_at"],',
       ].join("\n"),
+    );
+  });
+
+  it("names the backend commands in Register and in the schema", async () => {
+    const definition = await load();
+    const { bindings } = generateBindings(
+      compileConfig({
+        ...definition,
+        commands: [
+          ...definition.commands,
+          { id: "resolve-issue", kind: "backend" },
+          { id: "archive.issue", kind: "backend" },
+        ],
+      }),
+    );
+    expect(bindings).toContain(
+      '    commands: "archive.issue" | "resolve-issue";\n  }\n}',
+    );
+    expect(bindings).toContain(
+      '  ],\n  commands: ["archive.issue", "resolve-issue"],\n});\n',
     );
   });
 
@@ -286,7 +306,8 @@ describe("generateBindings", () => {
     const definition = await load();
     const [original] = definition.collections;
     const [command] = definition.commands;
-    if (!original || !command) throw new Error("fixture is incomplete");
+    if (!original || command?.kind !== "crud")
+      throw new Error("fixture is incomplete");
     // A collection is named after its table, so the two ids are two tables,
     // `public."issue-items"` and `public.issue_items`.
     const collections = [

@@ -6,14 +6,14 @@
  *
  * Every ```sh block before `## Tearing it down` runs in order from the
  * repository root, in one bash under `set -euo pipefail`, with no `CALQUE_*`
- * variable inherited. The last block must read exactly
- * `pnpm --filter @calque/quickstart dev`; it runs in the background. The run
- * then checks that the Docker build context carries none of the walk's files,
- * that the page paints the seeded row and follows an INSERT, an UPDATE and a
- * DELETE without a reload or a failed request, that the rendered bindings and
- * start module equal the committed ones, and that PostgreSQL logged no `FATAL`
- * beyond the startup probe's. Teardown fails
- * the run if anything the walk created is left.
+ * variable inherited but the ports in PORT_OVERRIDES. The last block must read
+ * exactly `pnpm --filter @calque/quickstart dev`; it runs in the background.
+ * The run then checks that the Docker build context carries none of the walk's
+ * files, that the page paints the seeded row and follows an INSERT, an UPDATE
+ * and a DELETE without a reload or a failed request, that the rendered bindings
+ * and start module equal the committed ones, and that PostgreSQL logged no
+ * `FATAL` beyond the startup probe's. Teardown fails the run if anything the
+ * walk created is left.
  *
  * Usage: `pnpm quickstart:e2e [--doc <path>]`; `--doc` reads the walk from
  * another copy of the document. Requires Docker, the Rust toolchain and libpq,
@@ -60,6 +60,16 @@ const EDGE_HOST = "localhost";
 const EDGE_PORT = 8443;
 const BINDINGS = "client/examples/quickstart/calque.generated.ts";
 const START_MODULE = "client/examples/quickstart/calque.start.generated.ts";
+/**
+ * The host ports a run may move when something on this machine holds the
+ * default. The HTTPS edge is not one: the page looks for it on EDGE_PORT.
+ */
+const PORT_OVERRIDES = [
+  "CALQUE_SELFHOST_POSTGRES_PORT",
+  "CALQUE_SELFHOST_S3_PORT",
+  "CALQUE_SELFHOST_HTTP_PORT",
+  "CALQUE_SELFHOST_METRICS_PORT",
+] as const;
 /** What the walk writes to the repository root, all deleted by teardown. */
 const WALK_FILES = [
   "grant.json",
@@ -100,6 +110,13 @@ interface RunOutcome {
   readonly postgresStartupRefusalsExempted: number;
 }
 
+function walkEnvironment(): NodeJS.ProcessEnv {
+  const environment = readerEnvironment();
+  for (const name of PORT_OVERRIDES)
+    if (process.env[name] !== undefined) environment[name] = process.env[name];
+  return environment;
+}
+
 /**
  * Compose interpolates the whole file for every command, `down` and `config`
  * included, and refuses while one of its `${NAME:?}` variables is unset. Their
@@ -107,7 +124,7 @@ interface RunOutcome {
  * placeholder, which is also a path, for the one that names a file.
  */
 function composeEnvironment(): NodeJS.ProcessEnv {
-  const environment = readerEnvironment();
+  const environment = walkEnvironment();
   const composition = readFileSync(join(root, COMPOSE_FILE), "utf8");
   for (const [, name] of composition.matchAll(/\$\{([A-Z0-9_]+):\?/gu))
     if (name !== undefined) environment[name] = "/dev/null";
@@ -116,7 +133,7 @@ function composeEnvironment(): NodeJS.ProcessEnv {
 
 /**
  * The project, published ports and built images the composition resolves to
- * with the walk's defaults.
+ * with the walk's defaults and this run's ports.
  */
 function composition(): Composition {
   const model = JSON.parse(
@@ -249,7 +266,7 @@ async function runWalk(
   return await runBlocks({
     blocks,
     scriptPath: join(workDirectory, "walk.sh"),
-    env: readerEnvironment(),
+    env: walkEnvironment(),
     timeoutMs: WALK_TIMEOUT_MS,
     exported: (name) => name.startsWith("CALQUE_"),
     track: (child) => {

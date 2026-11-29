@@ -8,6 +8,7 @@ import {
   storedDeviceId,
 } from "./bootstrap-start.js";
 import type { InternalSyncClientOptions, SyncClientOptions } from "./client.js";
+import type { CommandExecutor } from "./command.js";
 import {
   AUTOMATIC_MUTATION_RESENDS,
   MUTATION_RESEND_DELAY_MS,
@@ -76,6 +77,7 @@ export const CLIENT_CONSTRUCTION_LIMITS = Object.freeze({
   endpointCodeUnits: 8_192,
   deviceIdBytes: 1_024,
   collections: 1_024,
+  commands: 1_024,
   columnsPerCollection: 1_024,
   primaryKeyColumns: 64,
   identifierCodeUnits: 256,
@@ -96,6 +98,7 @@ export interface SealedSyncClientOptions {
   readonly grantVerificationKey?: RevocationBarrierVerificationKey;
   /** Whether the client keeps the working set for the next visit. */
   readonly storeRows: boolean;
+  readonly commandExecutor?: CommandExecutor;
   /** How often, and after what first wait, an undecided write is resent. */
   readonly mutationResends: {
     readonly count: number;
@@ -112,6 +115,7 @@ const PUBLIC_KEYS = Object.freeze([
   "fetch",
   "grantVerificationKey",
   "storeRows",
+  "commandExecutor",
 ] as const);
 
 const PUBLIC_REQUIRED_KEYS = Object.freeze([
@@ -278,6 +282,9 @@ function sealCapturedOptions(
   const storeRows = captured.storeRows ?? true;
   if (typeof storeRows !== "boolean")
     throw new TypeError("SyncClientOptions storeRows must be a boolean");
+  const { commandExecutor } = captured;
+  if (commandExecutor !== undefined && typeof commandExecutor !== "function")
+    throw new TypeError("SyncClientOptions commandExecutor must be a function");
   const sealed = {
     endpointUrl,
     auth,
@@ -290,6 +297,9 @@ function sealCapturedOptions(
     fetch: fetcher as typeof globalThis.fetch,
     ...(grantVerificationKey ? { grantVerificationKey } : {}),
     storeRows,
+    ...(commandExecutor
+      ? { commandExecutor: commandExecutor as CommandExecutor }
+      : {}),
     mutationResends: Object.freeze({ ...mutationResends }),
   } satisfies SealedSyncClientOptions;
   return Object.freeze(sealed);
@@ -340,7 +350,7 @@ export function createGeneratedClientSchema<
 function sealClientSchema(value: unknown): RegisteredClientSchema {
   const captured = captureRecord(
     value,
-    ["collections"] as const,
+    ["collections", "commands"] as const,
     ["collections"] as const,
     "ClientSchema",
   );
@@ -376,8 +386,18 @@ function sealClientSchema(value: unknown): RegisteredClientSchema {
     collections[index] = collection;
   }
 
+  const commands =
+    captured.commands === undefined
+      ? undefined
+      : sealNameList(
+          captured.commands,
+          CLIENT_CONSTRUCTION_LIMITS.commands,
+          budget,
+          "ClientSchema commands are invalid",
+        );
   const descriptor = Object.freeze({
     collections: Object.freeze(collections),
+    ...(commands === undefined ? {} : { commands }),
   });
   return Object.freeze({ descriptor, retainedBytes: budget.retainedBytes });
 }
@@ -497,13 +517,24 @@ function sealColumnNameList(
   budget: SchemaByteBudget,
   message: string,
 ): readonly string[] {
+  const names = sealNameList(value, maximumLength, budget, message);
+  if (!names.every((name) => known.has(name))) throw new TypeError(message);
+  return names;
+}
+
+function sealNameList(
+  value: unknown,
+  maximumLength: number,
+  budget: SchemaByteBudget,
+  message: string,
+): readonly string[] {
   const values = captureDenseArray(value, maximumLength, message);
   budget.array(values.length);
   const names: string[] = new Array(values.length);
   const seen = new Set<string>();
   for (let index = 0; index < values.length; index += 1) {
     const name = budget.identifier(values[index], message);
-    if (!known.has(name) || seen.has(name)) throw new TypeError(message);
+    if (seen.has(name)) throw new TypeError(message);
     seen.add(name);
     names[index] = name;
   }

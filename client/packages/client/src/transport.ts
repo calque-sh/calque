@@ -855,17 +855,6 @@ export async function submitMutationBatch(
   return outcome;
 }
 
-/** Whether an outcome settles the mutation: nothing pending, nothing to retry. */
-export function mutationOutcomeIsDefinitive(
-  code: mutation.MutationOutcomeCode,
-): boolean {
-  return ![
-    mutation.MutationOutcomeCode.ACCEPTED_AWAITING_CANONICAL_ECHO,
-    mutation.MutationOutcomeCode.ALREADY_ACCEPTED_AWAITING_CANONICAL_ECHO,
-    mutation.MutationOutcomeCode.RETRYABLE_FAILURE,
-  ].includes(code);
-}
-
 /** The application-facing result one wire outcome publishes. */
 export function mutationOutcomeResult(
   outcome: mutation.MutationOutcome,

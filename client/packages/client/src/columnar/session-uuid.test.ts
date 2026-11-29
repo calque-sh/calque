@@ -187,8 +187,7 @@ describe("uuid columns through a session", () => {
     });
     // The status names the row the way reads do, as lowercase text.
     expect(client.mutationStatus(mutationId)).toMatchObject({
-      collection: "events",
-      key: { id: NEW_TASK },
+      rows: [{ collection: "events", key: { id: NEW_TASK } }],
     });
     const rows = () => {
       const snapshot = live.getSnapshot();
