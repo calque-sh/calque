@@ -414,6 +414,9 @@ const CHANGED_PROJECT_NAME = `Atlas launch ${runId}`;
 
 const UPGRADED_PROJECT_NAME = `Billing reliability ${runId}`;
 
+/** Command fields this tree reads that the last published release refuses. */
+const NEWER_THAN_PUBLISHED = ["databaseDefaults"];
+
 /** Where the registry publishes each release's image. */
 const RELEASE_IMAGE = "ghcr.io/calque-sh/calque";
 
@@ -443,12 +446,13 @@ function lastPublishedRelease(): { version: string; image: string } {
 /**
  * This tree's composition page built against `@calque/client@<version>` from
  * npm, into `previous/` beside this tree's build: a page a browser opened
- * before an upgrade keeps the client it loaded. The page and its bindings use
- * only the client API that release published. The project's own packages are
+ * before an upgrade keeps the client it loaded. The page uses only the client
+ * API that release published, and that release's `calque-bindings` writes its
+ * bindings from the manifest it serves. The project's own packages are
  * exempt from a minimum release age the npm configuration sets, which would
  * otherwise refuse a release for its first days; every other package keeps it.
  */
-function buildPreviousPage(version: string): void {
+function buildPreviousPage(version: string, manifest: string): void {
   const project = join(workDirectory, "previous-page");
   const tests = join(root, "client/packages/client/tests");
   mkdirSync(project, { recursive: true });
@@ -478,6 +482,7 @@ function buildPreviousPage(version: string): void {
       type: "module",
       dependencies: {
         "@calque/client": version,
+        "@calque/config": version,
         vite: devDependencies.vite,
       },
     })}\n`,
@@ -500,6 +505,11 @@ function buildPreviousPage(version: string): void {
     "--ignore-scripts",
     ...ownPackages.map((name) => `--min-release-age-exclude=${name}`),
   ]);
+  run(
+    join(project, "node_modules/.bin/calque-bindings"),
+    ["--config", manifest, "--out", "tests/demo/calque.generated.ts"],
+    { cwd: project },
+  );
   writeFileSync(
     join(project, "tests/selfhost-compose/vite.config.mjs"),
     `import { calque } from "@calque/client/vite";
@@ -826,11 +836,39 @@ async function main(): Promise<RunOutcome> {
       join(root, "client/packages/client/tests/demo/calque.config.json"),
       "utf8",
     ),
-  ) as { sources: { databaseUrlEnv: string }[] };
+  ) as {
+    sources: { databaseUrlEnv: string }[];
+    commands: Record<string, unknown>[];
+  };
   const [source] = manifest.sources;
   if (!source) throw new Error("the binding fixture declares no source");
   source.databaseUrlEnv = "CALQUE_DATABASE_URL";
   writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  // The published release refuses a field newer than it, so it serves the
+  // fixture without them and writes the previous page's bindings from that,
+  // and the upgrade brings this tree's whole manifest, as an operator adopting
+  // what the upgrade added does.
+  const publishedManifestPath = join(
+    workDirectory,
+    "calque.config.published.json",
+  );
+  writeFileSync(
+    publishedManifestPath,
+    `${JSON.stringify(
+      {
+        ...manifest,
+        commands: manifest.commands.map((command) =>
+          Object.fromEntries(
+            Object.entries(command).filter(
+              ([field]) => !NEWER_THAN_PUBLISHED.includes(field),
+            ),
+          ),
+        ),
+      },
+      null,
+      2,
+    )}\n`,
+  );
 
   // Run-scoped credentials. Hexadecimal so they survive being interpolated
   // into the `mc` alias URL the object-store init service reads.
@@ -935,7 +973,7 @@ async function main(): Promise<RunOutcome> {
   run("pnpm", ["--filter", "@calque/client...", "build"]);
   run("pnpm", ["--filter", "@calque/client", "selfhost:build"]);
   const published = lastPublishedRelease();
-  buildPreviousPage(published.version);
+  buildPreviousPage(published.version, publishedManifestPath);
   const pageServer = servePage(pagePort);
   const requireFromClient = createRequire(
     join(root, "client/packages/client/package.json"),
@@ -1012,6 +1050,7 @@ async function main(): Promise<RunOutcome> {
     // Built first, so the upgrade below is a restart on an image at hand.
     compose("build", "calque");
     environment.CALQUE_SELFHOST_IMAGE = published.image;
+    environment.CALQUE_SELFHOST_CONFIG = publishedManifestPath;
     compose("up", "-d", "--no-build", "calque");
     await waitFor(
       `release ${published.version} to serve`,
@@ -1076,6 +1115,7 @@ async function main(): Promise<RunOutcome> {
     );
 
     environment.CALQUE_SELFHOST_IMAGE = treeImage;
+    environment.CALQUE_SELFHOST_CONFIG = manifestPath;
     compose("up", "-d", "--no-build", "calque");
     const upgradedContainer = compose("ps", "-q", "calque").trim();
     assert.notEqual(
