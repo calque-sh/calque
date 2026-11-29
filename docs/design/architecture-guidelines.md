@@ -27,9 +27,9 @@ The rest of this document is the target. These parts of it are not built:
   `client/packages/client/src/columnar/session.ts`), and one artifact carries
   every collection its bindings name (`bindColumnarPlan` in
   `client/packages/client/src/columnar/plan-binding.ts`). A page whose bindings
-  name fewer tables than its source-wide scope serves downloads an artifact of
-  those tables once one is published; a partitioned scope's pages download
-  every served table of their tenant.
+  name fewer tables than its scope serves downloads an artifact of those
+  tables once one is published: of the newest cut source-wide, of its
+  tenant's cut under a partitioned scope.
 - Parameterized collections, and scopes narrower than the source other than
   one tenant: a scope is source-wide or partitioned by one grant attribute,
   and a partitioned grant names exactly one tenant (`scope` in

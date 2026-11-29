@@ -12,7 +12,9 @@
 //!
 //! A build a page waits on runs at normal priority. One nobody waits on, a
 //! warm order's or a refresh's, runs in the background class until a page
-//! starts waiting on it. Background compression runs in the background class.
+//! starts waiting on it. Background compression runs in the background class,
+//! as does the copy of each table set a tenant's pages asked for out of its
+//! cut, for its next page of those tables.
 //!
 //! The directory beside the catalog keeps what a restart needs: each tenant's
 //! pin, last open and the bytes routed to it since its cut, every open, every
@@ -44,9 +46,10 @@ use canonical_log::{CanonicalEntry, CanonicalLogRead, LogError, PostgresFencedCa
 use dataset_grant::{TenantAction, VerifiedTenantOrder};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use snapshot_builder::SnapshotBuildPlan;
 use snapshot_pipeline::{CanonicalHeadSignal, SharedBuildZstd};
 use source_control::PostgresTypeCodec;
-use sync_types::{ArtifactId, OpaqueCursor};
+use sync_types::{ArtifactId, OpaqueCursor, TableId};
 use thiserror::Error;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::sync::{oneshot, watch, RwLock};
@@ -61,10 +64,11 @@ use crate::{
     limits::MIB,
     log_readers::{LogReaders, SourceLogReaders},
     recut::RecutPolicy,
-    reencode::{reencode_leaving_replaced, ReencodeRequest},
+    reencode::{reencode_leaving_replaced, ReencodeError, ReencodeOutcome, ReencodeRequest},
     snapshot::{build_scope_artifact, published_query_for, recover_scope_builds},
     source::connect_owned,
     state::SNAPSHOT_BUILD_DIRECTORY,
+    subset::{copy_subset, encode_subset, MAX_SUBSETS},
     ArtifactBuilder, DatabaseUrl, LocalBackend, LocalSnapshotError, OperationErrorClass,
     OperationsMetrics, PreparedLocalSource, MAX_LOCAL_ARTIFACT_BYTES,
 };
@@ -488,6 +492,10 @@ struct Entry {
     interrupted: u64,
     /// The tenant's working set passed a bound on what one artifact holds.
     refused: bool,
+    /// The table sets the tenant's pages were planned for that are part of
+    /// its tables, least recently planned first, at most [`MAX_SUBSETS`]:
+    /// its background stages copy the artifact of each at its cut.
+    subsets: Vec<BTreeSet<TableId>>,
     changed: watch::Sender<u64>,
 }
 
@@ -507,6 +515,7 @@ impl Entry {
             moved_builds: 0,
             interrupted: 0,
             refused: false,
+            subsets: Vec::new(),
             changed: watch::Sender::new(0),
         }
     }
@@ -593,6 +602,42 @@ impl TenantState {
         self.entries
             .entry(value.clone())
             .or_insert_with(|| Entry::new(followed))
+    }
+
+    /// Notes a plan of the tenant's that asked for `required`, part of its
+    /// tables, and installed `installed`. When it installed more than it
+    /// asked for, and the page did not hold that artifact already, the
+    /// tenant's background stages are queued to copy the artifact of exactly
+    /// `required` at its cut for its next page; the answer is whether they
+    /// were.
+    fn note_tables(
+        &mut self,
+        value: &PartitionValue,
+        required: BTreeSet<TableId>,
+        installed: &BTreeSet<TableId>,
+        held: bool,
+    ) -> bool {
+        let generation = self.generation();
+        let Some(entry) = self.entries.get_mut(value) else {
+            return false;
+        };
+        let derive = *installed != required && !held && entry.current(generation).is_some();
+        match entry.subsets.iter().position(|set| *set == required) {
+            Some(index) => {
+                let set = entry.subsets.remove(index);
+                entry.subsets.push(set);
+            }
+            None => {
+                if entry.subsets.len() == MAX_SUBSETS {
+                    entry.subsets.remove(0);
+                }
+                entry.subsets.push(required);
+            }
+        }
+        if derive && !self.compress_queue.contains(value) {
+            self.compress_queue.push_back(value.clone());
+        }
+        derive
     }
 
     /// A build a page waits on runs as normal work while it is the only one:
@@ -717,7 +762,8 @@ impl TenantState {
         match end {
             BuildEnd::Published(manifest) => match cut_of(&base, &manifest) {
                 Some(cut) if !stale && entry.moved_at.is_none_or(|moved| cut.sequence >= moved) => {
-                    compress = threshold.is_some_and(|bytes| cut.decoded_bytes >= bytes);
+                    compress = !entry.subsets.is_empty()
+                        || threshold.is_some_and(|bytes| cut.decoded_bytes >= bytes);
                     if let Some(prepared) = prepared {
                         retire.push(Retire::Scope {
                             prepared: Box::new(prepared),
@@ -781,7 +827,9 @@ impl TenantState {
         (retire, tail)
     }
 
-    /// The tenant whose background stages run next, and its cut.
+    /// The tenant whose background stages run next, and its cut: they copy
+    /// the artifact of each table set its pages were planned for, then
+    /// re-encode each artifact of its cut once it is over the threshold.
     /// Until they run, a page that opens the tenant downloads the object its
     /// build wrote, so the tenant opened last goes first; of tenants never
     /// opened, the one queued first. A tenant with no current cut leaves the
@@ -1310,8 +1358,8 @@ fn cut_of(base: &PreparedLocalSource, manifest: &ValidatedArtifactManifest) -> O
 
 /// Catalog work decided under the state lock and done after it.
 enum Retire {
-    /// Every published artifact of the tenant's scope but those of `keep`'s
-    /// cut.
+    /// Every published artifact of the tenant's scope, of every table set,
+    /// but those of `keep`'s cut.
     Scope {
         prepared: Box<PreparedLocalSource>,
         keep: Option<u64>,
@@ -1364,7 +1412,7 @@ fn retire_in(catalog: &mut SqliteArtifactCatalog, retire: Retire) {
                 reason,
             } => {
                 let query = published_query_for(&prepared)?;
-                for manifest in catalog.published(&query)? {
+                for manifest in catalog.published_for_cache_key(&query.cache_key)? {
                     let cut = cut_of(&prepared, &manifest).map(|cut| cut.sequence);
                     if keep.is_none() || cut != keep {
                         catalog.retire_superseded(&manifest.manifest().artifact_id, now, reason)?;
@@ -2237,39 +2285,66 @@ impl Tenants {
         let outcome = (|| -> Result<(), String> {
             let runtime = current_thread_runtime().map_err(|error| error.to_string())?;
             let query = published_query_for(&prepared).map_err(|error| error.to_string())?;
+            let plan = SnapshotBuildPlan::from_registry(&prepared.registry, &prepared.scope)
+                .map_err(|error| error.to_string())?;
             let cancellation = inner.cancellation.child_token();
             let generation = cut.generation;
+            let encode = inner
+                .settings
+                .compress_above_bytes
+                .is_some_and(|bytes| cut.decoded_bytes >= bytes);
+            let sets: Vec<_> = self
+                .state()
+                .entries
+                .get(&value)
+                .map(|entry| entry.subsets.iter().rev().cloned().collect())
+                .unwrap_or_default();
             let started = Instant::now();
             tracing::info!(
                 target: "calque::tenants",
                 tenant = %value,
                 decoded_bytes = cut.decoded_bytes,
+                subsets = sets.len(),
                 "tenant background stages started"
             );
-            let (outcomes, replaced) = runtime
-                .block_on(reencode_leaving_replaced(
-                    ReencodeRequest {
-                        state_root: &inner.state_root,
-                        catalog_path: &inner.catalog_path,
-                        store: inner.store.as_ref(),
-                        query: &query,
-                        cut: &cut.cursor,
-                        fence: &inner.publish_fence,
-                        cancellation: &cancellation,
-                        brotli: None,
-                    },
-                    || {
-                        let mut state = self.state();
-                        let current = state.generation();
-                        current == generation
-                            && state
-                                .entry(&value)
-                                .current(current)
-                                .is_some_and(|current| current.sequence == cut.sequence)
-                    },
-                    |_| {},
-                ))
-                .map_err(|error| error.to_string())?;
+            let request = ReencodeRequest {
+                state_root: &inner.state_root,
+                catalog_path: &inner.catalog_path,
+                store: inner.store.as_ref(),
+                query: &query,
+                cut: &cut.cursor,
+                fence: &inner.publish_fence,
+                cancellation: &cancellation,
+                brotli: None,
+            };
+            let admit = || {
+                let mut state = self.state();
+                let current = state.generation();
+                current == generation
+                    && state
+                        .entry(&value)
+                        .current(current)
+                        .is_some_and(|current| current.sequence == cut.sequence)
+            };
+            let copied = self.copy_subsets(&runtime, request, &plan, &value, &sets, &admit);
+            let mut replaced = Vec::new();
+            let mut outcomes = None;
+            if encode {
+                let (own, ids) = runtime
+                    .block_on(reencode_leaving_replaced(request, &admit, |_| {}))
+                    .map_err(|error| error.to_string())?;
+                outcomes = Some(own);
+                replaced.extend(ids);
+                for tables in &copied {
+                    match runtime.block_on(encode_subset(request, &plan, tables, &admit, |_| {})) {
+                        Ok((_, ids)) => replaced.extend(ids),
+                        Err(ReencodeError::Cancelled) => break,
+                        Err(error) => {
+                            tracing::warn!(target: "calque::tenants", tenant = %value, %error, "the subset artifact was not re-encoded");
+                        }
+                    }
+                }
+            }
             let mut catalog = SqliteArtifactCatalog::open(&inner.catalog_path)
                 .map_err(|error| error.to_string())?;
             for artifact in replaced {
@@ -2284,8 +2359,9 @@ impl Tenants {
             tracing::info!(
                 target: "calque::tenants",
                 tenant = %value,
-                zstd = ?outcomes.zstd,
-                brotli = ?outcomes.brotli.as_ref().map(|outcome| outcome.as_ref().map_err(ToString::to_string)),
+                subsets = copied.len(),
+                zstd = ?outcomes.as_ref().map(|outcomes| &outcomes.zstd),
+                brotli = ?outcomes.as_ref().and_then(|outcomes| outcomes.brotli.as_ref()).map(|outcome| outcome.as_ref().map_err(ToString::to_string)),
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "tenant background stages finished"
             );
@@ -2296,6 +2372,71 @@ impl Tenants {
         }
         self.state().compressing = false;
         self.schedule_from_lane();
+    }
+
+    /// Publishes the artifact of each of `sets` at the tenant's cut, copied
+    /// from its artifact of every table, and returns the sets published
+    /// there. A set the tenant's tables no longer hold is forgotten.
+    fn copy_subsets(
+        &self,
+        runtime: &tokio::runtime::Runtime,
+        request: ReencodeRequest<'_>,
+        plan: &SnapshotBuildPlan,
+        value: &PartitionValue,
+        sets: &[BTreeSet<TableId>],
+        admit: &impl Fn() -> bool,
+    ) -> Vec<BTreeSet<TableId>> {
+        let mut copied = Vec::new();
+        for tables in sets {
+            match runtime.block_on(copy_subset(request, plan, tables, admit, |_| {})) {
+                Ok(ReencodeOutcome::Published { .. } | ReencodeOutcome::AlreadyPublished) => {
+                    copied.push(tables.clone());
+                }
+                Ok(outcome) => {
+                    tracing::info!(target: "calque::tenants", tenant = %value, ?outcome, "the subset artifact was not copied");
+                }
+                Err(ReencodeError::Cancelled) => break,
+                Err(ReencodeError::Plan(error)) => {
+                    tracing::info!(target: "calque::tenants", tenant = %value, %error, "a planned table set is no longer served");
+                    if let Some(entry) = self.state().entries.get_mut(value) {
+                        entry.subsets.retain(|set| set != tables);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(target: "calque::tenants", tenant = %value, %error, "the subset artifact was not copied");
+                }
+            }
+        }
+        copied
+    }
+
+    /// Notes a plan of `value`'s that asked for `required` and installed
+    /// `installed`, and starts the background stage that copies the artifact
+    /// of exactly `required` at the tenant's cut when the plan installed more.
+    pub(crate) fn note_tables(
+        &self,
+        value: &PartitionValue,
+        required: BTreeSet<TableId>,
+        installed: &BTreeSet<TableId>,
+        held: bool,
+    ) {
+        let Some(prepared) = self.state().prepared_for(value) else {
+            return;
+        };
+        let Ok(plan) = SnapshotBuildPlan::from_registry(&prepared.registry, &prepared.scope) else {
+            return;
+        };
+        let tables: BTreeSet<_> = plan
+            .tables()
+            .iter()
+            .map(|table| table.table_id().clone())
+            .collect();
+        if required == tables || !required.is_subset(&tables) {
+            return;
+        }
+        if self.state().note_tables(value, required, installed, held) {
+            self.schedule();
+        }
     }
 
     /// Reads the log after the directory's position for as long as the
@@ -2869,6 +3010,57 @@ mod tests {
             std::iter::from_fn(|| state.next_compress().map(|(value, _)| value)).collect();
         assert_eq!(order, [late, early, never, never_after]);
         assert!(state.compress_queue.is_empty());
+    }
+
+    fn tables(names: &[&str]) -> BTreeSet<TableId> {
+        names
+            .iter()
+            .map(|name| TableId::new(*name).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_plan_that_installed_more_than_it_asked_for_queues_its_tenant_s_copy() {
+        let mut state = state();
+        let tenant = opened_with_a_cut(&mut state, 1, Some(0));
+        state.compress_queue.clear();
+        let whole = tables(&["a", "b"]);
+        let part = tables(&["a"]);
+
+        // A page planned the copy, or holding the whole artifact already,
+        // queues nothing.
+        assert!(!state.note_tables(&tenant, part.clone(), &part, false));
+        assert!(!state.note_tables(&tenant, part.clone(), &whole, true));
+        assert!(state.compress_queue.is_empty());
+        // One that downloads the whole artifact queues the tenant's stages,
+        // once however many such pages come.
+        assert!(state.note_tables(&tenant, part.clone(), &whole, false));
+        assert!(state.note_tables(&tenant, part.clone(), &whole, false));
+        assert_eq!(state.compress_queue, std::slice::from_ref(&tenant));
+        assert_eq!(state.entries[&tenant].subsets, std::slice::from_ref(&part));
+
+        // A tenant with no current cut has nothing to copy from, and a
+        // plan is not a tenant's first open.
+        let stale = opened_with_a_cut(&mut state, 2, Some(0));
+        state.compress_queue.clear();
+        state.entries.get_mut(&stale).unwrap().cut = None;
+        assert!(!state.note_tables(&stale, part.clone(), &whole, false));
+        assert!(state.compress_queue.is_empty());
+        let unknown = PartitionValue::Int(3);
+        assert!(!state.note_tables(&unknown, part.clone(), &whole, false));
+        assert!(!state.entries.contains_key(&unknown));
+
+        // The sets kept are the most recently planned.
+        for index in 0..MAX_SUBSETS {
+            state.note_tables(&tenant, tables(&[&format!("t{index}")]), &whole, false);
+        }
+        let subsets = &state.entries[&tenant].subsets;
+        assert_eq!(subsets.len(), MAX_SUBSETS);
+        assert!(!subsets.contains(&part));
+        assert_eq!(
+            subsets.last(),
+            Some(&tables(&[&format!("t{}", MAX_SUBSETS - 1)]))
+        );
     }
 
     /// What `schedule` does to start the next queued build. Returns the

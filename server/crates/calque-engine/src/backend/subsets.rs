@@ -139,14 +139,17 @@ impl SubsetDemand {
 }
 
 impl LocalBackend {
-    /// Notes a source-wide plan whose page asked for part of the served
-    /// tables. When the plan had to install more than the page asked for,
-    /// and the page did not hold that artifact already, the artifact of
-    /// exactly its tables is derived in the background for the next page.
-    pub(super) fn note_planned_tables(&self, plan: &BootstrapPlan) {
-        if self.inner.tenants.is_some() || self.inner.reencoder.is_none() {
-            return;
-        }
+    /// Notes a plan whose page asked for part of the served tables. When the
+    /// plan had to install more than the page asked for, and the page did not
+    /// hold that artifact already, the artifact of exactly its tables is
+    /// derived in the background for the next page: at the newest cut of a
+    /// source-wide scope, or at the cut of `tenant`, whose plan it was, under
+    /// a partitioned one.
+    pub(super) fn note_planned_tables(
+        &self,
+        plan: &BootstrapPlan,
+        tenant: Option<&PartitionValue>,
+    ) {
         let [artifact] = plan.artifacts.as_slice() else {
             return;
         };
@@ -156,8 +159,18 @@ impl LocalBackend {
         let installed: BTreeSet<_> = artifact.tables.iter().cloned().collect();
         let required: BTreeSet<_> = plan.required_tables.iter().cloned().collect();
         let held = plan.diagnostics.selected_cache_hints > 0;
-        if self.inner.subsets.note(required, &installed, held) {
-            self.spawn_subsets();
+        match (&self.inner.tenants, tenant) {
+            (Some(tenants), Some(tenant)) => {
+                tenants.note_tables(tenant, required, &installed, held)
+            }
+            (Some(_), None) => {}
+            (None, _) => {
+                if self.inner.reencoder.is_some()
+                    && self.inner.subsets.note(required, &installed, held)
+                {
+                    self.spawn_subsets();
+                }
+            }
         }
     }
 

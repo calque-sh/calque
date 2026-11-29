@@ -459,6 +459,18 @@ impl Fixture {
         assert_eq!(changed, 1, "tenant {tenant} has a directory row");
     }
 
+    /// The catalog's state of `artifact`, such as `PUBLISHED`.
+    fn artifact_state(&self, artifact: &str) -> String {
+        rusqlite::Connection::open(self.state_dir().join("catalog.sqlite3"))
+            .unwrap()
+            .query_row(
+                "SELECT state FROM artifacts WHERE artifact_id = ?1",
+                [artifact],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
     /// Every tenant the directory keeps a record of.
     fn recorded_tenants(&self) -> Vec<i64> {
         let directory =
@@ -894,9 +906,13 @@ fn bootstrap_response(fixture: &Fixture, port: u16, grant: &str) -> HttpResponse
 }
 
 fn try_bootstrap(fixture: &Fixture, port: u16, grant: &str) -> std::io::Result<HttpResponse> {
+    try_bootstrap_of(&fixture.relations(), port, grant)
+}
+
+fn try_bootstrap_of(relations: &[String], port: u16, grant: &str) -> std::io::Result<HttpResponse> {
     let document = serde_json::json!({
         "protocolVersion": 1,
-        "requiredTables": fixture.relations(),
+        "requiredTables": relations,
         "cachedArtifactHints": [],
         "acceptedEncodings": ["zstd", "identity"],
         "memoryBudgetBytes": 1_073_741_824_u64,
@@ -922,10 +938,15 @@ fn try_bootstrap(fixture: &Fixture, port: u16, grant: &str) -> std::io::Result<H
 /// Bootstraps `grant`, retrying while its tenant answers ARTIFACT_PREPARING,
 /// and says how many times it did.
 fn bootstrap(fixture: &Fixture, port: u16, grant: &str) -> (Plan, usize) {
+    bootstrap_of(&fixture.relations(), port, grant)
+}
+
+/// [`bootstrap`] for a page that names only `relations`.
+fn bootstrap_of(relations: &[String], port: u16, grant: &str) -> (Plan, usize) {
     let deadline = Instant::now() + PREPARATION_TIMEOUT;
     let mut preparing = 0;
     loop {
-        let response = bootstrap_response(fixture, port, grant);
+        let response = try_bootstrap_of(relations, port, grant).unwrap();
         match response.status {
             200 => return (Plan::parse(&response.json()), preparing),
             503 if response.text().contains("ARTIFACT_PREPARING") => preparing += 1,
@@ -1242,6 +1263,79 @@ fn accepted(response: &HttpResponse) -> bool {
 #[ignore = "requires TEST_DATABASE_URL"]
 fn each_tenant_is_built_on_its_first_request_and_holds_and_receives_only_its_rows() {
     isolation(Keys::Primary);
+}
+
+/// A page that names fewer tables than its tenant serves downloads the
+/// tenant's whole artifact once. The tenant's background stage then copies the
+/// artifact of exactly those tables at the tenant's cut, and the tenant's next
+/// such page is planned the copy at the same cut. Another tenant's page is
+/// not, until its own copy is made, and the tenant's refresh copies the set
+/// again at its new cut and retires the old cut's copy.
+#[test]
+#[ignore = "requires TEST_DATABASE_URL"]
+fn a_tenant_page_of_fewer_tables_is_planned_an_artifact_of_only_those_from_its_second_plan() {
+    let _exclusive = exclusive();
+    let fixture = Fixture::new("narrowtenant");
+    fixture.seed();
+    // Any write past a tenant's cut is due its refresh.
+    let serving = serve_with(
+        &fixture,
+        &["--recut-tail-ratio", "0.001", "--recut-min-interval", "0"],
+    );
+    let port = serving.port;
+    let tasks = fixture.relation("tasks");
+    let page = [tasks.clone()];
+    let grant = fixture.tenant_grant(SMALL_TENANT, 1);
+    let copied = |count: usize| {
+        let deadline = Instant::now() + PREPARATION_TIMEOUT;
+        while serving.logged(&["subset artifact published", "tables=1 ", "parent_tables=3 "])
+            < count
+        {
+            assert!(
+                Instant::now() < deadline,
+                "{count} subset artifacts were not published: {:#?}",
+                serving.tenant_lines()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    let (whole, _) = bootstrap_of(&page, port, &grant);
+    assert_eq!(whole.tables.len(), 3);
+    copied(1);
+    let (narrow, _) = bootstrap_of(&page, port, &grant);
+    assert_eq!(narrow.tables.keys().collect::<Vec<_>>(), [&tasks]);
+    assert_ne!(narrow.artifact_id, whole.artifact_id);
+    assert_eq!(narrow.catch_up_from, whole.catch_up_from);
+    assert_eq!(narrow.rows(&tasks), 5);
+    let bytes = artifact_bytes(port, &narrow);
+    assert!(holds(&bytes, "tenant-1-only task 5"));
+    assert!(!holds(&bytes, "tenant-1-only project"));
+    assert!(!holds(&bytes, "tenant-2-only"));
+
+    let other_grant = fixture.tenant_grant(OTHER_TENANT, 1);
+    let (other, _) = bootstrap_of(&page, port, &other_grant);
+    assert_eq!(other.tables.len(), 3);
+    copied(2);
+    let (other_narrow, _) = bootstrap_of(&page, port, &other_grant);
+    assert_eq!(other_narrow.tables.keys().collect::<Vec<_>>(), [&tasks]);
+    assert_eq!(other_narrow.rows(&tasks), 4);
+
+    fixture.execute(&format!(
+        "UPDATE {} SET done = true WHERE tenant_id = {SMALL_TENANT} AND id = 1",
+        fixture.table("tasks")
+    ));
+    copied(3);
+    let (refreshed, _) = bootstrap_of(&page, port, &grant);
+    assert_eq!(refreshed.tables.keys().collect::<Vec<_>>(), [&tasks]);
+    assert_ne!(refreshed.catch_up_from, narrow.catch_up_from);
+    // The old cut's copy is retired with it, and only that tenant's.
+    assert_ne!(fixture.artifact_state(&narrow.artifact_id), "PUBLISHED");
+    assert_eq!(
+        fixture.artifact_state(&other_narrow.artifact_id),
+        "PUBLISHED"
+    );
+    serving.shutdown();
 }
 
 /// The same deployment over tables keyed by a replica identity index.

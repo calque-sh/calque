@@ -670,7 +670,7 @@ impl LocalBackend {
                 )
                 .map_err(|_| BootstrapHttpError::Unavailable)?;
         }
-        self.note_planned_tables(&plan);
+        self.note_planned_tables(&plan, scope.partition_value());
         Ok(plan)
     }
 }

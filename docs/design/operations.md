@@ -1436,8 +1436,14 @@ at the same cut, encodes it like a cut, and plans it for the next page that
 names the same tables. It keeps the 8 table sets planned most
 recently, copies each again at every new cut once that cut's encodes are
 published, and keeps and retires each with its cut. Each set costs its objects in the store
-and its encodes' CPU, in proportion to its tables' bytes. A partitioned
-scope prepares no such artifact.
+and its encodes' CPU, in proportion to its tables' bytes.
+
+Under a partitioned scope each tenant keeps the 8 sets its own pages were
+planned most recently. Its background stage copies them out of its cut,
+before the cut's own re-encodes, and copies them again at each of its later
+cuts. A copy is re-encoded only when the tenant's artifact is over
+`--tenant-compress-above-bytes`. A restart forgets the sets until a page
+asks for one again.
 
 ## What a restart does to connected clients
 
