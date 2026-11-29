@@ -26,6 +26,14 @@ export const SHAPED_PORT_MIN = 45_600;
 export const SHAPED_PORT_MAX = 45_699;
 /** The shaper's scrub `max-mss`; loopback's own MSS is about 16 KB. */
 const MSS_CLAMP = 1_460;
+
+/**
+ * What a kernel check that finds every shaped port unclamped means when `up`
+ * succeeded: pf evaluated none of loopback's packets.
+ */
+const UNTOUCHED =
+  "pf shaped none of the ports: when `sudo pfctl -s Interfaces -v` lists `lo0 (skip)`, a ruleset loaded since boot skips loopback, and `sudo pfctl -f /etc/pf.conf` reloads macOS's own";
+
 /**
  * dummynet reads its clock in whole milliseconds (ip_dummynet.c), so each
  * crossing of a pipe can fall up to 1 ms short of half the RTT.
@@ -458,10 +466,15 @@ export class KernelShaper {
         `calque-netshape's status after up: ${problems.join("; ")}`,
       );
     this.#before = this.#check();
-    if (!this.#before.passed)
-      throw new Error(
-        `the kernel check before the first sample failed: ${this.#before.problems.join("; ")}`,
+    if (!this.#before.passed) {
+      const untouched = this.#before.shaped.every(
+        (reading) =>
+          reading.mss.length > 0 && reading.mss.every((mss) => mss > MSS_CLAMP),
       );
+      throw new Error(
+        `the kernel check before the first sample failed: ${this.#before.problems.join("; ")}${untouched ? `. ${UNTOUCHED}` : ""}`,
+      );
+    }
   }
 
   /** The kernel check after the last sample: a shaping failure, or null. */

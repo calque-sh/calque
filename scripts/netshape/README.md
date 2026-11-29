@@ -105,3 +105,16 @@ sudo -n /usr/local/libexec/calque-netshape down
 ```
 
 Record `uptime` beside each result.
+
+When `up` succeeds and nothing is shaped, connects under 1 ms and the shaped
+port's MSS about 16 KB as the control's, check whether pf skips loopback:
+
+```sh
+sudo pfctl -s Interfaces -v
+```
+
+`lo0 (skip)` means a ruleset loaded since boot holds `set skip on lo0`, and
+pf evaluates none of loopback's packets. macOS's `/etc/pf.conf` does not, so
+`sudo pfctl -f /etc/pf.conf` reloads it without the skip, keeping the
+com.apple anchors the shaper's rules hang from. The kernel check before a
+shaped run's first sample names this when every shaped port is unclamped.

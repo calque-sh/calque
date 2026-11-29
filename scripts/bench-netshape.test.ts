@@ -579,7 +579,7 @@ test("a kernel check that fails before the first sample stops the run, and down 
   const { calls, shaper } = fakeShaper({ probe: unclamped });
   assert.throws(
     () => shaper.engage([45_601, 45_602]),
-    /^Error: the kernel check before the first sample failed: port 45601: MSS 16332, 16332, 16332, above the clamp's 1460/u,
+    /^Error: the kernel check before the first sample failed: port 45601: MSS 16332, 16332, 16332, above the clamp's 1460.*\. pf shaped none of the ports: when `sudo pfctl -s Interfaces -v` lists `lo0 \(skip\)`/u,
   );
   assert.equal(shaper.down(), true);
   assert.deepEqual(calls.slice(-2), [`${SUDO} down`, `${SUDO} status`]);
