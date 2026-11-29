@@ -732,9 +732,10 @@ stays `204`. The runtime logs
 that starts at 100 ms and doubles to a 5 s cap, each delay drawn from the upper
 half of its step. Each attempt reacquires the fence lease, reopens replication at
 the slot's confirmed position, and replaces the canonical-log connections the
-HTTP backend and snapshot pipeline share. The up to 8 read-only connections
-change builds and bootstrap planners read the log through are not replaced: one
-whose connection closed is dropped, and the next build opens another. Once a
+HTTP backend and snapshot pipeline share. The read-only connections change
+builds and bootstrap planners read the log through, up to `--change-readers`
+(8 by default) and 2, are not replaced: one whose connection closed is
+dropped, and the next build opens another. Once a
 session is re-established it logs
 `CDC replication session re-established` with the elapsed time. `/v1/` is
 served again after its first successful decode cycle. Transactions committed
@@ -1108,8 +1109,9 @@ At most `--max-tenant-builds` preparations run at once, 4 by default. Each
 holds a replication slot and a WAL sender until it reaches its cut, so
 `serve` refuses to start unless PostgreSQL's `max_replication_slots` and
 `max_wal_senders` leave that many plus one free, the one for change capture.
-Each also holds 6 ordinary connections beside the 24 change capture and
-serving may hold, and `serve` refuses to start when the lowest of
+Each also holds 6 ordinary connections beside the ones change capture and
+serving may hold, 16 plus `--change-readers` (24 at its default of 8), and
+`serve` refuses to start when the lowest of
 `max_connections` less its reserved connections, the role's `CONNECTION
 LIMIT` and the database's is below that sum: 48 at the default. A source-wide
 scope counts one preparation, so 2 slots, 2 WAL senders and 30 connections.
@@ -1273,8 +1275,8 @@ streams do not count against it. A bootstrap holds its place while it waits
 for a planner's turn, and the client reports a refused bootstrap instead of
 retrying it, so the default matches `--max-open-streams`: as many clients as
 one process streams to can bootstrap at once. The work behind those
-requests stays bounded by the two planners, the eight log connections of the
-change builds and the change tail.
+requests stays bounded by the two planners, the `--change-readers` log
+connections of the change builds, 8 by default, and the change tail.
 
 The process reads each committed transaction from the canonical log once,
 into a change tail held in memory: the newest records and their encodings,

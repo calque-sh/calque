@@ -887,6 +887,9 @@ pub struct LocalSourceRuntimeConfig<'a> {
     pub lease_ttl: Duration,
     pub ingest_timeout: Duration,
     pub max_transactions_per_batch: usize,
+    /// The canonical-log readers change builds share, each a connection
+    /// opened when one is needed.
+    pub change_readers: usize,
     pub metrics: OperationsMetrics,
     /// The environment variable `database_url` was read from, which a
     /// refusal names so the operator knows what to correct.
@@ -894,7 +897,8 @@ pub struct LocalSourceRuntimeConfig<'a> {
 }
 
 impl<'a> LocalSourceRuntimeConfig<'a> {
-    /// A runtime with the default lease, ingest timeout and batch bound.
+    /// A runtime with the default lease, ingest timeout, batch bound and
+    /// change readers.
     pub fn new(
         database_url: &'a DatabaseUrl,
         state: &'a LocalState,
@@ -909,9 +913,15 @@ impl<'a> LocalSourceRuntimeConfig<'a> {
             lease_ttl: DEFAULT_LEASE_TTL,
             ingest_timeout: DEFAULT_INGEST_TIMEOUT,
             max_transactions_per_batch: DEFAULT_MAX_TRANSACTIONS,
+            change_readers: crate::DEFAULT_CHANGE_READERS,
             metrics: OperationsMetrics::new(),
             database_url_env: None,
         }
+    }
+
+    pub fn with_change_readers(mut self, change_readers: usize) -> Self {
+        self.change_readers = change_readers;
+        self
     }
 
     pub fn with_database_url_env(mut self, name: impl Into<String>) -> Self {
@@ -992,6 +1002,7 @@ fn start_local_source_runtime_sampling(
     let lease_ttl = config.lease_ttl;
     let ingest_timeout = config.ingest_timeout;
     let max_transactions_per_batch = config.max_transactions_per_batch;
+    let change_readers = config.change_readers;
     let metrics = config.metrics;
     let slot_lag = SlotLagSampler::start(
         slot_lag_source,
@@ -1122,7 +1133,7 @@ fn start_local_source_runtime_sampling(
                     let log_readers = {
                         let url = database_url.clone();
                         let state_dir = state_dir.clone();
-                        SourceLogReaders::new(move || {
+                        SourceLogReaders::new(change_readers, move || {
                             PostgresCanonicalLogReader::connect(
                                 url.connection_url(PostgresConnectionFamily::CanonicalReader),
                                 &writer,
@@ -4099,6 +4110,7 @@ mod tests {
                 // miss it. Batching is unchanged.
                 ingest_timeout: Duration::from_secs(2),
                 max_transactions_per_batch: DEFAULT_MAX_TRANSACTIONS,
+                change_readers: crate::DEFAULT_CHANGE_READERS,
                 metrics: OperationsMetrics::new(),
                 database_url_env: None,
             },
@@ -4874,6 +4886,7 @@ mod tests {
                 lease_ttl: Duration::from_secs(3),
                 ingest_timeout: Duration::from_millis(200),
                 max_transactions_per_batch: DEFAULT_MAX_TRANSACTIONS,
+                change_readers: crate::DEFAULT_CHANGE_READERS,
                 metrics,
                 database_url_env: None,
             };
@@ -6729,16 +6742,16 @@ mod tests {
 
     /// A start is refused when the role's or the database's connection limit
     /// is below the connections calque may hold at once, and allowed again
-    /// once it is not.
+    /// once it is not, with fewer preparations or fewer change readers.
     #[test]
     #[ignore = "requires CALQUE_SOURCE_DATABASE_URL or TEST_DATABASE_URL"]
     fn a_connection_limit_below_what_calque_may_hold_refuses_the_start() {
         use crate::tenants::{
-            check_postgres_capacity, ConnectionLimit, TenantError, POSTGRES_CONNECTIONS_PER_BUILD,
-            STEADY_POSTGRES_CONNECTIONS,
+            check_postgres_capacity, steady_postgres_connections, ConnectionLimit, TenantError,
+            POSTGRES_CONNECTIONS_PER_BUILD,
         };
         let fixture = ReconnectFixture::create_with_own_role("connection_limit");
-        let check = |builds| {
+        let check_with = |builds, change_readers| {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -6746,10 +6759,14 @@ mod tests {
                 .block_on(check_postgres_capacity(
                     &fixture.database_url,
                     builds,
+                    change_readers,
                     &fixture.state.names.slot_name,
                 ))
         };
-        let needed = STEADY_POSTGRES_CONNECTIONS + 2 * POSTGRES_CONNECTIONS_PER_BUILD;
+        let check = |builds| check_with(builds, crate::DEFAULT_CHANGE_READERS);
+        let steady = steady_postgres_connections(crate::DEFAULT_CHANGE_READERS);
+        assert_eq!(steady, 24);
+        let needed = steady + 2 * POSTGRES_CONNECTIONS_PER_BUILD;
         check(2).unwrap();
 
         fixture.alter_role(&format!("CONNECTION LIMIT {}", needed - 1));
@@ -6758,13 +6775,53 @@ mod tests {
                 allowed,
                 limit: ConnectionLimit::Role,
                 needed: refused,
+                steady: 24,
+                change_readers: 8,
                 builds: 2,
             }) => assert_eq!((allowed, refused), (needed - 1, needed)),
             other => panic!("{other:?}"),
         }
         check(1).unwrap();
+        check_with(2, crate::DEFAULT_CHANGE_READERS - 1).unwrap();
         fixture.alter_role(&format!("CONNECTION LIMIT {needed}"));
         check(2).unwrap();
+
+        // The smallest start: one change reader beside one preparation.
+        let smallest = steady_postgres_connections(1) + POSTGRES_CONNECTIONS_PER_BUILD;
+        assert_eq!(smallest, 23);
+        fixture.alter_role(&format!("CONNECTION LIMIT {smallest}"));
+        check_with(1, 1).unwrap();
+        check_with(1, 0).unwrap();
+        let refused = check(1).unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                TenantError::ConnectionCapacity {
+                    allowed: 23,
+                    needed: 30,
+                    change_readers: 8,
+                    builds: 1,
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
+        assert!(
+            refused
+                .to_string()
+                .contains("8 of them to read changes for browsers catching up")
+                && refused
+                    .to_string()
+                    .contains("lower --change-readers to 1 or fewer,"),
+            "{refused}"
+        );
+        fixture.alter_role(&format!("CONNECTION LIMIT {}", smallest - 1));
+        let refused = check_with(1, 1).unwrap_err();
+        assert!(
+            refused.to_string().contains("lower --change-readers, or"),
+            "{refused}"
+        );
+        fixture.alter_role("CONNECTION LIMIT -1");
 
         let limit_database = |limit: i64| {
             Client::connect(&fixture.admin_url, postgres::NoTls)
@@ -6789,7 +6846,10 @@ mod tests {
         );
         assert!(
             refused.to_string().contains("CONNECTION LIMIT")
-                && refused.to_string().contains("--max-tenant-builds"),
+                && refused.to_string().contains("--max-tenant-builds")
+                && refused
+                    .to_string()
+                    .contains("lower --change-readers to 6 or fewer,"),
             "{refused}"
         );
         limit_database(-1);

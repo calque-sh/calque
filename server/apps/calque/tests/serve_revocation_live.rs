@@ -2537,9 +2537,10 @@ fn a_stream_whose_client_leaves_while_its_build_waits_frees_its_place() {
 }
 
 /// A batch built from the log holds its plan's room until it is written.
-/// Another build of the plan waits for that room without holding up a fence,
-/// while other plans' builds go ahead; a client that reads none of its batch
-/// holds it only until the write stall bound closes its connection.
+/// Another build of the plan waits for that room without holding up a fence
+/// or the one change reader, so other plans' builds go ahead; a client that
+/// reads none of its batch holds it only until the write stall bound closes
+/// its connection.
 #[test]
 #[ignore = "requires TEST_DATABASE_URL"]
 fn an_unread_batch_holds_its_plans_room_until_the_stall_bound_closes_it() {
@@ -2547,7 +2548,11 @@ fn an_unread_batch_holds_its_plans_room_until_the_stall_bound_closes_it() {
     let fixture = Fixture::new("planroom");
     fixture.seed();
     let relation = fixture.relation();
-    let serving = serve_with(&fixture, 1, &["--change-tail-bytes", "0"]);
+    let serving = serve_with(
+        &fixture,
+        1,
+        &["--change-tail-bytes", "0", "--change-readers", "1"],
+    );
     let port = serving.port;
     let grant = fixture.grant(1);
     let stalled = bootstrap(port, &grant, &relation);

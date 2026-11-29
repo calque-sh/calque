@@ -180,6 +180,12 @@ pub struct ServeCommand {
     /// them. A browser behind what it holds reads the log; 0 holds nothing.
     #[arg(long, value_name = "BYTES", default_value_t = calque_engine::DEFAULT_CHANGE_TAIL_BYTES, value_parser = parse_change_tail_bytes)]
     pub change_tail_bytes: u64,
+    /// PostgreSQL connections that read the change log for browsers further
+    /// behind than --change-tail-bytes holds, each opened when one is first
+    /// needed. Startup checks that PostgreSQL leaves room for all of them;
+    /// with fewer, such browsers wait for one another.
+    #[arg(long, value_name = "COUNT", default_value_t = calque_engine::DEFAULT_CHANGE_READERS, value_parser = parse_change_readers)]
+    pub change_readers: usize,
     /// Lets no browser keep its working set between visits: plans carry no
     /// key to encrypt a stored copy under, so every visit downloads it.
     #[arg(long)]
@@ -310,6 +316,12 @@ pub struct DevCommand {
     /// them. A browser behind what it holds reads the log; 0 holds nothing.
     #[arg(long, value_name = "BYTES", default_value_t = calque_engine::DEFAULT_CHANGE_TAIL_BYTES, value_parser = parse_change_tail_bytes)]
     pub change_tail_bytes: u64,
+    /// PostgreSQL connections that read the change log for browsers further
+    /// behind than --change-tail-bytes holds, each opened when one is first
+    /// needed. Startup checks that PostgreSQL leaves room for all of them;
+    /// with fewer, such browsers wait for one another.
+    #[arg(long, value_name = "COUNT", default_value_t = calque_engine::DEFAULT_CHANGE_READERS, value_parser = parse_change_readers)]
+    pub change_readers: usize,
     /// Lets no browser keep its working set between visits: plans carry no
     /// key to encrypt a stored copy under, so every visit downloads it.
     #[arg(long)]
@@ -435,6 +447,13 @@ fn parse_max_open_streams(value: &str) -> Result<usize, String> {
     match value.parse::<usize>() {
         Ok(count) if (1..=1_000_000).contains(&count) => Ok(count),
         _ => Err("must be a whole number of streams from 1 to 1000000".to_owned()),
+    }
+}
+
+fn parse_change_readers(value: &str) -> Result<usize, String> {
+    match value.parse::<usize>() {
+        Ok(count) if (1..=64).contains(&count) => Ok(count),
+        _ => Err("must be a whole number of connections from 1 to 64".to_owned()),
     }
 }
 
@@ -740,6 +759,8 @@ mod tests {
         assert!(serve(&["--no-stored-rows"]).no_stored_rows);
         assert!(!default.no_compacted_catch_up);
         assert!(serve(&["--no-compacted-catch-up"]).no_compacted_catch_up);
+        assert_eq!(default.change_readers, 8);
+        assert_eq!(serve(&["--change-readers", "1"]).change_readers, 1);
         assert_eq!(default.expected_host, None);
         assert_eq!(default.port, 8787);
 
@@ -851,6 +872,51 @@ mod tests {
         ])
         .unwrap_err();
         assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    /// Both commands open from 1 to 64 change readers, 8 unless told.
+    #[test]
+    fn serve_and_dev_take_a_bounded_count_of_change_readers() {
+        let serve = [
+            "calque",
+            "serve",
+            "--grant-audience",
+            "incident.test",
+            "--grant-verification-key-env",
+            "CALQUE_GRANT_KEY",
+            "--allow-origin",
+            "https://app.example.com",
+        ];
+        let dev = [
+            "calque",
+            "dev",
+            "--table",
+            "public.tasks",
+            "--acknowledge-disposable-source",
+        ];
+        let readers =
+            |command: &[&str], extra: &[&str]| match Cli::try_parse_from([command, extra].concat())
+                .unwrap()
+                .command
+            {
+                Command::Serve(serve) => serve.change_readers,
+                Command::Dev(dev) => dev.change_readers,
+                _ => panic!("expected serve or dev"),
+            };
+        for command in [&serve[..], &dev[..]] {
+            assert_eq!(readers(command, &[]), 8);
+            assert_eq!(readers(command, &["--change-readers", "1"]), 1);
+            assert_eq!(readers(command, &["--change-readers", "64"]), 64);
+            for refused in ["0", "65", "two"] {
+                let error = Cli::try_parse_from([command, &["--change-readers", refused]].concat())
+                    .unwrap_err();
+                assert_eq!(
+                    error.kind(),
+                    clap::error::ErrorKind::ValueValidation,
+                    "{refused}"
+                );
+            }
+        }
     }
 
     #[test]

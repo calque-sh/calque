@@ -349,6 +349,7 @@ impl GenerationSource for DevSource {
         let runtime_owner = format!("local-runtime-{}", Uuid::new_v4().simple());
         let runtime_state_dir = state_store.root().to_path_buf();
         let runtime_database_url_env = command.database.database_url_env.clone();
+        let change_readers = command.change_readers;
         let started = Instant::now();
         let runtime = run_blocking(move || {
             start_local_source_runtime(
@@ -360,7 +361,8 @@ impl GenerationSource for DevSource {
                     runtime_owner,
                 )
                 .with_metrics(runtime_metrics)
-                .with_database_url_env(runtime_database_url_env),
+                .with_database_url_env(runtime_database_url_env)
+                .with_change_readers(change_readers),
                 runtime_head_signal,
             )
             .map_err(DevError::from)
@@ -698,6 +700,7 @@ async fn prepare_and_serve(command: DevCommand) -> Result<(), DevError> {
         } else {
             1
         },
+        command.change_readers,
         &state.names.slot_name,
     )
     .await?;
@@ -1315,6 +1318,7 @@ mod tests {
             max_inflight_requests: calque_engine::DEFAULT_MAX_INFLIGHT_REQUESTS,
             max_open_streams: calque_engine::DEFAULT_MAX_OPEN_STREAMS,
             change_tail_bytes: calque_engine::DEFAULT_CHANGE_TAIL_BYTES,
+            change_readers: calque_engine::DEFAULT_CHANGE_READERS,
             no_stored_rows: false,
             no_compacted_catch_up: false,
             recut: crate::cli::RecutOptions::default(),

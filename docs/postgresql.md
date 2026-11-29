@@ -342,19 +342,6 @@ publication, `calque_sync` the role.
 | `PUBLICATION_OPERATION_MISSING` | The publication leaves out `INSERT`, `UPDATE`, `DELETE` or `TRUNCATE`. | `ALTER PUBLICATION calque_app SET (publish = 'insert, update, delete, truncate')` |
 | `PUBLICATION_VIA_PARTITION_ROOT_UNSUPPORTED` | The publication sets `publish_via_partition_root`. | `ALTER PUBLICATION calque_app SET (publish_via_partition_root = false)` |
 | `TABLE_MISSING`, `TABLE_NOT_INSPECTED` | A `--table` names no table in the database, or no table the inspection could read. | Write the table as `schema.name`, as `public.tasks`, and check it with `\dt public.*`. |
-
-`calque dev` and `calque serve` also refuse to start when PostgreSQL could not
-hold every preparation they may run at once beside change capture. Each
-preparation holds a replication slot, a WAL sender and 6 ordinary
-connections, and change capture and serving hold one slot, one WAL sender and
-up to 24 connections. A server whose scope is source-wide runs one
-preparation at a time, so it needs 2 slots, 2 WAL senders and 30
-connections. One whose scope is partitioned runs up to
-`--max-tenant-builds`, 4 by default, so it needs 5, 5 and 48. The slots and
-WAL senders must be free. The connections are checked against the lowest of
-`max_connections` less the connections it reserves, the role's `CONNECTION
-LIMIT` and the database's. Your application's connections count against the
-same limits, so leave room for them.
 | `TABLE_NOT_IN_PUBLICATION` | The table exists but the publication does not list it. | `ALTER PUBLICATION calque_app ADD TABLE public.tasks` |
 | `RELATION_KIND_UNSUPPORTED` | The table is a view, a partitioned table or a partition. | Enroll an ordinary table instead, such as a projection table that your application keeps in step. |
 | `TABLE_NOT_PERMANENT` | The table is `UNLOGGED` or temporary. | `ALTER TABLE tasks SET LOGGED` |
@@ -370,6 +357,25 @@ same limits, so leave room for them.
 | `TYPE_CODEC_UNSUPPORTED` | A column has a type outside the list above, such as an array or a range. | Leave the column out of the publication's column list, change the type, as in `ALTER TABLE tasks ALTER COLUMN tags TYPE jsonb USING to_jsonb(tags)`, or enroll a projection table without the column. |
 | `GENERATED_COLUMN_UNSUPPORTED` | A published column is generated. | Leave it out of the publication's column list. For a stored one, `ALTER TABLE tasks ALTER COLUMN total DROP EXPRESSION` keeps its values in an ordinary column. PostgreSQL does not allow that on a virtual one: add an ordinary column, copy the values into it, drop the generated column and rename the new one. |
 | `DATE_STYLE_UNSUPPORTED`, `TIME_ZONE_UNSUPPORTED`, `BYTEA_OUTPUT_UNSUPPORTED` | A connection pooler dropped the startup parameters Calque sends. | Connect to PostgreSQL directly, not through the pooler. |
+
+`calque dev` and `calque serve` also refuse to start when PostgreSQL could not
+hold every preparation they may run at once beside change capture. Each
+preparation holds a replication slot, a WAL sender and 6 ordinary
+connections. Change capture and serving hold one slot, one WAL sender and up
+to 16 connections plus `--change-readers`, 8 by default: the connections that
+read changes for browsers further behind than the server keeps in memory. A
+server whose scope is source-wide runs one preparation at a time, so it needs
+2 slots, 2 WAL senders and 30 connections. One whose scope is partitioned runs
+up to `--max-tenant-builds`, 4 by default, so it needs 5, 5 and 48. The slots
+and WAL senders must be free. The connections are checked against the lowest
+of `max_connections` less the connections it reserves, the role's `CONNECTION
+LIMIT` and the database's. Your application's connections count against the
+same limits, so leave room for them.
+
+On a plan that allows fewer connections, `--change-readers 1` brings a
+source-wide server down to 23, and when fewer change readers would fit, the
+refusal says how many. Browsers that read changes from PostgreSQL rather than
+from that memory then wait for one another.
 
 Two refusals come from PostgreSQL and carry no code. `must be owner of table
 tasks`, from `CREATE PUBLICATION` in `psql`, means the role running it neither

@@ -45,7 +45,7 @@ pub use limits::{
     DEFAULT_CHANGE_TAIL_BYTES, DEFAULT_MAX_INFLIGHT_REQUESTS, DEFAULT_MAX_OPEN_STREAMS,
     LOCAL_ACTIVE_ARTIFACT_CAPACITY_BYTES, LOCAL_LONG_POLL_TIMEOUT_MS, MAX_LOCAL_ARTIFACT_BYTES,
 };
-pub use log_readers::SourceLogReaders;
+pub use log_readers::{SourceLogReaders, DEFAULT_CHANGE_READERS};
 /// Re-exported because `MountedCommands` is built from these and a caller that
 /// mounts commands must be able to name them without taking its own dependency
 /// edge on `mutation-api`.

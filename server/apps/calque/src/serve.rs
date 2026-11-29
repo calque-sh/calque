@@ -366,6 +366,7 @@ async fn serve_configured(
         } else {
             1
         },
+        command.change_readers,
         &state.names.slot_name,
     )
     .await?;
@@ -384,6 +385,7 @@ async fn serve_configured(
         max_active_plans: command.max_active_plans,
         max_open_streams,
         change_tail_bytes: command.change_tail_bytes,
+        change_readers: command.change_readers,
         no_stored_rows: command.no_stored_rows,
         no_compacted_catch_up: command.no_compacted_catch_up,
         database_url,
@@ -545,6 +547,7 @@ struct ServeSource {
     max_active_plans: usize,
     max_open_streams: usize,
     change_tail_bytes: u64,
+    change_readers: usize,
     no_stored_rows: bool,
     no_compacted_catch_up: bool,
     database_url: DatabaseUrl,
@@ -671,6 +674,7 @@ impl GenerationSource for ServeSource {
         let runtime_metrics = metrics.clone();
         let runtime_state_dir = state_store.root().to_path_buf();
         let runtime_database_url_env = config.source.database_url_env.clone();
+        let change_readers = self.change_readers;
         let runtime = run_blocking(move || {
             start_local_source_runtime(
                 runtime_prepared,
@@ -681,7 +685,8 @@ impl GenerationSource for ServeSource {
                     owner,
                 )
                 .with_metrics(runtime_metrics)
-                .with_database_url_env(runtime_database_url_env),
+                .with_database_url_env(runtime_database_url_env)
+                .with_change_readers(change_readers),
                 runtime_head_signal,
             )
         })

@@ -14,9 +14,9 @@ use std::{
 use canonical_log::{LogError, PostgresCanonicalLogReader};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-/// The most canonical-log readers one process opens for change builds that
-/// the change tail cannot serve.
-pub(crate) const MAX_LOG_READERS: usize = 8;
+/// The canonical-log readers one process opens, unless told otherwise, for
+/// change builds that the change tail cannot serve.
+pub const DEFAULT_CHANGE_READERS: usize = 8;
 /// One for each bootstrap planner that may run at once.
 pub(crate) const PLANNER_LOG_READERS: usize = crate::backend::MAX_CONCURRENT_PLANNERS;
 
@@ -46,7 +46,10 @@ pub struct SourceLogReaders {
 }
 
 impl SourceLogReaders {
+    /// `change_readers` bounds the pool change builds read through, and a
+    /// bound of 0 is taken as 1.
     pub(crate) fn new(
+        change_readers: usize,
         connect: impl Fn() -> Result<PostgresCanonicalLogReader, LogError> + Send + Sync + 'static,
     ) -> Self {
         let connect: Connect<PostgresCanonicalLogReader> = Arc::new(connect);
@@ -55,7 +58,7 @@ impl SourceLogReaders {
             LogReaders::new(capacity, move || connect())
         };
         Self {
-            changes: pool(MAX_LOG_READERS),
+            changes: pool(change_readers.max(1)),
             planners: pool(PLANNER_LOG_READERS),
             tail: pool(1),
             tenants: pool(1),
@@ -199,7 +202,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_build_does_not_wait_for_another_build_holding_a_reader() {
-        let (readers, opened) = pool(MAX_LOG_READERS);
+        let (readers, opened) = pool(DEFAULT_CHANGE_READERS);
         let held = readers.acquire().await.unwrap();
         let second = tokio::time::timeout(Duration::from_secs(5), readers.acquire())
             .await
@@ -211,7 +214,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_reader_put_back_is_handed_out_again_rather_than_another_opened() {
-        let (readers, opened) = pool(MAX_LOG_READERS);
+        let (readers, opened) = pool(DEFAULT_CHANGE_READERS);
         let first = readers.acquire().await.unwrap().id;
         let again = readers.acquire().await.unwrap().id;
         assert_eq!(first, again);
@@ -220,7 +223,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_reader_whose_connection_closed_is_not_handed_out_again() {
-        let (readers, opened) = pool(MAX_LOG_READERS);
+        let (readers, opened) = pool(DEFAULT_CHANGE_READERS);
         let first = readers.acquire().await.unwrap();
         let first_id = first.id;
         drop(first);
@@ -241,27 +244,47 @@ mod tests {
 
     #[tokio::test]
     async fn with_every_reader_taken_the_next_request_waits_rather_than_opens_another() {
-        let (readers, opened) = pool(MAX_LOG_READERS);
-        let mut held = Vec::new();
-        for _ in 0..MAX_LOG_READERS {
-            held.push(readers.acquire().await.unwrap());
-        }
-        let waiting = tokio::spawn({
-            let readers = Arc::clone(&readers);
-            async move { readers.acquire().await.map(|reader| reader.id) }
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!waiting.is_finished());
-        assert_eq!(opened.count.load(Ordering::Acquire), MAX_LOG_READERS);
+        for capacity in [1, DEFAULT_CHANGE_READERS] {
+            let (readers, opened) = pool(capacity);
+            let mut held = Vec::new();
+            for _ in 0..capacity {
+                held.push(readers.acquire().await.unwrap());
+            }
+            let waiting = tokio::spawn({
+                let readers = Arc::clone(&readers);
+                async move { readers.acquire().await.map(|reader| reader.id) }
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!waiting.is_finished());
+            assert_eq!(opened.count.load(Ordering::Acquire), capacity);
 
-        let released = held.pop().unwrap().id;
-        let got = tokio::time::timeout(Duration::from_secs(5), waiting)
-            .await
-            .expect("a reader put back admits the waiting request")
-            .unwrap()
-            .unwrap();
-        assert_eq!(got, released);
-        assert_eq!(opened.count.load(Ordering::Acquire), MAX_LOG_READERS);
+            let released = held.pop().unwrap().id;
+            let got = tokio::time::timeout(Duration::from_secs(5), waiting)
+                .await
+                .expect("a reader put back admits the waiting request")
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, released);
+            assert_eq!(opened.count.load(Ordering::Acquire), capacity);
+        }
+    }
+
+    #[test]
+    fn the_change_pool_holds_as_many_readers_as_it_is_given_and_never_none() {
+        let capacity = |change_readers| {
+            let readers =
+                SourceLogReaders::new(change_readers, || Err(LogError::PostgresUnavailable));
+            [
+                &readers.changes,
+                &readers.planners,
+                &readers.tail,
+                &readers.tenants,
+            ]
+            .map(|pool| pool.permits.available_permits())
+        };
+        assert_eq!(capacity(3), [3, PLANNER_LOG_READERS, 1, 1]);
+        assert_eq!(capacity(DEFAULT_CHANGE_READERS)[0], DEFAULT_CHANGE_READERS);
+        assert_eq!(capacity(0)[0], 1);
     }
 
     #[tokio::test]

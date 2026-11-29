@@ -166,11 +166,13 @@ pub enum TenantError {
         free_senders: i64,
         needed: i64,
     },
-    #[error("PostgreSQL lets calque's role open {allowed} connections, set by {limit}; calque may hold {needed}: {steady} to capture changes and serve, and {per_build} for each of {builds} preparations at once. Raise that limit, or, with a partitioned scope, lower --max-tenant-builds.", steady = STEADY_POSTGRES_CONNECTIONS, per_build = POSTGRES_CONNECTIONS_PER_BUILD)]
+    #[error("PostgreSQL lets calque's role open {allowed} connections, set by {limit}; calque may hold {needed}: {steady} to capture changes and serve, {change_readers} of them to read changes for browsers catching up, and {per_build} for each of {builds} preparations at once. Raise that limit, lower --change-readers{fits}, or, with a partitioned scope, lower --max-tenant-builds.", per_build = POSTGRES_CONNECTIONS_PER_BUILD, fits = ChangeReadersThatFit::of(.change_readers, .needed, .allowed))]
     ConnectionCapacity {
         allowed: i64,
         limit: ConnectionLimit,
         needed: i64,
+        steady: i64,
+        change_readers: usize,
         builds: i64,
     },
     #[error("tenant task failed")]
@@ -179,11 +181,15 @@ pub enum TenantError {
 
 /// Ordinary connections one process may hold beside its preparations: the
 /// source's lease, session, publication watch and enum check (4), the change
-/// log's writers and receipts (4), its readers (8 for changes, 2 for
-/// planners, 1 for the tail, 1 for tenants), the slot lag sampler,
+/// log's writers and receipts (4), its readers (`change_readers` for changes,
+/// 2 for planners, 1 for the tail, 1 for tenants), the slot lag sampler,
 /// mutations, the authorization fence, and one short-lived check.
-pub const STEADY_POSTGRES_CONNECTIONS: i64 =
-    12 + (crate::log_readers::MAX_LOG_READERS + crate::log_readers::PLANNER_LOG_READERS + 2) as i64;
+pub fn steady_postgres_connections(change_readers: usize) -> i64 {
+    let readers = change_readers
+        .max(1)
+        .saturating_add(crate::log_readers::PLANNER_LOG_READERS + 2);
+    i64::try_from(readers).map_or(i64::MAX, |readers| readers.saturating_add(12))
+}
 
 /// Ordinary connections one preparation holds: its control, DDL guard and
 /// pressure connections, two copy workers, and the registry check after its
@@ -191,7 +197,7 @@ pub const STEADY_POSTGRES_CONNECTIONS: i64 =
 pub const POSTGRES_CONNECTIONS_PER_BUILD: i64 = 6;
 
 /// Refuses to start when PostgreSQL cannot hold `builds` preparations at once
-/// beside change capture.
+/// beside change capture and `change_readers` readers of its changes.
 ///
 /// Each preparation holds a replication slot and a WAL sender until it reaches
 /// its cut, and change capture holds one more of each. `cdc_slot` is this
@@ -202,6 +208,7 @@ pub const POSTGRES_CONNECTIONS_PER_BUILD: i64 = 6;
 pub async fn check_postgres_capacity(
     database_url: &DatabaseUrl,
     builds: usize,
+    change_readers: usize,
     cdc_slot: &str,
 ) -> Result<(), TenantError> {
     let database_url = database_url.clone();
@@ -246,9 +253,10 @@ pub async fn check_postgres_capacity(
             needed,
         });
     }
+    let steady = steady_postgres_connections(change_readers);
     let needed = builds
         .saturating_mul(POSTGRES_CONNECTIONS_PER_BUILD)
-        .saturating_add(STEADY_POSTGRES_CONNECTIONS);
+        .saturating_add(steady);
     let limits = [
         (Some(row.get::<_, i64>(2)), ConnectionLimit::Server),
         (
@@ -270,10 +278,37 @@ pub async fn check_postgres_capacity(
             allowed,
             limit,
             needed,
+            steady,
+            change_readers: change_readers.max(1),
             builds,
         });
     }
     Ok(())
+}
+
+/// The most change readers a refused start would fit with, when lowering them
+/// is enough.
+struct ChangeReadersThatFit(Option<i64>);
+
+impl ChangeReadersThatFit {
+    fn of(change_readers: &usize, needed: &i64, allowed: &i64) -> Self {
+        let short = needed.saturating_sub(*allowed);
+        Self(
+            i64::try_from(*change_readers)
+                .ok()
+                .map(|readers| readers.saturating_sub(short))
+                .filter(|fits| *fits >= 1),
+        )
+    }
+}
+
+impl std::fmt::Display for ChangeReadersThatFit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(fits) => write!(formatter, " to {fits} or fewer"),
+            None => Ok(()),
+        }
+    }
 }
 
 /// What caps the connections calque's role may open.

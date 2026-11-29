@@ -550,6 +550,10 @@ fn serve(fixture: &Fixture) -> Serving {
 /// the CLI round trip below configures it with the key `calque-dev-grant`
 /// wrote, as an operator would.
 fn serve_with_key(fixture: &Fixture, key_environment: &str) -> Serving {
+    serve_with_arguments(fixture, key_environment, &[])
+}
+
+fn serve_with_arguments(fixture: &Fixture, key_environment: &str, extra: &[&str]) -> Serving {
     let port = reserved_port();
     let started = Instant::now();
     let mut child = Command::new(env!("CARGO_BIN_EXE_calque"))
@@ -574,6 +578,7 @@ fn serve_with_key(fixture: &Fixture, key_environment: &str) -> Serving {
                 .iter()
                 .flat_map(|role| ["--command-role", role]),
         )
+        .args(extra)
         .env(DATABASE_ENV, &fixture.serve_url)
         .env(GRANT_KEY_ENV, key_environment)
         .stdout(Stdio::piped())
@@ -1765,6 +1770,71 @@ fn a_role_that_owns_no_table_serves_writes_and_destroys_without_dropping_the_pub
         ),
         0
     );
+    fixture.drop_source();
+}
+
+/// A role held to fewer connections than `serve` may open by default is
+/// refused with the change readers that would fit, and served with them:
+/// enrollment, preparation, change capture, a bootstrap and a write with its
+/// echo all stay within the role's limit.
+#[test]
+#[ignore = "requires TEST_DATABASE_URL"]
+fn a_role_held_to_23_connections_is_served_with_one_change_reader() {
+    let _exclusive = exclusive();
+    let fixture = Fixture::least_privilege("connlimit");
+    fixture.publish();
+    Client::connect(&fixture.owner_url, NoTls)
+        .unwrap()
+        .batch_execute(&format!(
+            "ALTER ROLE {} CONNECTION LIMIT 23",
+            fixture.least_privilege.as_deref().unwrap()
+        ))
+        .unwrap();
+
+    let refused = serve_until_exit(&fixture);
+    assert!(
+        refused.contains("PostgreSQL lets calque's role open 23 connections")
+            && refused.contains("calque may hold 30")
+            && refused.contains("lower --change-readers to 1 or fewer,"),
+        "{refused}"
+    );
+
+    let serving = serve_with_arguments(
+        &fixture,
+        &fixture.issuer.verification_key_environment().unwrap(),
+        &["--change-readers", "1"],
+    );
+    let grant = fixture.grant(
+        vec![capability(
+            &fixture.tasks(),
+            &[GrantCommandOperation::Update],
+        )],
+        1,
+        unix_seconds(),
+        600,
+    );
+    let plan = bootstrap(
+        serving.port,
+        &grant,
+        &[
+            format!("public.{}", fixture.tasks()),
+            format!("public.{}", fixture.notes()),
+        ],
+    );
+    let written = update(
+        &plan,
+        plan.table(&fixture.tasks()),
+        row_id(0),
+        "title",
+        "written within 23 connections",
+    );
+    let mutation_id = written.mutation_id.clone();
+    assert_eq!(
+        outcome_code(&post_mutation(serving.port, &grant, &plan, written)),
+        MutationOutcomeCode::AcceptedAwaitingCanonicalEcho as i32
+    );
+    fixture.await_echo(&mutation_id);
+    assert!(serving.shutdown(), "serve must exit cleanly on SIGTERM");
     fixture.drop_source();
 }
 
