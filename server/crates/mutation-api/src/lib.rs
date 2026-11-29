@@ -346,6 +346,11 @@ pub fn resolve_acknowledgements(
 /// these receipts. Call this after canonical append and before acknowledging
 /// the corresponding WAL position. Replays at the same cursor are idempotent;
 /// assigning a receipt to a different cursor fails closed.
+///
+/// Every source of a database decodes every marker, because a logical message
+/// belongs to no publication. A marker whose receipts are all bound to another
+/// source or epoch, by the transaction it names, is that one's to mark: it
+/// marks nothing here and returns 0.
 pub fn mark_canonical_receipts(
     client: &mut Client,
     cursor_codec: &CursorCodec,
@@ -390,13 +395,25 @@ pub fn mark_canonical_receipts(
         )
         .map_err(MutationBatchError::CanonicalReceiptState)?;
     if rows.len() != mutation_ids.len() {
-        return Err(MutationBatchError::CanonicalReceiptBindingMismatch);
+        let bound_elsewhere = transaction
+            .query(
+                "SELECT server_transaction_id FROM calque_internal.mutation_receipts \
+                 WHERE mutation_id = ANY($3) AND (source_id <> $1 OR source_epoch <> $2)",
+                &[&source_id.as_str(), &source_epoch.as_str(), &ids],
+            )
+            .map_err(MutationBatchError::CanonicalReceiptState)?;
+        let of_another_source = bound_elsewhere.len() == mutation_ids.len()
+            && bound_elsewhere
+                .iter()
+                .all(|row| names_transaction(row.get::<_, Vec<u8>>(0), server_transaction_id));
+        return if of_another_source {
+            Ok(0)
+        } else {
+            Err(MutationBatchError::CanonicalReceiptBindingMismatch)
+        };
     }
     for row in &rows {
-        let stored_transaction_id = row.get::<_, Vec<u8>>(1);
-        if stored_transaction_id.len() != server_transaction_id.len()
-            || !bool::from(stored_transaction_id.ct_eq(server_transaction_id.as_slice()))
-        {
+        if !names_transaction(row.get::<_, Vec<u8>>(1), server_transaction_id) {
             return Err(MutationBatchError::CanonicalReceiptBindingMismatch);
         }
         let existing = row.get::<_, Option<Vec<u8>>>(2);
@@ -429,6 +446,11 @@ pub fn mark_canonical_receipts(
         .commit()
         .map_err(MutationBatchError::CanonicalReceiptState)?;
     usize::try_from(updated).map_err(|_| MutationBatchError::InvalidRequest)
+}
+
+fn names_transaction(stored: Vec<u8>, server_transaction_id: &[u8; 16]) -> bool {
+    stored.len() == server_transaction_id.len()
+        && bool::from(stored.ct_eq(server_transaction_id.as_slice()))
 }
 
 pub trait MutationCommand: Send + Sync + 'static {
@@ -1726,6 +1748,92 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    #[test]
+    #[ignore = "requires CALQUE_TEST_DATABASE_URL with wal_level=logical"]
+    fn a_marker_marks_only_receipts_of_its_source_and_epoch() {
+        let url = std::env::var("CALQUE_TEST_DATABASE_URL")
+            .expect("CALQUE_TEST_DATABASE_URL must be set");
+        let mut client = Client::connect(&url, postgres::NoTls).unwrap();
+        install_metadata(&mut client).unwrap();
+        let codec = CursorCodec::new([7; 32]).unwrap();
+        let epoch = SourceEpoch::new("epoch-live").unwrap();
+        let cursor = codec.encode(&CursorPosition {
+            source_epoch: epoch.clone(),
+            sequence: 2,
+        });
+        let tag = Uuid::new_v4().simple().to_string();
+        let id = |name: &str| MutationId::new(format!("{name}-{tag}")).unwrap();
+        let mut insert = |name: &str, source: &str, epoch: &str, transaction: u8| {
+            client
+                .execute(
+                    "INSERT INTO calque_internal.mutation_receipts (
+                         mutation_id, source_id, source_epoch, authorization_generation,
+                         authorization_policy_hash, authorization_scope_hash,
+                         command_name, command_version, canonical_input_sha256,
+                         server_transaction_id, device_id
+                     ) VALUES ($1, $2, $3, 1, $4, $4, 'test.mark', 1, $4, $5, 'device')",
+                    &[
+                        &id(name).as_str(),
+                        &source,
+                        &epoch,
+                        &&[1_u8; 32][..],
+                        &&[transaction; 16][..],
+                    ],
+                )
+                .unwrap();
+        };
+        insert("own", source_id().as_str(), epoch.as_str(), 1);
+        insert("other-source", "source-other", epoch.as_str(), 1);
+        insert("other-epoch", source_id().as_str(), "epoch-before", 1);
+        insert("of-another-transaction", "source-other", epoch.as_str(), 2);
+        let mut mark = |names: &[&str], transaction: u8| {
+            mark_canonical_receipts(
+                &mut client,
+                &codec,
+                &source_id(),
+                &epoch,
+                &[transaction; 16],
+                &names.iter().map(|name| id(name)).collect(),
+                &cursor,
+            )
+        };
+
+        let mismatched = |marked: Result<usize, MutationBatchError>| {
+            matches!(
+                marked,
+                Err(MutationBatchError::CanonicalReceiptBindingMismatch)
+            )
+        };
+        for elsewhere in ["other-source", "other-epoch"] {
+            assert_eq!(mark(&[elsewhere], 1).unwrap(), 0, "{elsewhere}");
+            assert!(mismatched(mark(&[elsewhere], 2)), "{elsewhere}");
+            assert!(mismatched(mark(&["own", elsewhere], 1)), "{elsewhere}");
+            assert!(mismatched(mark(&["absent", elsewhere], 1)), "{elsewhere}");
+        }
+        assert_eq!(mark(&["other-source", "other-epoch"], 1).unwrap(), 0);
+        assert!(mismatched(mark(
+            &["other-source", "of-another-transaction"],
+            1
+        )));
+        assert!(mismatched(mark(&["absent"], 1)));
+        assert!(mismatched(mark(&["own"], 2)));
+        assert_eq!(mark(&["own"], 1).unwrap(), 1);
+
+        let marked: Vec<String> = client
+            .query(
+                "DELETE FROM calque_internal.mutation_receipts
+                  WHERE mutation_id LIKE '%' || $1
+                  RETURNING CASE WHEN observed_canonical_cursor IS NULL THEN '' ELSE mutation_id END",
+                &[&tag],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .filter(|id: &String| !id.is_empty())
+            .collect();
+        assert_eq!(marked, [id("own").to_string()]);
     }
 
     #[test]

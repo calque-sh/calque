@@ -146,10 +146,11 @@ fn slot_confirmed_lsn(client: &mut Client, slot: &str) -> u64 {
 ///
 /// `pgoutput` delivers transactional logical messages to every slot on the
 /// database, and publication filtering does not apply to them, so a
-/// `sync.mutation.v1` marker one test emits is decoded by any other session
-/// reading at the time and refused as `CanonicalReceiptBindingMismatch`. The
-/// lock lives in the database because the stream does; PostgreSQL releases it
-/// when this connection closes, including in a panicking test.
+/// `sync.mutation.v1` marker one test emits without its receipt is decoded by
+/// any other session reading at the time and refused as
+/// `CanonicalReceiptBindingMismatch`. The lock lives in the database because
+/// the stream does; PostgreSQL releases it when this connection closes,
+/// including in a panicking test.
 ///
 /// It covers only this binary. `takeover_matrix` emits markers without it,
 /// which is safe only while cargo runs test binaries one at a time against a
@@ -757,6 +758,71 @@ impl GroupFixture {
         xids
     }
 
+    /// Commits one row with the mutation marker of a transaction whose receipt
+    /// this fixture may or may not write.
+    fn commit_marked(&mut self, mutation_id: &str, server_transaction_id: &[u8; 16]) {
+        let marker = MutationLogicalMarker {
+            protocol_version: 1,
+            mutation_ids: vec![mutation_id.to_owned()],
+            server_transaction_id: server_transaction_id.to_vec(),
+        }
+        .encode_to_vec();
+        let mut transaction = self.source.transaction().unwrap();
+        transaction
+            .execute(
+                &format!("INSERT INTO public.{} VALUES (1, 'marked')", self.table),
+                &[],
+            )
+            .unwrap();
+        transaction
+            .query_one(
+                "SELECT pg_logical_emit_message(true, $1, $2::bytea)",
+                &[&"sync.mutation.v1", &marker],
+            )
+            .unwrap();
+        transaction.commit().unwrap();
+    }
+
+    /// The receipt of a mutation `source_id` accepted.
+    fn insert_receipt(
+        client: &mut Client,
+        mutation_id: &str,
+        server_transaction_id: &[u8; 16],
+        source_id: &str,
+        epoch: &SourceEpoch,
+    ) {
+        client
+            .execute(
+                "INSERT INTO calque_internal.mutation_receipts (
+                     mutation_id, source_id, source_epoch, authorization_generation,
+                     authorization_policy_hash, authorization_scope_hash,
+                     command_name, command_version, canonical_input_sha256,
+                     server_transaction_id, device_id
+                 ) VALUES ($1, $2, $3, 1, $4, $4, 'test.commit', 1, $4, $5, 'device')",
+                &[
+                    &mutation_id,
+                    &source_id,
+                    &epoch.as_str(),
+                    &&[17_u8; 32][..],
+                    &&server_transaction_id[..],
+                ],
+            )
+            .unwrap();
+    }
+
+    /// Deletes the mutation's receipt, and returns the cursor it was marked
+    /// with.
+    fn take_receipt(&mut self, mutation_id: &str) -> Option<Vec<u8>> {
+        self.source
+            .query_one(
+                "DELETE FROM calque_internal.mutation_receipts WHERE mutation_id = $1
+                 RETURNING observed_canonical_cursor",
+                &[&mutation_id],
+            )
+            .unwrap()
+            .get(0)
+    }
+
     /// The canonical log's xids in sequence order, and the durable checkpoint.
     fn canonical_state(&self) -> (Vec<i64>, u64) {
         let mut control = Client::connect(&self.control_url, NoTls).unwrap();
@@ -912,6 +978,35 @@ impl GroupFixture {
             ))
             .unwrap();
     }
+}
+
+/// Two Calque sources of one database each decode the other's markers.
+#[test]
+#[ignore = "requires CALQUE_SOURCE_DATABASE_URL or TEST_DATABASE_URL"]
+fn a_marker_of_another_source_is_appended_and_marks_nothing() {
+    let _logical_stream = LogicalStreamLock::acquire(&database_url().unwrap());
+    let mut fixture = GroupFixture::start("other_source");
+    install_metadata(&mut fixture.source).unwrap();
+    let mutation_id = format!("mutation-{}", unique_suffix());
+    let epoch = fixture.epoch.clone();
+    GroupFixture::insert_receipt(
+        &mut fixture.source,
+        &mutation_id,
+        &[61; 16],
+        "other-source",
+        &epoch,
+    );
+    fixture.commit_marked(&mutation_id, &[61; 16]);
+    fixture.commit_each(&[2]);
+    let mut session = fixture.establish();
+
+    let stats = session
+        .ingest_bounded(&fixture.registry, &fixture.policy, fixture.config(2))
+        .unwrap();
+    assert_eq!(stats.committed_transactions, 2);
+    assert_eq!(session.slot().confirmed_flush_lsn, stats.flushed_lsn);
+    assert_eq!(fixture.take_receipt(&mutation_id), None);
+    fixture.remove(session);
 }
 
 #[test]

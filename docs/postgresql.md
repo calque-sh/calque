@@ -1,6 +1,6 @@
 # What Calque needs from PostgreSQL
 
-PostgreSQL must be version 18 with logical WAL, free replication-slot and
+PostgreSQL must be version 17 or 18 with logical WAL, free replication-slot and
 WAL-sender capacity, and UTF-8. Calque opens every connection with
 `TimeZone=UTC`, `DateStyle=ISO,MDY`, `bytea_output=hex` and
 `extra_float_digits=1`, so a role's or database's own defaults for them do not

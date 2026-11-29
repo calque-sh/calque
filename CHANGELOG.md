@@ -2,7 +2,7 @@
 
 Every `@calque` package, the `calque` binary and the
 `ghcr.io/calque-sh/calque` image share one version, and each release below
-covers all of them. Calque is pre-alpha: a minor version may break
+covers all of them. Calque is alpha: a minor version may break
 configurations, stored state and APIs, and its section says how.
 
 ## 0.4.0 (2026-11-17)

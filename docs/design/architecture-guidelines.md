@@ -1,33 +1,35 @@
 # Calque architecture
 
-This document defines the state model and target architecture for the pre-alpha.
+This document defines the state model and target architecture for the alpha.
 
 ## Supported profile
 
 - PostgreSQL 17 and 18 are the supported source versions; the benchmarks run on 18.
 - Chrome or Chromium on a 16 GiB reference client is the supported browser profile.
-- The pre-alpha feasibility path is a Calque-owned direct columnar local-query
-  engine. Generated, typed Calque facades are the only public collection,
+- The query engine is Calque's own direct columnar one. Generated, typed Calque facades are the only public collection,
   query, subscription, and mutation surface.
 - React is the official UI integration; the synchronization core remains framework-neutral.
 - One active Calque server owns each PostgreSQL source. Automatic HA is not required.
 - One client visibility cohort and every public query, dependency graph, derived
   query, join, group, or aggregate may contain collections from exactly one
   PostgreSQL source. Separate source roots may coexist only when no public query
-  can combine them; cross-source querying is outside the pre-alpha.
+  can combine them; cross-source querying is outside the alpha.
 - Deployment is a self-hosted Docker composition. Extra control-database and S3-compatible object-storage containers are acceptable.
 - Application configuration is authored in `calque.config.json` and compiled into a deterministic static manifest.
-- Pre-alpha APIs have no compatibility guarantee.
+- Alpha APIs have no compatibility guarantee. A release upgrades the state of the one before it in place.
 
-## Not built in the pre-alpha
+## Not built in the alpha
 
 The rest of this document is the target. These parts of it are not built:
 
 - Activation by mounted query: the client starts loading when it is
   constructed (`ColumnarSession`'s constructor in
   `client/packages/client/src/columnar/session.ts`), and one artifact carries
-  every collection (`bindColumnarPlan` in
-  `client/packages/client/src/columnar/plan-binding.ts`).
+  every collection its bindings name (`bindColumnarPlan` in
+  `client/packages/client/src/columnar/plan-binding.ts`). A page whose bindings
+  name fewer tables than its source-wide scope serves downloads an artifact of
+  those tables once one is published; a partitioned scope's pages download
+  every served table of their tenant.
 - Parameterized collections, and scopes narrower than the source other than
   one tenant: a scope is source-wide or partitioned by one grant attribute,
   and a partitioned grant names exactly one tenant (`scope` in
@@ -51,15 +53,12 @@ The rest of this document is the target. These parts of it are not built:
   serves as 1 s (`LOCAL_LONG_POLL_TIMEOUT_MS` in
   `server/crates/calque-engine/src/limits.rs`), then asks again
   (`client/packages/worker/src/columnar-live.ts`).
-- Live delivery to many clients within its target: one process reads each
-  commit once and encodes it once per scope for up to 4,096 clients, but
-  resolves, frames and writes each client's batch on its own. In directional
-  runs a page's commit-to-paint median did not move with
-  100 other clients at 220 transactions a second, and rose from 15.6 to
-  40.3 ms with 3,000 at 10, beyond the run's error bar; the same machine's
-  loopback delays a message about as much among 3,000 connections with no
-  calque in it
-  ([operations](operations.md#how-many-clients-one-process-serves)).
+- Live delivery to many clients whose cost does not grow with them: one
+  process reads each commit once and encodes it once per scope for up to 4,096
+  clients, but resolves, frames and writes each client's batch on its own
+  ([operations](operations.md#how-many-clients-one-process-serves)). On one
+  host it meets its target against that host's own fan-out; the target's
+  absolute clause has not been run with the other clients on another host.
 - The `calque.*` identifier rule: the wire identifiers are `sync.change.v1`
   (`wireProtocol` in `spec/bootstrap-plan.schema.json`) and `sync.mutation.v1`
   (`LOGICAL_MARKER_PREFIX` in `server/crates/mutation-api/src/lib.rs`).
@@ -70,12 +69,11 @@ The rest of this document is the target. These parts of it are not built:
   rule keeps old application or schema versions on CDC, and there is no
   two-version overlap of `calque`, because two versions would be two writers
   ([operations](operations.md#what-the-self-hosted-composition-does-not-do)).
-- A bounded cold-load replay that passed its experiment (INV-CDC-004's
-  rebuild for an unaffordable catch-up). The re-cut is on by default at
-  `--recut-tail-ratio` 1/32, so a cold load replays the writes of up to one
-  interval and one build, but no experiment admitted it: live updates were
-  slower while re-cuts ran. `--recut-tail-ratio 0` turns it off
-  ([operations](operations.md#re-cutting-the-artifact-and-trimming-the-change-log)).
+- The rebuild for an unaffordable catch-up (INV-CDC-004). A catch-up is
+  bounded instead: the artifact is cut again as the tail grows, and a first
+  visit's catch-up carries each changed row once per batch. Past 16,384
+  batches it fails with `CHANGE_STREAM_INVALID` rather than rebuild from a
+  newer cut.
 
 ## Product and data model
 
@@ -87,7 +85,7 @@ sorting, limits, joins, grouping, and aggregates, which execute locally in the
 configured Calque engine and do not define remote coverage. Calque downloads
 every row and column in each authorized collection instance.
 
-Arbitrary server-side live SQL collections, runtime-created remote scopes, remote pagination, partial-result modes, and client-defined authorization are outside the pre-alpha. Applications materialize denormalized projection tables when one-table collections are insufficient.
+Arbitrary server-side live SQL collections, runtime-created remote scopes, remote pagination, partial-result modes, and client-defined authorization are outside the alpha. Applications materialize denormalized projection tables when one-table collections are insufficient.
 
 ## Stable invariants
 
@@ -118,7 +116,7 @@ Arbitrary server-side live SQL collections, runtime-created remote scopes, remot
 - **INV-CDC-002 — At-least-once application:** delivery may repeat; log, artifact, adapter, and mutation application are idempotent.
 - **INV-CDC-003 — Ordered convergence:** backpressure, batching, and UI frame coalescing preserve canonical transaction order and eventually converge to PostgreSQL.
 - **INV-CDC-004 — Explicit rebuilds:** retention gaps, epoch changes, schema incompatibility, authorization changes, integrity failures, or unaffordable catch-up cross explicit rebuild boundaries. They never silently skip history.
-- **INV-CDC-005 — One writer:** the pre-alpha runtime has one fenced active owner per source. Restart recovery must not lose or duplicate visible transactions.
+- **INV-CDC-005 — One writer:** the alpha runtime has one fenced active owner per source. Restart recovery must not lose or duplicate visible transactions.
 
 ### Artifacts and capacity
 
@@ -156,11 +154,11 @@ Visibility-projection changes are canonical CDC input. Gaining visibility includ
 - **INV-MUT-002 — Echo confirms:** HTTP acceptance remains pending. Only the matching canonical PostgreSQL CDC echo confirms a mutation.
 - **INV-MUT-003 — Automatic repair:** rejection removes the failed mutation and deterministically replays later authorized pending mutations over current canonical state, then emits a structured application error.
 - **INV-MUT-004 — Idempotency:** every mutation has a stable identifier; lost responses and retries cannot apply a command twice.
-- **INV-MUT-005 — Server order:** pre-alpha conflict resolution is last-write-wins by PostgreSQL commit order, never device clock. Custom conflict resolution is a future extension.
+- **INV-MUT-005 — Server order:** alpha conflict resolution is last-write-wins by PostgreSQL commit order, never device clock. Custom conflict resolution is a future extension.
 
 Generic row CRUD may execute through Calque only when an explicit signed command grant permits it. Business commands execute in the application backend through a pluggable `CommandExecutor` contract. The SDK carries principal context, mutation ID, transaction boundaries and idempotency. A worker executor may implement the same contract later.
 
-Transient disconnects leave writes enabled and queued in memory. A durable offline outbox and long-lived divergent operation are not pre-alpha requirements.
+Transient disconnects leave writes enabled and queued in memory. A durable offline outbox and long-lived divergent operation are not alpha requirements.
 
 ## Protocol and runtime boundaries
 
@@ -172,7 +170,7 @@ The application query path is generated Calque bindings backed by the
 Calque-owned direct columnar engine. Calque owns the data-only query specification, dependency
 activation, materialization, visibility epochs, canonical cursor, optimistic
 reconciliation, capacity accounting, and collection lifetime. There is no
-public Calque SQL API or raw engine capability in the pre-alpha.
+public Calque SQL API or raw engine capability in the alpha.
 
 Returned supported values are deeply immutable. A row already returned to
 application code cannot be erased after revocation; no later Calque API call
@@ -228,7 +226,7 @@ The target for every reported run is to separate download, decode, materializati
 - Artifact catalog publication is the visibility boundary; interrupted builds remain invisible and cleanable.
 - A client that falls behind applies bounded ordered backpressure or performs an explicit snapshot rebuild.
 - Server process restart recovers from durable state without data loss, duplicate visible transactions, or unnecessary resnapshot.
-- Health checks, metrics, backup/restore and tested upgrade/rollback are pre-alpha requirements; automatic failover and horizontal scaling are not.
+- Health checks, metrics, backup/restore and tested upgrade/rollback are alpha requirements; automatic failover and horizontal scaling are not.
 - No error path returns a plausible but incomplete collection.
 
 ## Verification law

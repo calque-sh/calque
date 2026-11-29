@@ -186,7 +186,7 @@ unavailability.
 | `TM-008` | CORS, CSRF, origin suffix, null origin, rebinding, Host confusion | exact origin and state-change policy rejects |
 | `TM-009` | delay, duplicate, fragment, truncate, reorder, stall, or replay traffic | bounded unavailability; never false complete state |
 | `TM-010` | substitute tenant/principal/source/scope/artifact/resume/mutation identity | exact full binding rejects |
-| `TM-011` | overlap shared partitions or duplicate keys in a union | not served in the pre-alpha: every scope is source-wide |
+| `TM-011` | overlap shared partitions or duplicate keys in a union | not served in the alpha: every scope is source-wide or one tenant |
 | `TM-012` | race revocation against every authorize/I/O/command boundary | no new authorization after durable fence |
 | `TM-013` | receive barrier amid transaction, callback, mutation, clear, rebuild | lock first; no post-receipt affected result |
 | `TM-014` | disconnect through narrowing and resume with stale grant | expiry bounds honest usability; resume reauthorizes |

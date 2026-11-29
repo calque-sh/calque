@@ -13,6 +13,11 @@ import {
   verificationKeyEnvironment,
 } from "./key.js";
 import { mintGrant } from "./mint.js";
+import {
+  mintFenceOrder,
+  signRevocationBarrier,
+  type RevocationBarrierDraft,
+} from "./revocation.js";
 
 interface Output {
   write(text: string): unknown;
@@ -22,6 +27,8 @@ interface Output {
 export interface Environment {
   readonly stdout: Output;
   readonly stderr: Output;
+  /** Everything on standard input, read once by `barriers`. */
+  readonly stdin: () => string;
   readonly nowUnixSeconds: () => number;
 }
 
@@ -30,6 +37,10 @@ const USAGE = `usage: calque-grant keygen --key-file <path> --key-id <id>
                          --subject <subject> --generation <n> --lifetime-seconds <n>
                          [--attribute <name>=<type>:<value>]...
                          [--command <collection>=<operation>[+<operation>]]...
+       calque-grant fence --key-file <path> --key-id <id> --audience <audience>
+                          --revoked-generation <n> --effective-generation <n>
+                          [--lifetime-seconds <n>]
+       calque-grant barriers --key-file <path> --key-id <id>
 `;
 
 const HELP = `${USAGE}
@@ -45,11 +56,22 @@ mint    Signs one dataset grant with the key at --key-file and prints it as one
         collection and insert, update or delete; without one the grant is
         read-only.
 
+fence   Signs the order that retires the authorization generation in force and
+        prints it as the body POST /v1/authorization/fence takes. Posting it
+        refuses every outstanding grant of that generation. --lifetime-seconds
+        is at most 300, and 120 unless given.
+
+barriers
+        Reads the fence route's answer on standard input, signs each barrier it
+        drafts and prints the body POST /v1/authorization/barriers takes.
+
       --key-file <path>          the signing key, PEM or DER, PKCS#8
       --key-id <id>              the id the grant and the verification key carry
       --audience <audience>      the audience \`calque serve\` was started with
       --subject <subject>        who the grant is issued to
       --generation <n>           the authorization generation it is valid for
+      --revoked-generation <n>   the generation in force
+      --effective-generation <n> the later generation to put in force
       --lifetime-seconds <n>     how long it is valid
       --attribute <n>=<t>:<v>    repeat for more than one
       --command <c>=<op>[+<op>]  repeat per collection
@@ -121,6 +143,8 @@ const OPTIONS = {
   audience: { type: "string", multiple: true },
   subject: { type: "string", multiple: true },
   generation: { type: "string", multiple: true },
+  "revoked-generation": { type: "string", multiple: true },
+  "effective-generation": { type: "string", multiple: true },
   "lifetime-seconds": { type: "string", multiple: true },
   attribute: { type: "string", multiple: true },
   command: { type: "string", multiple: true },
@@ -156,7 +180,14 @@ function single(
   return value;
 }
 
-function wholeNumber(flags: Flags, name: "generation" | "lifetime-seconds") {
+function wholeNumber(
+  flags: Flags,
+  name:
+    | "generation"
+    | "revoked-generation"
+    | "effective-generation"
+    | "lifetime-seconds",
+): number {
   const value = single(flags, name);
   if (!WHOLE_NUMBER.test(value))
     throw new UsageError(`--${name} must be a whole number`);
@@ -255,6 +286,80 @@ function mint(flags: Flags, io: Environment): void {
   );
 }
 
+const DEFAULT_FENCE_LIFETIME_SECONDS = 120;
+
+function fence(flags: Flags, io: Environment): void {
+  rejectOtherFlags(flags, [
+    "key-file",
+    "key-id",
+    "audience",
+    "revoked-generation",
+    "effective-generation",
+    "lifetime-seconds",
+  ]);
+  const keyId = single(flags, "key-id");
+  const audience = single(flags, "audience");
+  const revokedGeneration = wholeNumber(flags, "revoked-generation");
+  const effectiveGeneration = wholeNumber(flags, "effective-generation");
+  const lifetime =
+    flags["lifetime-seconds"] === undefined
+      ? DEFAULT_FENCE_LIFETIME_SECONDS
+      : wholeNumber(flags, "lifetime-seconds");
+  const key = loadSigningKey(readFileSync(single(flags, "key-file")));
+  const issued = io.nowUnixSeconds();
+  const order = mintFenceOrder(
+    {
+      keyId,
+      audience,
+      revokedGeneration,
+      effectiveGeneration,
+      issuedAtUnixSeconds: issued,
+      expiresAtUnixSeconds: issued + lifetime,
+    },
+    key,
+  );
+  io.stdout.write(`${JSON.stringify({ order })}\n`);
+}
+
+/** The drafts of a fence route's answer, or an error that shows the answer. */
+function draftsOf(answer: string): readonly RevocationBarrierDraft[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(answer);
+  } catch {
+    throw new Error("standard input is not the fence route's JSON answer");
+  }
+  const drafts =
+    typeof parsed === "object" && parsed !== null && "drafts" in parsed
+      ? parsed.drafts
+      : undefined;
+  if (
+    !Array.isArray(drafts) ||
+    !drafts.every((draft) => typeof draft === "object" && draft !== null)
+  )
+    throw new Error(
+      `the fence route's answer carries no drafts: ${answer.trim()}`,
+    );
+  return drafts as RevocationBarrierDraft[];
+}
+
+function barriers(flags: Flags, io: Environment): void {
+  rejectOtherFlags(flags, ["key-file", "key-id"]);
+  const keyId = single(flags, "key-id");
+  const key = loadSigningKey(readFileSync(single(flags, "key-file")));
+  const signed = draftsOf(io.stdin()).map((draft) =>
+    signRevocationBarrier(draft, keyId, key),
+  );
+  io.stdout.write(`${JSON.stringify({ barriers: signed })}\n`);
+}
+
+const COMMANDS = new Map([
+  ["keygen", keygen],
+  ["mint", mint],
+  ["fence", fence],
+  ["barriers", barriers],
+]);
+
 /** Runs `calque-grant` over `argv` and returns its exit status. */
 export function run(argv: readonly string[], io: Environment): number {
   try {
@@ -265,14 +370,15 @@ export function run(argv: readonly string[], io: Environment): number {
       );
       return command === undefined ? 2 : 0;
     }
-    if (command !== "keygen" && command !== "mint")
+    const chosen = COMMANDS.get(command);
+    if (chosen === undefined)
       throw new UsageError(`unknown command ${command}`);
     const flags = parseFlags(rest);
     if (flags.help === true) {
       io.stdout.write(HELP);
       return 0;
     }
-    (command === "keygen" ? keygen : mint)(flags, io);
+    chosen(flags, io);
     return 0;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

@@ -1,7 +1,7 @@
 {
   "name": "@calque/grant",
   "version": "0.4.0",
-  "description": "Signs Calque dataset grants and tenant orders from a Node backend, and creates the signing key; calque-grant is its command line.",
+  "description": "Signs Calque dataset grants, tenant orders and revocations from a Node backend, and creates the signing key; calque-grant is its command line.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",

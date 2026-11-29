@@ -53,6 +53,21 @@ export interface TenantOrderClaims {
   readonly expiresAtUnixSeconds: number;
 }
 
+/** Ed25519 over the domain, then the message. */
+export function signatureUnder(
+  domain: string,
+  message: Uint8Array,
+  key: KeyObject,
+): Buffer {
+  if (key.type !== "private")
+    throw new TypeError("a grant is signed with a private key");
+  return sign(
+    null,
+    Buffer.concat([Buffer.from(domain, "utf8"), message]),
+    ed25519(key),
+  );
+}
+
 /**
  * `base64url(payload).base64url(signature)`, both unpadded, where the
  * signature is Ed25519 over the domain, then the payload.
@@ -62,14 +77,7 @@ export function signUnder(
   payload: Uint8Array,
   key: KeyObject,
 ): string {
-  if (key.type !== "private")
-    throw new TypeError("a grant is signed with a private key");
-  const signature = sign(
-    null,
-    Buffer.concat([Buffer.from(domain, "utf8"), payload]),
-    ed25519(key),
-  );
-  return `${Buffer.from(payload).toString("base64url")}.${signature.toString("base64url")}`;
+  return `${Buffer.from(payload).toString("base64url")}.${signatureUnder(domain, payload, key).toString("base64url")}`;
 }
 
 /**

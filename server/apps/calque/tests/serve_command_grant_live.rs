@@ -403,6 +403,28 @@ impl Fixture {
             .get(0)
     }
 
+    /// Waits until this source's change log carries the mutation.
+    fn await_echo(&self, mutation_id: &str) {
+        let mut client = Client::connect(&self.serve_url, NoTls).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let echoed: bool = client
+                .query_one(
+                    "SELECT observed_canonical_cursor IS NOT NULL
+                       FROM calque_internal.mutation_receipts
+                      WHERE mutation_id = $1 AND source_id = $2",
+                    &[&mutation_id, &self.source_id()],
+                )
+                .unwrap()
+                .get(0);
+            if echoed {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{mutation_id} was not echoed");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn receipt_count(&self, mutation_id: &str) -> i64 {
         let mut client = Client::connect(&self.serve_url, NoTls).unwrap();
         client
@@ -908,6 +930,60 @@ fn a_read_only_grant_finds_no_write_surface_and_changes_no_row() {
 
     assert!(serving.shutdown(), "serve must exit cleanly on SIGTERM");
     fixture.drop_source();
+}
+
+/// A logical message belongs to no publication, so each of two deployments on
+/// one database decodes the markers of the other's writes.
+#[test]
+#[ignore = "requires TEST_DATABASE_URL"]
+fn two_deployments_on_one_database_both_keep_writing() {
+    let _exclusive = exclusive();
+    let deployments = ["first", "second"].map(|name| {
+        let fixture = Fixture::new(name);
+        fixture.seed();
+        let serving = serve(&fixture);
+        let grant = fixture.grant(
+            vec![capability(
+                &fixture.tasks(),
+                &[GrantCommandOperation::Update],
+            )],
+            1,
+            unix_seconds(),
+            600,
+        );
+        let plan = bootstrap(
+            serving.port,
+            &grant,
+            &[
+                format!("public.{}", fixture.tasks()),
+                format!("public.{}", fixture.notes()),
+            ],
+        );
+        (fixture, serving, grant, plan)
+    });
+
+    for round in 0..3 {
+        for (fixture, serving, grant, plan) in &deployments {
+            let write = update(
+                plan,
+                plan.table(&fixture.tasks()),
+                row_id(0),
+                "title",
+                &format!("round {round}"),
+            );
+            let mutation_id = write.mutation_id.clone();
+            assert_eq!(
+                outcome_code(&post_mutation(serving.port, grant, plan, write)),
+                MutationOutcomeCode::AcceptedAwaitingCanonicalEcho as i32
+            );
+            fixture.await_echo(&mutation_id);
+        }
+    }
+
+    for (fixture, serving, _, _) in deployments {
+        assert!(serving.shutdown(), "serve must exit cleanly on SIGTERM");
+        fixture.drop_source();
+    }
 }
 
 /// The capability, exercised in every direction it can be wrong, with the rows

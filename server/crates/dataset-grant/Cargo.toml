@@ -30,4 +30,6 @@ dataset-grant-issuer = { path = "../dataset-grant-issuer" }
 # silent.
 sha2 = "0.10.9"
 source-control = { path = "../source-control" }
+# Verifies the revocation barriers `verify_node_grant` is handed.
+sync-protocol = { path = "../sync-protocol" }
 sync-types = { path = "../sync-types" }

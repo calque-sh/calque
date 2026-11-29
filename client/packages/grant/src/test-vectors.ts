@@ -9,6 +9,11 @@ const vectors = new URL(
   import.meta.url,
 );
 
+const fenceVectors = new URL(
+  "../../../../spec/fixtures/authorization-fence-v1/",
+  import.meta.url,
+);
+
 export const KEY_ID = "grant-vectors-key";
 export const KEY_FILE = "test-only-grant-key.pk8";
 
@@ -23,6 +28,13 @@ export const vectorPath = (name: string): string =>
   fileURLToPath(new URL(name, vectors));
 export const vector = (name: string): Buffer => readFileSync(vectorPath(name));
 export const text = (name: string): string => vector(name).toString("utf8");
+
+export const fenceVectorPath = (name: string): string =>
+  fileURLToPath(new URL(name, fenceVectors));
+export const fenceVector = (name: string): Buffer =>
+  readFileSync(fenceVectorPath(name));
+export const fenceText = (name: string): string =>
+  fenceVector(name).toString("utf8");
 
 /** A frozen payload, read back as the claims an issuer would be given. */
 export function claimsOf(payload: Buffer): DatasetGrantClaims {

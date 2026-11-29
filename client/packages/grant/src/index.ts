@@ -23,3 +23,15 @@ export {
   TENANT_ORDER_SIGNING_DOMAIN,
 } from "./mint.js";
 export type { TenantAction, TenantOrderClaims } from "./mint.js";
+export {
+  FENCE_ORDER_SIGNING_DOMAIN,
+  MAX_FENCE_ORDER_LIFETIME_SECONDS,
+  mintFenceOrder,
+  REVOCATION_BARRIER_SIGNING_DOMAIN,
+  signRevocationBarrier,
+} from "./revocation.js";
+export type {
+  FenceOrderClaims,
+  RevocationBarrierDraft,
+  SignedRevocationBarrier,
+} from "./revocation.js";

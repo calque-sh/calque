@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import {
   existsSync,
   mkdtempSync,
@@ -15,6 +16,7 @@ import { loadSigningKey, verificationKeyEnvironment } from "./key.js";
 import { mintGrant } from "./mint.js";
 import {
   claimsOf,
+  fenceText,
   KEY_FILE,
   KEY_ID,
   text,
@@ -22,12 +24,20 @@ import {
   vectorPath,
 } from "./test-vectors.js";
 
-function calqueGrant(args: readonly string[], now = 1_800_000_000) {
+function calqueGrant(
+  args: readonly string[],
+  now = 1_800_000_000,
+  stdin?: string,
+) {
   let stdout = "";
   let stderr = "";
   const code = run(args, {
     stdout: { write: (chunk: string) => (stdout += chunk) },
     stderr: { write: (chunk: string) => (stderr += chunk) },
+    stdin: () => {
+      if (stdin === undefined) throw new Error("standard input was read");
+      return stdin;
+    },
     nowUnixSeconds: () => now,
   });
   return { code, stdout, stderr };
@@ -285,6 +295,113 @@ describe("calque-grant mint", () => {
       const result = calqueGrant([...MINT, "--command", `notes=${operations}`]);
       expect(result.code, operations).toBe(1);
       expect(result.stdout).toBe("");
+    }
+  });
+});
+
+const FENCE = [
+  "fence",
+  "--key-file",
+  vectorPath(KEY_FILE),
+  "--key-id",
+  KEY_ID,
+  "--audience",
+  "calque.vectors.test",
+  "--revoked-generation",
+  "9",
+  "--effective-generation",
+  "10",
+];
+const BARRIERS = [
+  "barriers",
+  "--key-file",
+  vectorPath(KEY_FILE),
+  "--key-id",
+  KEY_ID,
+];
+const fenceAnswer = (drafts: readonly string[]): string =>
+  `{"revokedGeneration":9,"effectiveGeneration":10,"drafts":[${drafts.join(",")}]}`;
+
+describe("calque-grant fence", () => {
+  it("prints the fence route's body, with the frozen order", () => {
+    const result = calqueGrant([...FENCE, "--lifetime-seconds", "300"]);
+    expect(result.code, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({
+      order: fenceText("fence-order.token"),
+    });
+  });
+
+  it("is valid for 120 seconds unless told otherwise", () => {
+    const { stdout } = calqueGrant(FENCE);
+    const { order } = JSON.parse(stdout) as { order: string };
+    expect(
+      JSON.parse(
+        Buffer.from(order.split(".")[0] ?? "", "base64url").toString("utf8"),
+      ),
+    ).toMatchObject({
+      issuedAtUnixSeconds: 1_800_000_000,
+      expiresAtUnixSeconds: 1_800_000_120,
+    });
+  });
+
+  it("refuses an order the verifier would, exiting 1 and printing nothing", () => {
+    for (const [args, reason] of [
+      [[...FENCE, "--lifetime-seconds", "301"], /valid for 1 to 300 s/u],
+      [
+        FENCE.map((argument) => (argument === "10" ? "9" : argument)),
+        /must be later/u,
+      ],
+    ] as const) {
+      const result = calqueGrant(args);
+      expect(result.code).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toMatch(reason);
+    }
+  });
+
+  it("is a usage error without a generation, or with a flag of mint's", () => {
+    for (const args of [
+      FENCE.slice(0, -2),
+      [...FENCE, "--subject", "me"],
+      [...FENCE, "--generation", "9"],
+    ]) {
+      const result = calqueGrant(args);
+      expect(result.code, args.join(" ")).toBe(2);
+      expect(result.stdout).toBe("");
+    }
+  });
+});
+
+describe("calque-grant barriers", () => {
+  it("prints the barriers route's body for the drafts on standard input", () => {
+    const result = calqueGrant(
+      BARRIERS,
+      undefined,
+      fenceAnswer([fenceText("barrier.draft.json")]),
+    );
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).toBe(
+      `{"barriers":[${fenceText("barrier.signed.json")}]}\n`,
+    );
+    expect(calqueGrant(BARRIERS, undefined, fenceAnswer([])).stdout).toBe(
+      '{"barriers":[]}\n',
+    );
+  });
+
+  it("shows an answer that carries no drafts, and signs nothing", () => {
+    for (const [answer, reason] of [
+      ['{"code":"CONFLICT"}', /carries no drafts: \{"code":"CONFLICT"\}/u],
+      ["upstream timed out", /not the fence route's JSON answer/u],
+      [fenceAnswer(["7"]), /carries no drafts/u],
+      [
+        fenceAnswer([fenceText("barrier.draft.json"), "{}"]),
+        /barrierId must be a string/u,
+      ],
+    ] as const) {
+      const result = calqueGrant(BARRIERS, undefined, answer);
+      expect(result.code, answer).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toMatch(reason);
     }
   });
 });

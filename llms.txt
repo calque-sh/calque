@@ -1,6 +1,6 @@
 # Calque
 
-> Calque syncs the complete, authorized contents of PostgreSQL 17 or 18 tables into the browser, keeps them current through logical replication, and answers the page's queries locally through TypeScript bindings generated from the tables. It is pre-alpha: PostgreSQL 17 and 18 are the only sources, and Chrome the only browser with benchmark evidence.
+> Calque syncs the complete, authorized contents of PostgreSQL 17 or 18 tables into the browser, keeps them current through logical replication, and answers the page's queries locally through TypeScript bindings generated from the tables. It is alpha: PostgreSQL 17 and 18 are the only sources, and Chrome the only browser with benchmark evidence.
 
 This file walks a coding agent through adding Calque to a web application, from an empty database to a page with a live query. Run the steps in order.
 

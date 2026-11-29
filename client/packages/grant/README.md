@@ -3,8 +3,8 @@
 `calque serve` verifies Ed25519-signed dataset grants and mints none: your
 application's backend signs them. `@calque/grant` is that backend's half, with
 no dependency beyond `node:crypto`. It creates the signing key, mints grants
-and tenant orders, and refuses every claim Calque's verifier would answer with
-`401`. [`spec/dataset-grant-v1.md`](https://github.com/calque-sh/calque/blob/main/spec/dataset-grant-v1.md) is the
+and tenant orders, signs both steps of a revocation, and refuses every claim
+Calque's verifier would answer with `401`. [`spec/dataset-grant-v1.md`](https://github.com/calque-sh/calque/blob/main/spec/dataset-grant-v1.md) is the
 format it implements.
 
 ```sh
@@ -132,6 +132,73 @@ Each order carries an `orderId`, 16 random bytes in base64url unless you pass
 one of 16 to 64 base64url characters. Calque acts on an order once: the same
 order posted again, before it expires or after a restart, is answered `409`
 `REPLAYED`, so mint a new order for each request.
+
+## Revoke access
+
+A grant ends on its own within 15 minutes. To end access at once, retire the
+authorization generation every outstanding grant carries, in two requests
+signed with the grant key:
+
+```ts
+import { mintFenceOrder, signRevocationBarrier } from "@calque/grant";
+
+const post = async (path: string, body: unknown) => {
+  const response = await fetch(`${calque}${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error(`${path}: ${response.status}`);
+  return response.json();
+};
+
+// 1. The fence: Calque refuses generation 1 from here on.
+const order = mintFenceOrder(
+  {
+    keyId: "app-1",
+    audience: "app.example.com",
+    revokedGeneration: 1,
+    effectiveGeneration: 2,
+    issuedAtUnixSeconds: now,
+    expiresAtUnixSeconds: now + 120,
+  },
+  key,
+);
+const { drafts } = await post("/v1/authorization/fence", { order });
+
+// 2. The barriers: every page of generation 1 discards what it holds.
+await post("/v1/authorization/barriers", {
+  barriers: drafts.map((draft) => signRevocationBarrier(draft, "app-1", key)),
+});
+```
+
+Mint every grant after the fence with the new `authorizationGeneration`. Each
+page of the old one calls `auth()`, and rebuilds if it gets a grant it may
+have. Sign barriers with the key the client's `grantVerificationKey` names: a
+page refuses a barrier any other key signed. An order is valid for at most 300
+seconds. Posting an order again returns the same drafts, so a backend that
+stopped between the two requests repeats both.
+[Revoking access](https://github.com/calque-sh/calque/blob/main/docs/design/operations.md#revoking-access)
+has the routes' other answers.
+
+From a shell, each command prints the body its route takes:
+
+```sh
+npx calque-grant fence --key-file grant-key.pem --key-id app-1 \
+  --audience app.example.com --revoked-generation 1 --effective-generation 2 |
+  curl --fail-with-body --json @- "$CALQUE/v1/authorization/fence" |
+  npx calque-grant barriers --key-file grant-key.pem --key-id app-1 |
+  curl --fail-with-body --json @- "$CALQUE/v1/authorization/barriers"
+```
+
+| Command    | Flag                         | What it takes                                                   |
+| ---------- | ---------------------------- | --------------------------------------------------------------- |
+| `fence`    | `--key-file`, `--key-id`     | As for `mint`.                                                  |
+|            | `--audience <audience>`      | The audience `calque serve` was started with.                   |
+|            | `--revoked-generation <n>`   | The generation in force.                                        |
+|            | `--effective-generation <n>` | The later generation to put in force.                           |
+|            | `--lifetime-seconds <n>`     | How long the order is valid, at most 300, and 120 unless given. |
+| `barriers` | `--key-file`, `--key-id`     | As for `mint`. Reads the fence's answer on standard input.      |
 
 ## calque-grant mint
 

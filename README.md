@@ -147,7 +147,7 @@ Before you point it at your own schema:
 Calque is not offline-first, does not paginate or sync partial query results,
 and has no SQL endpoint, by design: [`MANIFESTO.md`](MANIFESTO.md) explains
 why.
-[Not built yet](docs/design/architecture-guidelines.md#not-built-in-the-pre-alpha)
+[Not built yet](docs/design/architecture-guidelines.md#not-built-in-the-alpha)
 lists what is still missing.
 
 ## How it works

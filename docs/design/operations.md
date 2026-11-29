@@ -157,14 +157,14 @@ or connects to PostgreSQL, then checks it against the live catalog, and refuses
 to start if either check fails. `compileConfig`, which the Vite plugin and
 `calque-bindings` run, refuses the same manifests as the shape check, and
 `tests/fixtures/config/refusals.json` holds the cases both are tested on. A
-field that admits one value is fixed in the pre-alpha; `calque init` writes
+field that admits one value is fixed in the alpha; `calque init` writes
 it.
 
 | Field | What it does |
 | --- | --- |
 | `application.id` | Printed at startup as `application=`. `calque init` takes it from `--application-id`, lowercased, with each run of other characters between letters and digits turned into one `-` and a `t` before a leading digit. It derives the default slot name from it: `calque_<id>_slot`, with each `-` replaced by `_`. |
 | `application.version` | `serve` checks only that it is not empty. `calque init` writes `--application-version`, default `0.1.0`. |
-| `protocol.manifest`, `protocol.artifact`, `protocol.changeStream`, `protocol.mutation` | Fixed in the pre-alpha at `1`; `calque init` writes them. |
+| `protocol.manifest`, `protocol.artifact`, `protocol.changeStream`, `protocol.mutation` | Fixed in the alpha at `1`; `calque init` writes them. |
 | `sources` | Exactly one. |
 | `sources[].id` | Names the source in the state directory and in its rows under PostgreSQL's `calque_control` schema, the authorization fence among them. It, the publication, the slot and the set of tables are fixed for the life of a state directory: `serve` refuses a state directory recorded with different ones. |
 | `sources[].databaseUrlEnv` | The environment variable `serve` reads the database URL from; `serve` refuses to start when it is unset. With an existing state directory, `serve` refuses a database other than the one the directory was enrolled on before it writes anything there. The composition requires `CALQUE_DATABASE_URL`, `init`'s default. |
@@ -178,13 +178,13 @@ it.
 | `scopes[].dataVersion` | The authorization generation, an integer from `1`. At startup the generation in force becomes the larger of this value and the source's durable fence, printed as `authorization_generation=`. A grant verifies only if it carries that generation (`calque-grant mint --generation`); any other gets `401`. Raising the value and restarting refuses every grant minted for an older generation and publishes a new artifact, because the artifact's cache key includes the generation. Lowering it changes nothing, because the fence only moves up. |
 | `collections[].id` | The collection's name: its key under `client.db` in the generated bindings, and the key a grant's command capability names (`--command <id>=update`). Unique, and equal to the relation's table name, because the client binds a collection only to the served table of that name: `serve` and `compileConfig` refuse any other id. |
 | `collections[].source`, `collections[].scope` | The source's and the scope's `id`. |
-| `collections[].kind` | Fixed in the pre-alpha at `table`; `calque init` writes it. |
+| `collections[].kind` | Fixed in the alpha at `table`; `calque init` writes it. |
 | `collections[].relation` | The table, as `schema` and `table`. Two collections cannot name one table, nor two tables that share a name in different schemas, because a served collection is named by its table alone. |
 | `collections[].columns[]` | Each column's `name`, `postgresType`, the `pg_catalog` name of the type it travels as such as `int4` or `timestamptz` (`text` for an enum, the base type for a domain), and `nullable`, which must match the live table. The list includes the primary key. A column it leaves out is left out of the publication, so PostgreSQL never sends it: it reaches neither the artifact nor the canonical log, may have any type or be generated, and a migration may add, change or drop it while `serve` runs. PostgreSQL refuses to drop a column the publication lists: remove it from `columns` and `writableColumns`, restart `serve`, which moves the source to a schema generation without it, then drop it. When the list leaves out a `NOT NULL` column with no default, PostgreSQL would refuse every insert, so the table admits none and `calque init` leaves `insert` out of its command. |
 | `collections[].primaryKey` | The table's primary-key columns, in key order, which must match the live table's. No command can write them. |
 | `collections[].partitionColumn` | Under a partitioned scope, the column that holds the tenant. It must be the first column of `primaryKey`, of type `int2`, `int4`, `int8` or `uuid`, the same type in every partitioned collection. |
 | `collections[].shared` | Under a partitioned scope, `true` for a table no tenant owns: every tenant receives it whole. A collection under a partitioned scope sets exactly one of `partitionColumn` and `shared`. |
-| `collections[].adapter`, `collections[].encoding` | Fixed in the pre-alpha at `direct-columnar` and `calque-columnar`; `calque init` writes them. |
+| `collections[].adapter`, `collections[].encoding` | Fixed in the alpha at `direct-columnar` and `calque-columnar`; `calque init` writes them. |
 | `commands` | Exactly one `crud` command per collection. `serve` refuses a manifest that leaves an enrolled table without one, or gives a table two. |
 | `commands[].id` | Unique. It names the command in `serve`'s errors and in the generated bindings; `calque init` writes `edit-<collection id>`. |
 | `commands[].kind` | `crud`, the kind `calque init` writes and `serve` runs. Backend commands are not supported: `serve` refuses a `backend` command (`E_SERVE_COMMAND_INVALID`), and so does `compileConfig`. |
@@ -378,10 +378,17 @@ every path; a request without an `Origin` header passes the origin check.
    its draft, so a restart keeps it. Every plan of a scope receives its
    scope's barrier once its change polls reach the fence's head.
 
-`scripts/serve-revocation-e2e.ts` plays the backend for both steps, in
-`signFenceOrder` and `signBarrier`. Until the barriers are attached, the old
-generation's clients stay at the fence's head and receive no new rows; if the
-barriers never come, their plans expire.
+A Node backend signs both with `@calque/grant`: `mintFenceOrder` returns the
+order, and `signRevocationBarrier` turns each draft into an entry of the second
+body. Its README's [Revoke access](../../client/packages/grant/README.md#revoke-access)
+has both requests, and `calque-grant fence` and `calque-grant barriers` print
+the two bodies from a shell. Another language signs the bytes above, and
+`spec/fixtures/authorization-fence-v1/` has an order and a barrier to check it
+against.
+
+Until the barriers are attached, the old generation's clients stay at the
+fence's head and receive no new rows; if the barriers never come, their plans
+expire.
 
 A client created with `grantVerificationKey` verifies each barrier itself, so
 the backend must sign barriers with the key that option names. The option is
@@ -621,7 +628,7 @@ destroy-and-re-enroll, not a restore.
 
 ### What the self-hosted composition does not do
 
-Each of these is out of scope for the pre-alpha. Failover, horizontal scaling and
+Each of these is out of scope for the alpha. Failover, horizontal scaling and
 rolling upgrades are distributed-systems commitments the correctness argument
 does not currently make, and adding one without making that argument is how a
 single canonical cursor stops being single.

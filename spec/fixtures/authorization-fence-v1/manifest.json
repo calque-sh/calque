@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "wire": {
+    "artifact": "authorization fence v1: the fence order and the signature over a drafted revocation barrier",
+    "framing": "the order is base64url(payload).base64url(ed25519-signature), unpadded; a barrier's signature is unpadded base64url",
+    "signing_domains": [
+      "calque.authorization-fence.v1\\0",
+      "calque.change.revocation-barrier.v2\\0"
+    ],
+    "producers": [
+      "rust",
+      "node"
+    ],
+    "note": "Both are signed with ../dataset-grant-v1/test-only-grant-key.pk8 under keyId grant-vectors-key. Ed25519 is deterministic, so both producers must write these bytes."
+  },
+  "fixtures": [
+    {
+      "file": "fence-order.payload.json",
+      "bytes": 188,
+      "sha256": "b43bd848631bf983e07f41e05f340d73c00ce5a0ff319dfb402498175d5f715c",
+      "coverage": [
+        "retires generation 9 and puts 10 in force",
+        "a validity window of exactly MAX_FENCE_ORDER_LIFETIME_SECONDS",
+        "the exact bytes dataset-grant-issuer serializes"
+      ]
+    },
+    {
+      "file": "fence-order.token",
+      "bytes": 338,
+      "sha256": "b2cc96e1e5b0ac230bbfa7d4c73b54c08a54ed891aa63d14b556f4bb57c8f6b6",
+      "signs": "fence-order.payload.json",
+      "key": "../dataset-grant-v1/test-only-grant-key.pk8",
+      "coverage": [
+        "the exact order for fence-order.payload.json",
+        "verifies one second after issue"
+      ]
+    },
+    {
+      "file": "barrier.draft.json",
+      "bytes": 287,
+      "sha256": "5dbfc3a0fdfd5c9935e4b31a8d267cfd6ea692a3f9dda5a97c419f642e3916da",
+      "coverage": [
+        "one entry of the fence route's drafts",
+        "a cursor token of non-ASCII UTF-8",
+        "issuedAtUnixMicros beyond 32 bits"
+      ]
+    },
+    {
+      "file": "barrier.signed.json",
+      "bytes": 176,
+      "sha256": "b9465aed05d3c66b488cd72edaa1ed1da1176297f254cb16ed56ef9dd2b7c875",
+      "signs": "barrier.draft.json",
+      "key": "../dataset-grant-v1/test-only-grant-key.pk8",
+      "coverage": [
+        "one entry of the barriers route's body for barrier.draft.json",
+        "verifies under verify_revocation_barrier"
+      ]
+    }
+  ]
+}

@@ -248,6 +248,35 @@ seconds and its size in bytes. An order that does not verify is `401`, a
 tenant of the wrong type is `400`, and a deployment whose scope is not
 partitioned answers `503`. The Node issuer's `mintTenantOrder` signs one.
 
+## Fence orders
+
+A fence order retires the authorization generation in force and puts a later
+one in force. The backend posts `{"order": "<token>"}` to
+`POST /v1/authorization/fence`. The order has the token's framing and size
+bounds, and is signed with one of the deployment's grant keys under its own
+domain: the 29 ASCII bytes `calque.authorization-fence.v1`, one NUL byte, then
+the payload (`FENCE_ORDER_SIGNING_DOMAIN` in
+`server/crates/dataset-grant/src/fence.rs`).
+
+| Field | JSON type | Rule |
+| --- | --- | --- |
+| `version` | integer | Exactly `1`. |
+| `keyId` | string | A key the deployment trusts, as in a grant. |
+| `audience` | string | The deployment's `--grant-audience`, as in a grant. |
+| `revokedGeneration` | integer | The generation in force. |
+| `effectiveGeneration` | integer | Later than `revokedGeneration`. |
+| `issuedAtUnixSeconds` | integer | As in a grant. |
+| `expiresAtUnixSeconds` | integer | Later than `issuedAtUnixSeconds`, by at most 300. |
+
+An unknown field is refused. The answer's `drafts` are unsigned revocation
+barriers, which the backend signs under the domain and preimage of
+`spec/protocol-notes.md`, "Revocation barrier", and posts to
+`POST /v1/authorization/barriers`. `docs/design/operations.md`, "Revoking
+access", has both routes. The Node issuer's `mintFenceOrder` and
+`signRevocationBarrier` sign them, and `spec/fixtures/authorization-fence-v1/`
+holds an order and a signed barrier under the test-only key below, which both
+issuers must reproduce byte for byte.
+
 ## How the issuers serialize
 
 The verifier parses the payload with any field order and any whitespace, because
@@ -338,10 +367,13 @@ Each issuer is held to the frozen vectors:
   grant `calque-grant mint` minted from the key file `calque-dev-grant`
   created, and that page loads only if a real `calque serve` verifies the
   grant.
+- **Revocation.** `server/crates/dataset-grant-issuer/tests/revocation_vectors.rs`
+  and `client/packages/grant`'s tests hold each issuer to
+  `spec/fixtures/authorization-fence-v1/`.
 - **Generated key.** `scripts/grant-package-cross-language.test.ts` has the
-  package create a key and sign a grant and a tenant order, and
-  `server/crates/dataset-grant/examples/verify_node_grant.rs` verifies both from
-  the verification-key value `keygen` printed.
+  package create a key and sign a grant, a tenant order, a fence order and a
+  barrier, and `server/crates/dataset-grant/examples/verify_node_grant.rs`
+  verifies all four from the verification-key value `keygen` printed.
 
 The browser client treats a grant as an opaque bearer string. No vector may be
 regenerated to make a new implementation pass: a disagreement is that

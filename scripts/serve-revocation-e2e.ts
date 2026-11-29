@@ -2,9 +2,9 @@
 /// <reference lib="dom" />
 /**
  * Drives revocation and grant expiry on a running `calque serve` from headless
- * Chromium. This script plays the application backend: it signs a fence order
- * with the key `calque-dev-grant` minted the grants with, signs every barrier
- * draft Calque answers with, and posts both.
+ * Chromium. This script plays the application backend: with `@calque/grant` and
+ * the key `calque-dev-grant` minted the grants with, it signs a fence order and
+ * every barrier draft Calque answers with, and posts both.
  *
  * Four pages share one `calque serve` and one database of the run's own.
  * **rebuild** (alice) is revoked and handed a narrower grant, and must rebuild
@@ -23,16 +23,19 @@
  * what they mean to `serve-mutation-e2e`, and the two share one container.
  */
 import assert from "node:assert/strict";
-import { Buffer } from "node:buffer";
-import { randomUUID, sign as signEd25519, type KeyObject } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { cpus, loadavg } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
-import { loadSigningKey } from "@calque/grant";
+import {
+  loadSigningKey,
+  mintFenceOrder,
+  signRevocationBarrier,
+  type RevocationBarrierDraft,
+} from "@calque/grant";
 import type { Browser, Page } from "playwright";
-import { importBuilt } from "./demo-process.ts";
 import {
   buildServeBinaries,
   ensurePostgresContainer,
@@ -123,32 +126,6 @@ declare global {
   var __calqueRevocationHoldMutations: () => void;
   var __calqueRevocationReleaseMutations: () => void;
   var __calqueRevocationStartUpdate: (id: number, title: string) => number;
-}
-
-/** The slice of the built `@calque/protocol` this script signs with. */
-interface WireSchema {
-  readonly typeName: string;
-}
-type WireMessage = Record<string, unknown>;
-interface ProtocolModule {
-  readonly change: {
-    readonly CursorSchema: WireSchema;
-    readonly RevocationBarrierSchema: WireSchema;
-  };
-  revocationBarrierSigningPreimage(barrier: WireMessage): Uint8Array;
-}
-interface ProtobufRuntime {
-  create(schema: WireSchema, init?: WireMessage): WireMessage;
-}
-
-/** One unsigned barrier as `POST /v1/authorization/fence` answers it. */
-interface BarrierDraft {
-  readonly barrierId: string;
-  readonly barrierCursor: string;
-  readonly revokedAuthorizationGeneration: number;
-  readonly effectiveAuthorizationGeneration: number;
-  readonly revokedAuthorizationScopeHash: string;
-  readonly issuedAtUnixMicros: number;
 }
 
 const runId = randomUUID().replaceAll("-", "").slice(0, 12);
@@ -278,26 +255,8 @@ function fencedGeneration(): string {
   ).trim();
 }
 
-// The client packages, `@calque/protocol` among them, built before this script
-// imports the protocol and the page bundles the client, so neither reads a
-// stale `dist/`.
+// Built before the page bundles the client, so it never reads a stale `dist/`.
 run("pnpm", ["--filter", "@calque/client...", "build"]);
-const protocolRoot = join(root, "client/packages/protocol");
-/**
- * The barrier preimage, taken from the built `@calque/protocol` the client
- * verifies with, so this script signs the same bytes Calque and the browser
- * check.
- */
-const protocol = (await importBuilt(
-  join(protocolRoot, "dist/index.js"),
-  "@calque/protocol",
-)) as ProtocolModule;
-const { create } = (await importBuilt(
-  createRequire(join(protocolRoot, "package.json")).resolve(
-    "@bufbuild/protobuf",
-  ),
-  "@bufbuild/protobuf",
-)) as ProtobufRuntime;
 
 interface MintedGrant {
   readonly token: string;
@@ -305,67 +264,6 @@ interface MintedGrant {
   readonly expiresAtUnixSeconds: number;
   readonly commands: readonly string[];
   readonly verificationKeyEnvironment: { keyId: string; publicKey: string };
-}
-
-/**
- * The application's side of the fence route: a fence order is Ed25519 over
- * the domain `calque.authorization-fence.v1\0` and the JSON payload, sent as
- * `base64url(payload).base64url(signature)`.
- */
-function signFenceOrder(
-  key: KeyObject,
-  revokedGeneration: number,
-  effectiveGeneration: number,
-): string {
-  const issuedAtUnixSeconds = Math.floor(Date.now() / 1000);
-  const payload = Buffer.from(
-    JSON.stringify({
-      version: 1,
-      keyId: KEY_ID,
-      audience: GRANT_AUDIENCE,
-      revokedGeneration,
-      effectiveGeneration,
-      issuedAtUnixSeconds,
-      expiresAtUnixSeconds: issuedAtUnixSeconds + 120,
-    }),
-  );
-  const signature = signEd25519(
-    null,
-    Buffer.concat([Buffer.from("calque.authorization-fence.v1\0"), payload]),
-    key,
-  );
-  return `${payload.toString("base64url")}.${signature.toString("base64url")}`;
-}
-
-/** The application's signature over one barrier Calque drafted. */
-function signBarrier(key: KeyObject, draft: BarrierDraft): WireMessage {
-  const barrier = create(protocol.change.RevocationBarrierSchema, {
-    barrierCursor: create(protocol.change.CursorSchema, {
-      token: new TextEncoder().encode(draft.barrierCursor),
-    }),
-    revokedAuthorizationGeneration: BigInt(
-      draft.revokedAuthorizationGeneration,
-    ),
-    effectiveAuthorizationGeneration: BigInt(
-      draft.effectiveAuthorizationGeneration,
-    ),
-    revokedAuthorizationScopeHash: new Uint8Array(
-      Buffer.from(draft.revokedAuthorizationScopeHash, "hex"),
-    ),
-    barrierId: draft.barrierId,
-    issuedAtUnixMicros: BigInt(draft.issuedAtUnixMicros),
-    signingKeyId: KEY_ID,
-  });
-  const signature = signEd25519(
-    null,
-    Buffer.from(protocol.revocationBarrierSigningPreimage(barrier)),
-    key,
-  );
-  return {
-    barrierId: draft.barrierId,
-    signingKeyId: KEY_ID,
-    signature: signature.toString("base64url"),
-  };
 }
 
 async function postJson(
@@ -659,15 +557,26 @@ async function main(): Promise<Record<string, unknown>> {
       .flatMap((state) => state.bootstraps)
       .filter((bootstrap) => bootstrap.status === 200).length;
     const fenceStartedAt = Date.now();
+    const orderedAt = Math.floor(fenceStartedAt / 1000);
     const fenced = await postJson(`${serveOrigin}/v1/authorization/fence`, {
-      order: signFenceOrder(applicationKey, 1, 2),
+      order: mintFenceOrder(
+        {
+          keyId: KEY_ID,
+          audience: GRANT_AUDIENCE,
+          revokedGeneration: 1,
+          effectiveGeneration: 2,
+          issuedAtUnixSeconds: orderedAt,
+          expiresAtUnixSeconds: orderedAt + 120,
+        },
+        applicationKey,
+      ),
     });
     const fenceAnsweredAt = Date.now();
     assert.equal(fenced.status, 200, JSON.stringify(fenced.body));
     const fenceBody = fenced.body as {
       revokedGeneration: number;
       effectiveGeneration: number;
-      drafts: BarrierDraft[];
+      drafts: RevocationBarrierDraft[];
     };
     assert.equal(fenceBody.revokedGeneration, 1);
     assert.equal(fenceBody.effectiveGeneration, 2);
@@ -727,7 +636,7 @@ UPDATE tasks SET title = '${AFTER_FENCE_RENAMED_TITLE}'
       `${serveOrigin}/v1/authorization/barriers`,
       {
         barriers: fenceBody.drafts.map((draft) =>
-          signBarrier(applicationKey, draft),
+          signRevocationBarrier(draft, KEY_ID, applicationKey),
         ),
       },
     );
