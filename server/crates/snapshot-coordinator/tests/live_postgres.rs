@@ -1,5 +1,7 @@
 use futures_util::TryStreamExt;
-use pg_walstream::CancellationToken;
+use pg_walstream::{
+    parse_lsn, CancellationToken, PgReplicationConnection, ReplicationSlotOptions, SlotType,
+};
 use pgoutput_decoder::DecoderLimits;
 use postgres::{Client as BlockingClient, NoTls as BlockingNoTls};
 use snapshot_coordinator::{
@@ -529,6 +531,95 @@ async fn copy_after_the_cut_reads_the_exported_snapshot_while_the_stream_is_held
         )
         .await
         .expect("clean PIT fixture");
+}
+
+/// Ending a stream while PostgreSQL is still sending a transaction waits until
+/// the walsender has ended its side and is back in command mode, so the close
+/// that follows reaches a backend that is reading. Closing a socket the
+/// walsender is still writing to makes PostgreSQL log `FATAL: connection to
+/// client lost`. The walsender reports itself idle once it is back in command
+/// mode; fifty thousand unread rows keep it streaming until then.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires DATABASE_URL or TEST_DATABASE_URL and a live PostgreSQL server with wal_level=logical"]
+async fn a_stream_ended_mid_transaction_returns_its_walsender_to_command_mode() {
+    let _fixture_guard = FIXTURE_GUARD.lock().await;
+    let setup = connect(&regular_connection_string()).await;
+    setup
+        .batch_execute(
+            "DROP PUBLICATION IF EXISTS calque_finish_copy;
+             DROP TABLE IF EXISTS calque_finish_copy_rows;
+             CREATE TABLE calque_finish_copy_rows (id bigint PRIMARY KEY, value text NOT NULL);
+             CREATE PUBLICATION calque_finish_copy FOR TABLE calque_finish_copy_rows;",
+        )
+        .await
+        .expect("create the stream fixture");
+    let mut connection = PgReplicationConnection::connect(&replication_connection_string())
+        .expect("open a replication connection");
+    let slot_name = format!("finish_copy_{}", Uuid::new_v4().simple());
+    let slot = connection
+        .create_replication_slot_with_options(
+            &slot_name,
+            SlotType::Logical,
+            Some("pgoutput"),
+            &ReplicationSlotOptions {
+                temporary: true,
+                ..Default::default()
+            },
+        )
+        .expect("create a temporary slot");
+    let consistent_point = parse_lsn(&slot.get_value(0, 1).unwrap()).unwrap();
+    setup
+        .batch_execute(
+            "INSERT INTO calque_finish_copy_rows
+             SELECT g, repeat('x', 64) FROM generate_series(1, 50000) AS g",
+        )
+        .await
+        .expect("commit one large transaction");
+    connection
+        .start_replication(
+            &slot_name,
+            consistent_point,
+            &[
+                ("proto_version", "1"),
+                ("publication_names", "calque_finish_copy"),
+            ],
+        )
+        .expect("start the stream");
+    let never = CancellationToken::new();
+    loop {
+        let frame = connection
+            .get_copy_data_async(&never)
+            .await
+            .expect("read the stream");
+        if frame.first() == Some(&b'w') {
+            break;
+        }
+    }
+
+    connection
+        .finish_copy()
+        .await
+        .expect("end the stream mid-transaction");
+    let state: String = setup
+        .query_one(
+            "SELECT a.state FROM pg_replication_slots s
+               JOIN pg_stat_activity a ON a.pid = s.active_pid
+              WHERE s.slot_name = $1",
+            &[&slot_name],
+        )
+        .await
+        .expect("the slot's walsender is still connected")
+        .get(0);
+    assert_eq!(state, "idle", "the walsender has not ended its stream");
+
+    drop(connection);
+    setup
+        .batch_execute(
+            "DROP PUBLICATION calque_finish_copy;
+             DROP TABLE calque_finish_copy_rows;",
+        )
+        .await
+        .expect("clean the stream fixture");
 }
 
 /// Drives one attempt at the timed-out-start scenario.

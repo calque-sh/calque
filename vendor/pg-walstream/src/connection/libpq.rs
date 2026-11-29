@@ -765,6 +765,70 @@ impl PgReplicationConnection {
         Ok(())
     }
 
+    /// Ends the COPY stream and waits until the server has ended its side and
+    /// returned to command mode, discarding the CopyData it sent meanwhile.
+    ///
+    /// Closing after this reaches a walsender that is reading, so it exits on
+    /// the Terminate message. Closing straight after [`Self::end_copy`] can
+    /// reset a socket the walsender is still writing to, which PostgreSQL logs
+    /// as `FATAL: connection to client lost`. A no-op when not in replication
+    /// mode. It waits for the server without a bound of its own.
+    pub async fn finish_copy(&mut self) -> Result<()> {
+        if !self.is_replication_conn {
+            return Ok(());
+        }
+        self.end_copy().await?;
+        self.pending_messages.clear();
+        let async_fd = self
+            .async_fd
+            .as_ref()
+            .ok_or_else(|| ReplicationError::protocol("AsyncFd not initialized".to_string()))?;
+        loop {
+            match try_read_buffered_data_raw(self.conn, &mut self.read_buf)? {
+                ReadResult::Data(_) => {}
+                ReadResult::CopyDone => break,
+                ReadResult::WouldBlock => {
+                    let mut guard = async_fd.readable().await.map_err(|e| {
+                        ReplicationError::protocol(format!("wait readable failed: {e}"))
+                    })?;
+                    consume_input(self.conn)?;
+                    // As in `get_copy_data_async`: re-arm only when what was
+                    // just read still completes no message.
+                    match try_read_buffered_data_raw(self.conn, &mut self.read_buf)? {
+                        ReadResult::Data(_) => {}
+                        ReadResult::CopyDone => break,
+                        ReadResult::WouldBlock => guard.clear_ready(),
+                    }
+                }
+            }
+        }
+        loop {
+            if unsafe { PQisBusy(self.conn) } != 0 {
+                let mut guard = async_fd.readable().await.map_err(|e| {
+                    ReplicationError::protocol(format!("wait readable failed: {e}"))
+                })?;
+                consume_input(self.conn)?;
+                if unsafe { PQisBusy(self.conn) } != 0 {
+                    guard.clear_ready();
+                }
+                continue;
+            }
+            let result = unsafe { PQgetResult(self.conn) };
+            if result.is_null() {
+                return Ok(());
+            }
+            let result = PgResult::new(result);
+            if result.status() == ExecStatusType::PGRES_FATAL_ERROR {
+                let message = result
+                    .error_message()
+                    .unwrap_or_else(|| "Unknown error".to_string());
+                return Err(ReplicationError::protocol(format!(
+                    "ending the COPY stream failed: {message}"
+                )));
+            }
+        }
+    }
+
     /// Check if the connection is still alive
     pub fn is_alive(&self) -> bool {
         if self.conn.is_null() {
@@ -1153,6 +1217,24 @@ unsafe impl Send for PgResult {}
 // These are free functions (not methods) to avoid borrow-checker conflicts:
 // `get_copy_data_async` needs `&self.async_fd` (immutable borrow of struct)
 // while simultaneously calling these to mutate `pending_messages` / `read_buf`.
+
+/// `PQconsumeInput`, with its failure as an error that carries libpq's message.
+fn consume_input(conn: *mut PGconn) -> Result<()> {
+    if unsafe { PQconsumeInput(conn) } != 0 {
+        return Ok(());
+    }
+    let message = unsafe {
+        let error_ptr = PQerrorMessage(conn);
+        if error_ptr.is_null() {
+            "Unknown error".to_string()
+        } else {
+            CStr::from_ptr(error_ptr).to_string_lossy().into_owned()
+        }
+    };
+    Err(ReplicationError::protocol(format!(
+        "PQconsumeInput failed: {message}"
+    )))
+}
 
 /// Read a single message from libpq's internal buffer using a reusable `BytesMut`.
 ///

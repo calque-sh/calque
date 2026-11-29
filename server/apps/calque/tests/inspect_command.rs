@@ -173,7 +173,7 @@ fn inspect_names_each_blocker_and_its_fix() {
         ),
         format!(
             "REPLICA_IDENTITY_INSUFFICIENT: replica identity NOTHING is not supported; \
-             use DEFAULT, which is the primary key, or FULL: \
+             use DEFAULT, which is the primary key, FULL, or USING INDEX of a unique index: \
              ALTER TABLE {table} REPLICA IDENTITY DEFAULT [{table}]"
         ),
         format!(

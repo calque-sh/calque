@@ -37,6 +37,9 @@ use uuid::Uuid;
 pub const CUT_MARKER_PREFIX: &str = "sync.snapshot_cut.v1";
 const MAX_CUT_ID_COMPONENT_BYTES: usize = 64;
 const MAX_REPLICATION_CONNECT_TIMEOUT_SECS: u64 = 30;
+/// How long [`SnapshotCoordinator::abort`] waits for PostgreSQL to end a
+/// started stream before it closes the connection anyway.
+const STREAM_END_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub type Result<T> = std::result::Result<T, CoordinatorError>;
 
@@ -1323,9 +1326,16 @@ impl SnapshotCoordinator {
     /// DDL guard has not yet been released it is rolled back first; consuming
     /// the coordinator then closes its replication connection, which is the
     /// owner of the PostgreSQL temporary logical slot.
+    ///
+    /// A started stream is ended before the connection closes, so PostgreSQL
+    /// does not log the close as a lost client. A server that has not ended it
+    /// within two seconds, or a stream already lost, is closed regardless.
     pub async fn abort(mut self) -> Result<()> {
         if let Some(guard) = self.ddl_guard.take() {
             guard.abort().await?;
+        }
+        if let Some(connection) = self.connection.as_mut() {
+            let _ = tokio::time::timeout(STREAM_END_TIMEOUT, connection.finish_copy()).await;
         }
         drop(self);
         Ok(())

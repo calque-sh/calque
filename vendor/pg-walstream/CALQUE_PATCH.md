@@ -38,12 +38,20 @@ has already reached the connection:
   ingest loop uses it to append every source transaction already received as
   one group without waiting for more. The native backend, which Calque does
   not compile, does not have it.
+- `finish_copy` on the libpq backend sends CopyDone, discards the CopyData
+  the server sends until its own CopyDone, and reads the results up to
+  ReadyForQuery, so the connection closes on a walsender that is back in
+  command mode. Closing right after CopyDone, as `close_replication_connection`
+  does, can reset a socket the walsender is still writing to, which
+  PostgreSQL logs as `FATAL: connection to client lost`. It has no bound of
+  its own; Calque's snapshot coordinator bounds it and closes regardless. The
+  native backend does not have it.
 
 The patch is additive and intended for upstream submission. Remove the
 `[patch.crates-io]` override only after a maintained upstream release exposes
-both identities, the feedback observer contract and a non-blocking read of
-received CopyData, and the Calque protocol and process-takeover fixtures pass
-unchanged.
+both identities, the feedback observer contract, a non-blocking read of
+received CopyData and a stream end that waits for the server's, and the
+Calque protocol and process-takeover fixtures pass unchanged.
 
 Calque runs the fork with protocol 1 and streaming disabled, against
 PostgreSQL 18 only.
