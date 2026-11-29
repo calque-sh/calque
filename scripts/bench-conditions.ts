@@ -73,6 +73,13 @@ export interface BenchOptions {
    */
   readonly coldUnderLoad?: true;
   /**
+   * `--burst <n>`: n first visits opened at once beside three first visits
+   * under the load (`--cold-under-load`) or beside the first three cold
+   * samples' catch-up of a tail (`--tail`), each caught up to its fence
+   * outside a browser (`bench-burst.ts`).
+   */
+  readonly burst?: number;
+  /**
    * `--tail <transactions>`: the load's transactions committed after the hold
    * and before the reference pass, so every page catches up through them from
    * the artifact's cut.
@@ -193,6 +200,9 @@ export function unjudgedReasons(options: BenchOptions): string[] {
       ? []
       : [`bootstrap probe with ${String(options.bootstrapProbe)} narrow sets`]),
     ...(options.coldUnderLoad ? ["cold samples under the load"] : []),
+    ...(options.burst === undefined
+      ? []
+      : [`bursts of ${String(options.burst)} first visits`]),
     ...(options.tail === undefined
       ? []
       : [
@@ -244,7 +254,7 @@ export function rendersPlan(options: Pick<BenchOptions, "network">): boolean {
 }
 
 const USAGE =
-  "usage: pnpm bench [-- --smoke] [--calque <path>] [--dataset <content-v1|v1>] [--network <off|Mbit/s/latency ms|shaped:Mbit/s/RTT ms>] [--diagnostic] [--hold-until-logged <text>] [--realtime-only] [--postgres-bin <dir>] [--no-edge] [--background-clients <n>] [--background-qos utility] [--load-rate <tx/s>] [--bootstrap-probe <narrow sets>] [--cold-under-load] [--tail <transactions>] [--recut-tail-ratio <ratio>] [--recut-min-interval <seconds>] [--recut-keep-ratio <ratio>] [--no-stored-rows] [--no-compacted-catch-up] [--returning] [--between-visits <transactions>] [--schema-change <config-add|rewrite-whole|rename-suspend>]";
+  "usage: pnpm bench [-- --smoke] [--calque <path>] [--dataset <content-v1|v1>] [--network <off|Mbit/s/latency ms|shaped:Mbit/s/RTT ms>] [--diagnostic] [--hold-until-logged <text>] [--realtime-only] [--postgres-bin <dir>] [--no-edge] [--background-clients <n>] [--background-qos utility] [--load-rate <tx/s>] [--bootstrap-probe <narrow sets>] [--cold-under-load] [--burst <first visits>] [--tail <transactions>] [--recut-tail-ratio <ratio>] [--recut-min-interval <seconds>] [--recut-keep-ratio <ratio>] [--no-stored-rows] [--no-compacted-catch-up] [--returning] [--between-visits <transactions>] [--schema-change <config-add|rewrite-whole|rename-suspend>]";
 
 export function parseBenchArguments(
   arguments_: readonly string[],
@@ -264,6 +274,7 @@ export function parseBenchArguments(
   let loadRate: number | null = null;
   let bootstrapProbe: number | null = null;
   let coldUnderLoad = false;
+  let burst: number | null = null;
   let tail: number | null = null;
   let recutTailRatio: number | null = null;
   let recutMinIntervalSeconds: number | null = null;
@@ -324,7 +335,10 @@ export function parseBenchArguments(
       index += 1;
     } else if (argument === "--cold-under-load" && !coldUnderLoad)
       coldUnderLoad = true;
-    else if (argument === "--tail" && tail === null) {
+    else if (argument === "--burst" && burst === null) {
+      burst = parseClientCount(value(index));
+      index += 1;
+    } else if (argument === "--tail" && tail === null) {
       tail = parseTail(value(index));
       index += 1;
     } else if (argument === "--recut-tail-ratio" && recutTailRatio === null) {
@@ -376,6 +390,10 @@ export function parseBenchArguments(
     throw new Error(
       "--cold-under-load samples during the realtime session's writes, so it needs --realtime-only",
     );
+  if (burst !== null && !coldUnderLoad && tail === null)
+    throw new Error(
+      "--burst opens first visits beside the first visits under the load or beside the cold samples' catch-up of a tail, so it needs --cold-under-load or --tail",
+    );
   if (tail !== null && realtimeOnly)
     throw new Error(
       "--tail is caught up by the cold samples, so it takes no --realtime-only",
@@ -407,6 +425,7 @@ export function parseBenchArguments(
     ...(loadRate === null ? {} : { loadRate }),
     ...(bootstrapProbe === null ? {} : { bootstrapProbe }),
     ...(coldUnderLoad ? { coldUnderLoad: true as const } : {}),
+    ...(burst === null ? {} : { burst }),
     ...(tail === null ? {} : { tail }),
     ...(recutTailRatio === null ? {} : { recutTailRatio }),
     ...(recutMinIntervalSeconds === null ? {} : { recutMinIntervalSeconds }),

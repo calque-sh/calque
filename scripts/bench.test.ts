@@ -54,7 +54,11 @@ import {
   backgroundProblem,
   publicationsBetween,
 } from "./bench-realtime.ts";
-import { DriftAtChanges, type Session } from "./bench-session.ts";
+import {
+  awaitStablePaint,
+  DriftAtChanges,
+  type Session,
+} from "./bench-session.ts";
 import {
   checkoutPath,
   redactedUrl,
@@ -86,6 +90,7 @@ import {
   mapEpochSecondsToMonotonicMilliseconds,
   roiFromRect,
   settle,
+  STABLE_PAINT_RULE,
   type HashedFrame,
 } from "./bench-frames.ts";
 import {
@@ -2518,6 +2523,30 @@ test("a sample taken again reports the first expected frame when a dropped-frame
     null,
   );
 });
+
+test(
+  "the stable-paint wait ends on the expected frame a dropped-frame signal kept from matching",
+  { timeout: 10_000 },
+  async () => {
+    // The expected frame is stamped before the one ahead of it, so the judge
+    // takes no match; the wait holds on it rather than running to the timeout.
+    const from = hrtimeMs();
+    const frames = [frame(1, from + 13.5, A, A), frame(2, from + 10, B, B)];
+    const session = {
+      network: { documentTimestampMs: from },
+      capture: { prefix: () => frames, complete: true },
+      pageErrors: [],
+    } as unknown as Session;
+    assert.equal(await awaitStablePaint(session, B, "grid"), null);
+    assert.ok(hrtimeMs() - from >= STABLE_PAINT_RULE.holdWindowMilliseconds);
+    const judgement = judgeStablePaint(frames, "grid", B, { fromMs: from });
+    assert.equal(judgement.matchMs, null);
+    assert.deepEqual(
+      coldInvalidity(judgement, true).map((entry) => entry.reason),
+      ["a dropped-frame signal fired"],
+    );
+  },
+);
 
 test("a sample with no match reports a reached state only when a dropped-frame signal stopped the match", () => {
   // A sample that ended with no match and no signal, judged over fewer

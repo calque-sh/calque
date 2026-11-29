@@ -99,6 +99,11 @@ import {
   shapingWitness,
 } from "./bench-session.ts";
 import { type UnderLoadResult, underLoadSamples } from "./bench-under-load.ts";
+import {
+  type BurstOutcome,
+  Bursts,
+  BURST_VISITS_UNDER_LOAD,
+} from "./bench-burst.ts";
 import { delay } from "./demo-process.ts";
 
 const PROBE_TIMEOUT_MS = 30_000;
@@ -306,6 +311,7 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
   let engagement: Engagement | null = null;
   let background: BackgroundClients | null = null;
   let backgroundReport: BackgroundReport | null = null;
+  let burstOutcomes: BurstOutcome[] = [];
   let backgroundFailure: string | null = null;
   const voiding: { reason: string | null } = { reason: null };
   const voided = (reason: string) => {
@@ -488,6 +494,18 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
         }
         if (run.plan.underLoad > 0 && ran.timedOutAt === null) {
           const grid = await lastGrid(session);
+          const bursts =
+            run.options.burst === undefined
+              ? null
+              : new Bursts(
+                  run.options.burst,
+                  "under load",
+                  BURST_VISITS_UNDER_LOAD,
+                  () => ({
+                    start: backgroundStart(run, server),
+                    calquePid: server.pid,
+                  }),
+                );
           try {
             underLoad.push(
               ...(await underLoadSamples(
@@ -495,11 +513,13 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
                 grid,
                 loadStartedMs,
                 run.plan.underLoad,
+                bursts === null ? undefined : (n) => bursts.beforeVisit(n),
               )),
             );
           } catch (error) {
             sessionFailure = `a first visit under the load failed: ${error instanceof Error ? error.message : String(error)}`;
           }
+          if (bursts !== null) burstOutcomes = await bursts.settled(run);
         }
       } catch (error) {
         if (!(error instanceof NetworkMemoryVoid))
@@ -652,6 +672,7 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
               void: voiding.reason,
             },
           }),
+      ...(run.options.burst === undefined ? {} : { bursts: burstOutcomes }),
       calqueCpu,
       memory: session.rss.summary(),
       longTasks: facts === null ? null : longTaskSummary(facts),
@@ -681,7 +702,11 @@ function connectionOf(run: Run): NonNullable<Run["connection"]> {
  * What a background client bootstraps with: the page's own request
  * (`requestPlan`), posted to calque's loopback address.
  */
-function backgroundStart(run: Run, server: CalqueServer): BootstrapStart {
+/** The start a bootstrap outside the browser asks calque for a plan with. */
+export function backgroundStart(
+  run: Run,
+  server: CalqueServer,
+): BootstrapStart {
   if (!run.connection)
     throw new Error("background clients need the run's connection");
   return {

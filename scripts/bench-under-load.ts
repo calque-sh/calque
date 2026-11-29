@@ -48,13 +48,14 @@ export const UNDER_LOAD_SPACING_MS = 15_000;
  * Takes `count` samples, the first `UNDER_LOAD_LEAD_IN_MS` after the load
  * started at `loadStartedMs` and each at least `UNDER_LOAD_SPACING_MS` after
  * the one before it, while the load runs. `grid` is the realtime page's grid
- * once its probes ended.
+ * once its probes ended. Each sample starts once `beforeSample` resolves.
  */
 export async function underLoadSamples(
   run: Run,
   grid: string,
   loadStartedMs: number,
   count: number,
+  beforeSample?: (n: number) => Promise<void>,
 ): Promise<UnderLoadResult[]> {
   const expected = {
     grid,
@@ -73,6 +74,7 @@ export async function underLoadSamples(
       n * UNDER_LOAD_SPACING_MS -
       hrtimeMs();
     if (wait > 0) await delay(wait);
+    await beforeSample?.(n);
     const sample = await underLoadSample(run, n, expected);
     writeRecord(run, sample.name, sample.record);
     const objects = sample.objects

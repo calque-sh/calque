@@ -2,6 +2,7 @@
 import { cpSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { brotliSummary, plannedArtifact } from "./bench-brotli.ts";
+import { BURST_VISITS_COLD, Bursts } from "./bench-burst.ts";
 import {
   destroyState,
   holdFailure,
@@ -51,7 +52,11 @@ import {
 } from "./bench-oracle.ts";
 import { requestPlan } from "./bench-page-server.ts";
 import { runSql } from "./bench-postgres.ts";
-import { realtimePasses, realtimeSession } from "./bench-realtime.ts";
+import {
+  backgroundStart,
+  realtimePasses,
+  realtimeSession,
+} from "./bench-realtime.ts";
 import { underLoadSummary } from "./bench-under-load.ts";
 import { log, redactedUrl, writeRecord } from "./bench-record.ts";
 import {
@@ -373,6 +378,16 @@ async function measure(run: Run) {
       settleCold(run, sample, null);
       warmups.push(sample);
     }
+    const bursts =
+      run.options.burst === undefined
+        ? null
+        : new Bursts(run.options.burst, "cold", BURST_VISITS_COLD, () => {
+            if (!run.server) throw new Error("a burst needs calque running");
+            return {
+              start: backgroundStart(run, run.server),
+              calquePid: run.server.pid,
+            };
+          });
     taken = await takeSamples(
       {
         warmups: 0,
@@ -380,7 +395,10 @@ async function measure(run: Run) {
         retakes: RETAKES,
         valueMs: (sample: ColdResult) => sample.reachedMs,
       },
-      (n) => coldSample(run, "cold", n),
+      async (n) => {
+        await bursts?.beforeVisit(n);
+        return coldSample(run, "cold", n);
+      },
       (sample, { retake }) => settleCold(run, sample, retake),
     );
     for (let n = 0; n < run.plan.traced; n += 1) {
@@ -388,6 +406,7 @@ async function measure(run: Run) {
       settleCold(run, sample, null);
       traced.push(sample);
     }
+    await bursts?.settled(run);
     const afterCold = readSourceState(run.tables, run.sourceEnvironment);
     movedTables = Object.keys(run.source.digests).filter(
       (collection) =>

@@ -41,6 +41,7 @@ import {
   reportedError,
 } from "./bench-page.ts";
 import { RssSampler } from "./bench-sampling.ts";
+import { reachedMs } from "./bench-samples.ts";
 import { delay } from "./demo-process.ts";
 
 export const COLD_TIMEOUT_MS = 120_000;
@@ -343,6 +344,9 @@ export class DriftAtChanges {
  * Wait for the first frame at or after the document request whose `roi`,
  * the full viewport unless named, hashes to `expected`, then W + 250 ms of
  * wall time. Returns the failure that ended the wait instead, if one did.
+ * A dropped-frame signal stops the judge taking a match, so the frame that
+ * shows `expected` after one ends the wait too: the sample is then
+ * `INVALID_RUN`, not a page that never painted.
  */
 export async function awaitStablePaint(
   session: Session,
@@ -363,13 +367,11 @@ export async function awaitStablePaint(
         return `Chrome reported no document request within ${String(COLD_TIMEOUT_MS)} ms`;
       continue;
     }
-    const judgement = judgeStablePaint(
-      session.capture.prefix(),
-      roi,
-      expected,
-      { fromMs: from },
-    );
-    if (judgement.matchMs !== null) {
+    const frames = session.capture.prefix();
+    const judgement = judgeStablePaint(frames, roi, expected, {
+      fromMs: from,
+    });
+    if (reachedMs(judgement, frames, roi, expected, from) !== null) {
       matchSeenAt ??= now;
       if (
         now - matchSeenAt >=
