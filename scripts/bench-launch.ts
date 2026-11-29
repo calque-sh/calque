@@ -29,6 +29,16 @@ import { delay } from "./demo-process.ts";
 const closingBrowsers = new WeakSet<Browser>();
 
 /**
+ * Every bench browser re-rasters a changed tile whole. With partial raster,
+ * Chrome re-rasters only a tile's invalidated rectangle and keeps the rest,
+ * so a few antialiased pixels at that rectangle's edge, such as the panel's
+ * top border and the search input's rounded corner, can keep a value from an
+ * earlier repaint, and a page that holds still shows a picture that depends on
+ * the order of its repaints.
+ */
+const RASTER_ARGS = ["--disable-partial-raster"];
+
+/**
  * A new browser process, refused unless it reports the pinned version.
  *
  * Playwright's own SIGINT handler closes its browsers and exits 130, at once
@@ -42,7 +52,7 @@ export async function launchBrowser(
 ): Promise<Browser> {
   const browser = await chromium.launch({
     executablePath: target.executablePath,
-    args: [...(target.args ?? [])],
+    args: [...RASTER_ARGS, ...(target.args ?? [])],
     headless: true,
     handleSIGINT: !stopListens,
   });
@@ -73,7 +83,7 @@ export async function launchPersistentBrowser(
 ): Promise<{ readonly browser: Browser; readonly context: BrowserContext }> {
   const context = await chromium.launchPersistentContext(userDataDirectory, {
     executablePath: target.executablePath,
-    args: [...(target.args ?? [])],
+    args: [...RASTER_ARGS, ...(target.args ?? [])],
     headless: true,
     handleSIGINT: !stopListens,
     viewport,

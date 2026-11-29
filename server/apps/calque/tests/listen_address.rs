@@ -265,4 +265,20 @@ fn dev_refuses_a_metrics_listener_that_cannot_exist_before_it_creates_state_or_c
             "pass another --metrics-port",
         ],
     );
+
+    // The metrics listener binds the HTTP listener's address.
+    let holder = TcpListener::bind("0.0.0.0:0").unwrap();
+    let held = holder.local_addr().unwrap().port();
+    assert_refused_before_startup(
+        dev(
+            port,
+            &[
+                "--bind-address",
+                "0.0.0.0",
+                "--metrics-port",
+                &held.to_string(),
+            ],
+        ),
+        &[&format!("cannot listen on 0.0.0.0:{held}: ")],
+    );
 }

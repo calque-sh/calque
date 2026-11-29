@@ -9,6 +9,7 @@ import {
   type BootstrapStart,
 } from "./bench-background.ts";
 import type { CalqueServer } from "./bench-calque.ts";
+import { type CgroupSpan, containerSpans } from "./bench-candidate.ts";
 import { framesRecord, judgementRecord } from "./bench-capture.ts";
 import {
   judgeShaping,
@@ -19,7 +20,12 @@ import {
   type ShapingWitness,
   unshapedFailure,
 } from "./bench-conditions.ts";
-import { referenceOf, type Run, showPage } from "./bench-context.ts";
+import {
+  candidateContainers,
+  referenceOf,
+  type Run,
+  showPage,
+} from "./bench-context.ts";
 import {
   frameClockCheck,
   judgeStablePaint,
@@ -245,6 +251,11 @@ interface RealtimeResult {
   readonly voidReason: string | null;
   /** `--cold-under-load`'s first visits, taken after the probes. */
   readonly underLoad: readonly UnderLoadResult[];
+  /** A candidate's containers' and PostgreSQL's use under the load, or null. */
+  readonly containerCpu: {
+    readonly wallMs: number;
+    readonly containers: readonly CgroupSpan[];
+  } | null;
 }
 
 /** The realtime session's half of a run's pass: its final state and its link. */
@@ -257,7 +268,7 @@ export function realtimePasses(
 /** A monitor over the live session: the page, `calque dev` and PostgreSQL. */
 function liveMonitorSources(
   page: Page,
-  metricsEndpoint: string,
+  metricsEndpoint: string | null,
   writer: LoadWriter,
   psql: PsqlSession,
 ): MonitorSources {
@@ -266,6 +277,8 @@ function liveMonitorSources(
     load: () => ({ issued: writer.issued, completed: writer.completed }),
     publications: () => readPublications(page),
     metrics: async () => {
+      // A service candidate's server has no calque metrics to read.
+      if (metricsEndpoint === null) return "";
       const response = await fetch(`${metricsEndpoint}/metrics`, {
         signal: AbortSignal.timeout(MONITOR_INTERVAL_MS),
       });
@@ -283,9 +296,14 @@ function liveMonitorSources(
 export async function realtimeSession(run: Run): Promise<RealtimeResult> {
   const reference = referenceOf(run);
   const expected = reference.full;
+  // Null for a service candidate, which has no calque to scrape or follow.
   const server = run.server;
-  if (!reference.grid || !run.source || !server)
+  if (!reference.grid || !run.source || (server === null && !run.candidate))
     throw new Error("the realtime session needs the run's reference");
+  const calque = (purpose: string): CalqueServer => {
+    if (server === null) throw new Error(`${purpose} needs calque dev`);
+    return server;
+  };
   const before = readEnvironment(run.postgres);
   showPage(run);
   const session = await openSession(run, false);
@@ -322,6 +340,11 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
   let calqueCpu: {
     readonly seconds: number;
     readonly wallMs: number;
+  } | null = null;
+  /** The candidate's containers' and PostgreSQL's use from the load's start to its stop. */
+  let containerCpu: {
+    readonly wallMs: number;
+    readonly containers: readonly CgroupSpan[];
   } | null = null;
   try {
     const beforeGotoMs = await navigate(run, session);
@@ -378,7 +401,7 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
           background = await BackgroundClients.start({
             clients: run.options.backgroundClients,
             observers: BACKGROUND_OBSERVERS,
-            start: backgroundStart(run, server),
+            start: backgroundStart(run, calque("background clients")),
             ...(run.options.backgroundQos === undefined
               ? {}
               : { qos: run.options.backgroundQos }),
@@ -394,7 +417,7 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
       monitor = new RealtimeMonitor(
         liveMonitorSources(
           session.page,
-          server.metricsEndpoint,
+          server?.metricsEndpoint ?? null,
           writer,
           monitorPsql,
         ),
@@ -405,14 +428,15 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
           ? null
           : BootstrapProbe.start(
               connectionOf(run),
-              `${server.endpoint}/`,
+              `${calque("--bootstrap-probe").endpoint}/`,
               bootstrapElement(
                 readFileSync(join(PAGE_ROOT, "index.html"), "utf8"),
               ).requiredTables,
               run.options.bootstrapProbe,
             );
       const cpuStart = {
-        seconds: await processCpuSeconds(server.pid),
+        seconds:
+          server?.pid == null ? null : await processCpuSeconds(server.pid),
         ms: hrtimeMs(),
       };
       writer.start();
@@ -501,10 +525,15 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
                   run.options.burst,
                   "under load",
                   BURST_VISITS_UNDER_LOAD,
-                  () => ({
-                    start: backgroundStart(run, server),
-                    calquePid: server.pid,
-                  }),
+                  () => {
+                    const bursting = calque("--burst");
+                    if (bursting.pid === null)
+                      throw new Error("--burst needs calque dev on this host");
+                    return {
+                      start: backgroundStart(run, bursting),
+                      calquePid: bursting.pid,
+                    };
+                  },
                 );
           try {
             underLoad.push(
@@ -546,10 +575,25 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
         readPublications(session.page),
       );
       await monitor.stop();
-      calqueCpu = {
-        seconds: (await processCpuSeconds(server.pid)) - cpuStart.seconds,
-        wallMs: hrtimeMs() - cpuStart.ms,
-      };
+      calqueCpu =
+        server?.pid == null || cpuStart.seconds === null
+          ? null
+          : {
+              seconds: (await processCpuSeconds(server.pid)) - cpuStart.seconds,
+              wallMs: hrtimeMs() - cpuStart.ms,
+            };
+      if (run.candidate) {
+        await run.candidate.sampler.settle();
+        containerCpu = {
+          wallMs: (loadStoppedMs ?? hrtimeMs()) - cpuStart.ms,
+          containers: containerSpans(
+            run.candidate.sampler,
+            candidateContainers(run),
+            cpuStart.ms,
+            loadStoppedMs ?? hrtimeMs(),
+          ),
+        };
+      }
       if (background !== null && voiding.reason === null) {
         try {
           backgroundReport = await background.stop();
@@ -629,6 +673,7 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
       engagement,
       voidReason: voiding.reason,
       underLoad,
+      containerCpu,
     };
   } finally {
     // Written on every path: a failed session's load, probes and series
@@ -674,6 +719,7 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
           }),
       ...(run.options.burst === undefined ? {} : { bursts: burstOutcomes }),
       calqueCpu,
+      containerCpu,
       memory: session.rss.summary(),
       longTasks: facts === null ? null : longTaskSummary(facts),
       finalOracle,

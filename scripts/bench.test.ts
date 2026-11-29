@@ -144,6 +144,7 @@ import {
   parseSlotRows,
   rankedValue,
   summarizeTrace,
+  summarizeTraceJson,
   runPasses,
   secondReading,
   thresholdRows,
@@ -187,6 +188,7 @@ const PRODUCTION = {
   storedRows: true,
   compactedCatchUp: true,
   returning: false,
+  candidate: null,
 } as const;
 
 test("bench arguments take --smoke, --calque, --diagnostic, --hold-until-logged, --realtime-only and --postgres-bin once each", () => {
@@ -2603,39 +2605,41 @@ test("a load that asked for its artifact again is labelled by its marks", () => 
   assert.deepEqual(artifactRetryMarks(marks(["calque:ready"])), []);
 });
 
+const TRACE = {
+  traceEvents: [
+    { ph: "M", name: "process_name", pid: 1, args: { name: "Renderer" } },
+    { ph: "M", name: "process_name", pid: 2, args: { name: "Browser" } },
+    {
+      ph: "M",
+      name: "thread_name",
+      pid: 1,
+      tid: 10,
+      args: { name: "CrRendererMain" },
+    },
+    { ph: "X", name: "RunTask", pid: 1, tid: 10, ts: 0, dur: 60_000 },
+    { ph: "X", name: "RunTask", pid: 1, tid: 10, ts: 0, dur: 50_000 },
+    { ph: "X", name: "RunTask", pid: 2, tid: 5, ts: 0, dur: 90_000 },
+    {
+      ph: "B",
+      name: "ThreadControllerImpl::RunTask",
+      pid: 1,
+      tid: 11,
+      ts: 100,
+    },
+    {
+      ph: "E",
+      name: "ThreadControllerImpl::RunTask",
+      pid: 1,
+      tid: 11,
+      ts: 70_100,
+    },
+    { ph: "X", name: "MinorGC", pid: 1, tid: 10, ts: 0, dur: 1_000 },
+    { ph: "X", name: "MajorGC", pid: 1, tid: 10, ts: 0, dur: 3_000 },
+  ],
+};
+
 test("a trace summary counts GC and renderer tasks over 50 ms per thread", () => {
-  const summary = summarizeTrace({
-    traceEvents: [
-      { ph: "M", name: "process_name", pid: 1, args: { name: "Renderer" } },
-      { ph: "M", name: "process_name", pid: 2, args: { name: "Browser" } },
-      {
-        ph: "M",
-        name: "thread_name",
-        pid: 1,
-        tid: 10,
-        args: { name: "CrRendererMain" },
-      },
-      { ph: "X", name: "RunTask", pid: 1, tid: 10, ts: 0, dur: 60_000 },
-      { ph: "X", name: "RunTask", pid: 1, tid: 10, ts: 0, dur: 50_000 },
-      { ph: "X", name: "RunTask", pid: 2, tid: 5, ts: 0, dur: 90_000 },
-      {
-        ph: "B",
-        name: "ThreadControllerImpl::RunTask",
-        pid: 1,
-        tid: 11,
-        ts: 100,
-      },
-      {
-        ph: "E",
-        name: "ThreadControllerImpl::RunTask",
-        pid: 1,
-        tid: 11,
-        ts: 70_100,
-      },
-      { ph: "X", name: "MinorGC", pid: 1, tid: 10, ts: 0, dur: 1_000 },
-      { ph: "X", name: "MajorGC", pid: 1, tid: 10, ts: 0, dur: 3_000 },
-    ],
-  });
+  const summary = summarizeTrace(TRACE);
   assert.deepEqual(summary.gc, { minor: 1, major: 1, totalMs: 4 });
   assert.deepEqual(summary.longTaskThreads, [
     {
@@ -2654,6 +2658,34 @@ test("a trace summary counts GC and renderer tasks over 50 ms per thread", () =>
   assert.equal(summary.events, 10);
   assert.equal(summarizeTrace([]).gc, null);
   assert.throws(() => summarizeTrace({}), /no event array/u);
+});
+
+test("a trace's JSON is summarized one event at a time, as its parse would be", () => {
+  const traced = {
+    metadata: { "trace-config": '{"traceEvents": [}' },
+    traceEvents: [
+      ...TRACE.traceEvents,
+      {
+        ph: "X",
+        name: "v8.compile",
+        pid: 1,
+        tid: 10,
+        args: { data: 'a "RunTask" in {braces} and [brackets] \\' },
+      },
+    ],
+  };
+  const json = Buffer.from(JSON.stringify(traced));
+  assert.deepEqual(summarizeTraceJson(json), summarizeTrace(traced));
+  assert.equal(summarizeTraceJson(json).events, 11);
+  assert.deepEqual(
+    summarizeTraceJson(Buffer.from(JSON.stringify(TRACE.traceEvents))),
+    summarizeTrace(TRACE),
+  );
+  assert.throws(
+    () => summarizeTraceJson(Buffer.from('{"traceEvents":[{"ph":"M"}')),
+    /not closed/u,
+  );
+  assert.throws(() => summarizeTraceJson(Buffer.from("{}")), /no event array/u);
 });
 
 // Frames ------------------------------------------------------------------------
@@ -2989,6 +3021,54 @@ test("a record keeps a URL's path and drops its query, which can carry a capabil
   );
 });
 
+test("a WebSocket's frames, from the page's session or a worker's, count their payloads and its agreed extensions", () => {
+  const page = new EventEmitter();
+  const worker = new EventEmitter();
+  const ledger = new NetworkLedger(
+    page as unknown as ConstructorParameters<typeof NetworkLedger>[0],
+    "http://127.0.0.1:9/",
+  );
+  ledger.listen(worker as unknown as Parameters<typeof ledger.listen>[0]);
+  worker.emit("Network.webSocketCreated", {
+    requestId: "w1",
+    url: "wss://127.0.0.1:4444/sync?token=secret",
+  });
+  worker.emit("Network.webSocketHandshakeResponseReceived", {
+    requestId: "w1",
+    response: {
+      status: 101,
+      headers: { "Sec-WebSocket-Extensions": "permessage-deflate" },
+    },
+  });
+  // Text counts as UTF-8 and binary as the bytes its base64 carries.
+  worker.emit("Network.webSocketFrameReceived", {
+    requestId: "w1",
+    response: { opcode: 1, payloadData: "héllo" },
+  });
+  worker.emit("Network.webSocketFrameReceived", {
+    requestId: "w1",
+    response: { opcode: 2, payloadData: Buffer.alloc(10).toString("base64") },
+  });
+  worker.emit("Network.webSocketFrameSent", {
+    requestId: "w1",
+    response: { opcode: 1, payloadData: "ping" },
+  });
+  // A frame for a socket the ledger never saw open is not counted.
+  page.emit("Network.webSocketFrameReceived", {
+    requestId: "w2",
+    response: { opcode: 1, payloadData: "lost" },
+  });
+  const [socket, ...others] = ledger.totals().webSockets;
+  assert.equal(others.length, 0);
+  assert.equal(socket?.url, "wss://127.0.0.1:4444/sync?<redacted>");
+  assert.equal(socket?.status, 101);
+  assert.equal(socket?.extensions, "permessage-deflate");
+  assert.equal(socket?.framesReceived, 2);
+  assert.equal(socket?.payloadBytesReceived, 16);
+  assert.equal(socket?.framesSent, 1);
+  assert.equal(socket?.payloadBytesSent, 4);
+});
+
 test("a frame stamped after Chrome's wall clock moved maps through the offset moved with it", () => {
   const cdp = new EventEmitter();
   const page = "http://127.0.0.1:9/";
@@ -3251,6 +3331,7 @@ test("the network ledger counts each request's wire bytes once, by the route its
       undeclaredBodies: 2,
       decodedBodyBytes: 1_000 + 318_000 + 40 + 31_000,
       byRequest: undefined,
+      webSockets: [],
     },
   );
   assert.deepEqual(totals.byRequest, [

@@ -286,9 +286,9 @@ pub struct DevCommand {
     /// is the only credential, so never put this listener on a network.
     #[arg(long, value_name = "ADDRESS", default_value = "127.0.0.1")]
     pub bind_address: IpAddr,
-    /// Loopback port of a second listener that serves `/metrics` and nothing
-    /// else. Without it no listener serves metrics: the HTTP listener has no
-    /// `/metrics` route.
+    /// Port of a second listener, on the bind address, that serves `/metrics`
+    /// and nothing else. Without it no listener serves metrics: the HTTP
+    /// listener has no `/metrics` route.
     #[arg(long, value_name = "PORT")]
     pub metrics_port: Option<u16>,
     /// Browser-visible base URL when a development proxy fronts this server:

@@ -142,12 +142,32 @@ export interface HostRecord extends PostgresRecord {
   readonly dirtyPaths: readonly string[];
   readonly node: string;
   readonly playwright: string | null;
-  /** The binary, by `checkoutPath`, and its digest. */
-  readonly calque: { readonly path: string; readonly sha256: string };
+  /** The binary, by `checkoutPath`, and its digest; null under `--candidate`. */
+  readonly calque: { readonly path: string; readonly sha256: string } | null;
+  /** The server `--candidate` named: its arm, its module by `checkoutPath`, and calque's image where it is one. */
+  readonly candidate?: {
+    readonly arm: string;
+    readonly module: string;
+    readonly calqueImage: {
+      readonly name: string;
+      readonly id: string | null;
+    } | null;
+  };
   browser: unknown;
 }
 
-export function readHost(calque: string, postgres: BenchPostgres): HostRecord {
+/** The server a candidate run measures, as its host record names it. */
+export interface HostCandidate {
+  readonly arm: string;
+  readonly modulePath: string;
+  readonly calqueImage: string | null;
+}
+
+export function readHost(
+  calque: string | null,
+  postgres: BenchPostgres,
+  candidate: HostCandidate | null = null,
+): HostRecord {
   const playwrightPackage = join(root, "node_modules/playwright/package.json");
   return {
     cpuModel:
@@ -176,10 +196,37 @@ export function readHost(calque: string, postgres: BenchPostgres): HostRecord {
           }
         ).version ?? null)
       : null,
-    calque: {
-      path: checkoutPath(calque),
-      sha256: createHash("sha256").update(readFileSync(calque)).digest("hex"),
-    },
+    calque:
+      calque === null
+        ? null
+        : {
+            path: checkoutPath(calque),
+            sha256: createHash("sha256")
+              .update(readFileSync(calque))
+              .digest("hex"),
+          },
+    ...(candidate === null
+      ? {}
+      : {
+          candidate: {
+            arm: candidate.arm,
+            module: checkoutPath(candidate.modulePath),
+            calqueImage:
+              candidate.calqueImage === null
+                ? null
+                : {
+                    name: candidate.calqueImage,
+                    id:
+                      output("docker", [
+                        "image",
+                        "inspect",
+                        "--format",
+                        "{{.Id}}",
+                        candidate.calqueImage,
+                      ])?.trim() ?? null,
+                  },
+          },
+        }),
     browser: null,
   };
 }

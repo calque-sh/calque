@@ -2,7 +2,9 @@
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import type { IncomingMessage } from "node:http";
 import { BROWSER_ACCEPT_ENCODING } from "./bench-brotli.ts";
+import type { CandidateRun, ServiceCandidate } from "./bench-candidate.ts";
 import { delay } from "./demo-process.ts";
 import { parsePort } from "./demo.ts";
 import { servePage } from "./lib/serve-e2e.ts";
@@ -35,6 +37,16 @@ interface PageControl {
   readonly backendEndpoint: string | null;
   /** The page server's `immutableAssets`: a run of returning visits. */
   readonly immutableAssets: boolean;
+  /**
+   * For a service candidate's page: the value its connection element
+   * carries, and the module and run whose `handle` answers what names no
+   * file. Null for calque's page.
+   */
+  readonly candidate?: {
+    readonly element: { readonly id: string; readonly value: unknown };
+    readonly modulePath: string;
+    readonly run: CandidateRun;
+  } | null;
 }
 
 export function writePageControl(path: string, control: PageControl): void {
@@ -134,16 +146,58 @@ export async function servePageCommand(
       "usage: bench.ts serve-page <port> <control file> <page root>",
     );
   const build = resolve(pageRoot);
-  const parameters = bootstrapElement(
-    readFileSync(join(build, "index.html"), "utf8"),
-  );
+  const index = readFileSync(join(build, "index.html"), "utf8");
+  // A candidate's page carries no bootstrap element and renders no plan.
+  const parameters = index.includes('id="calque-bootstrap"')
+    ? bootstrapElement(index)
+    : null;
   const renderBootstrap = await clientRenderBootstrap();
+  const modules = new Map<string, Promise<ServiceCandidate>>();
   const server = servePage(parsePort(port, "port"), {
     root: build,
     current: () => {
-      const { connection, renderedPlan, backendEndpoint, immutableAssets } =
-        JSON.parse(readFileSync(control, "utf8")) as PageControl;
-      if (connection === null || !renderedPlan || backendEndpoint === null)
+      const {
+        connection,
+        renderedPlan,
+        backendEndpoint,
+        immutableAssets,
+        candidate,
+      } = JSON.parse(readFileSync(control, "utf8")) as PageControl;
+      if (candidate) {
+        const loaded =
+          modules.get(candidate.modulePath) ??
+          import(pathToFileURL(candidate.modulePath).href).then(
+            (module_: { default: ServiceCandidate }) => module_.default,
+          );
+        modules.set(candidate.modulePath, loaded);
+        return {
+          connection: null,
+          head: null,
+          immutableAssets,
+          element: candidate.element,
+          fallback: async (request) => {
+            const module_ = await loaded;
+            if (!module_.handle) return null;
+            const answer = await module_.handle(
+              candidate.run,
+              await fetchRequest(request),
+            );
+            return answer === null
+              ? null
+              : {
+                  status: answer.status,
+                  headers: Object.fromEntries(answer.headers),
+                  body: Buffer.from(await answer.arrayBuffer()),
+                };
+          },
+        };
+      }
+      if (
+        connection === null ||
+        !renderedPlan ||
+        backendEndpoint === null ||
+        parameters === null
+      )
         return { connection, head: null, immutableAssets };
       return {
         connection,
@@ -165,6 +219,31 @@ export async function servePageCommand(
   process.on("SIGTERM", stop);
   process.on("SIGINT", stop);
   await new Promise(() => undefined);
+}
+
+/** `request` as a fetch `Request`, its body read whole. */
+async function fetchRequest(request: IncomingMessage): Promise<Request> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of request) chunks.push(chunk as Buffer);
+  const headers = new Headers();
+  for (const [name, value] of Object.entries(request.headers))
+    if (typeof value === "string") headers.set(name, value);
+    else if (Array.isArray(value))
+      for (const each of value) headers.append(name, each);
+  const method = request.method ?? "GET";
+  return new Request(
+    new URL(
+      request.url ?? "/",
+      `http://${request.headers.host ?? "127.0.0.1"}`,
+    ),
+    {
+      method,
+      headers,
+      ...(method === "GET" || method === "HEAD"
+        ? {}
+        : { body: Buffer.concat(chunks) }),
+    },
+  );
 }
 
 /** The client's parameters a build renders into its page. */

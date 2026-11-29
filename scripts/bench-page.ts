@@ -91,6 +91,13 @@ export interface PageFacts {
     readonly right: number;
     readonly bottom: number;
   } | null;
+  /** The Chart control's column, or null on a page with none. */
+  readonly chartRect: {
+    readonly left: number;
+    readonly top: number;
+    readonly right: number;
+    readonly bottom: number;
+  } | null;
 }
 
 interface PageMark {
@@ -133,6 +140,10 @@ export function readPageFacts(page: Page): Promise<PageFacts> {
     const rect = document
       .querySelector("section.grid-panel")
       ?.getBoundingClientRect();
+    // The Chart control's column, on a page that carries one.
+    const chart = document
+      .querySelector("div.chart-control")
+      ?.getBoundingClientRect();
     return {
       timeOrigin: performance.timeOrigin,
       coldLoad: probe ? { ...probe.coldLoad } : null,
@@ -164,6 +175,14 @@ export function readPageFacts(page: Page): Promise<PageFacts> {
             top: rect.top,
             right: rect.right,
             bottom: rect.bottom,
+          }
+        : null,
+      chartRect: chart
+        ? {
+            left: chart.left,
+            top: chart.top,
+            right: chart.right,
+            bottom: chart.bottom,
           }
         : null,
     };

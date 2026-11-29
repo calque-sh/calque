@@ -1,11 +1,25 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { QUERY_VIEW } from "./bench-oracle.ts";
-import { queryInvalidity, queryProblems } from "./bench-query.ts";
+import { GROUP_VIEW, QUERY_VIEW } from "./bench-oracle.ts";
+import {
+  groupProblems,
+  queryInvalidity,
+  queryProblems,
+} from "./bench-query.ts";
 import { aboveWireMs, wireByPurpose } from "./bench-results.ts";
 
-const expected = { rows: 5, ids: ["e9", "e7", "e5", "e3", "e1"] };
+const eventCounts = [
+  { level: "error", project: "p1", count: 3 },
+  { level: "error", project: "p2", count: 1 },
+  { level: "info", project: "p1", count: 7 },
+];
+
+const expected = {
+  rows: 5,
+  ids: ["e9", "e7", "e5", "e3", "e1"],
+  eventCounts,
+};
 
 function grid(overrides: Record<string, unknown> = {}) {
   return {
@@ -136,6 +150,50 @@ test("wire bytes are filed by the route a request asked", () => {
   );
   // A page with its plan rendered in asks no bootstrap.
   assert.equal(wireByPurpose([request(`${origin}/`, 9_000)]).plan, 0);
+  // Under --candidate, a request to the candidate's origin on no route of
+  // calque's is its sync traffic; the page's own stay the page's.
+  const sync = "https://127.0.0.1:4444";
+  assert.deepEqual(
+    wireByPurpose(
+      [
+        request(`${origin}/`, 1_200),
+        request(`${sync}/v1/shape?table=incidents.events&offset=-1`, 9_000),
+        request(
+          `${sync}/v1/shape?table=incidents.events&live=true`,
+          0,
+          "pending",
+          40,
+        ),
+      ],
+      sync,
+    ),
+    {
+      plan: 0,
+      artifact: 0,
+      catchUp: 0,
+      page: 1_200,
+      sync: 9_040,
+      total: 10_240,
+    },
+  );
+  // A WebSocket's received payloads count by its origin, wss as https.
+  assert.deepEqual(
+    wireByPurpose([request(`${origin}/`, 1_200)], sync, [
+      {
+        url: "wss://127.0.0.1:4444/sync/v49/connect?<redacted>",
+        payloadBytesReceived: 5_000,
+      },
+      { url: "wss://127.0.0.1:4443/hmr", payloadBytesReceived: 30 },
+    ]),
+    {
+      plan: 0,
+      artifact: 0,
+      catchUp: 0,
+      page: 1_230,
+      sync: 5_000,
+      total: 6_230,
+    },
+  );
 });
 
 test("above the wire is the paint minus the time the bytes need on the link", () => {
@@ -159,4 +217,37 @@ test("above the wire is null without a passed sample, a link rate or bytes", () 
   assert.equal(aboveWireMs({ ...sample, valueMs: null }, 100), null);
   assert.equal(aboveWireMs(sample, null), null);
   assert.equal(aboveWireMs({ ...sample, totalBytes: 0 }, 100), null);
+});
+
+test("an events chart is checked against every level's events in each project, in any order", () => {
+  const chart = (overrides: Record<string, unknown> = {}) =>
+    ({
+      grouping: GROUP_VIEW.chart,
+      counts: [...eventCounts].reverse(),
+      ...overrides,
+    }) as Parameters<typeof groupProblems>[1];
+  assert.deepEqual(groupProblems(expected, chart()), []);
+  assert.deepEqual(groupProblems(expected, chart({ grouping: "issues" })), [
+    "the Chart control reads issues, not events",
+  ]);
+  assert.deepEqual(groupProblems(expected, chart({ counts: null })), [
+    "the chart shows no event counts",
+  ]);
+  assert.deepEqual(
+    groupProblems(
+      expected,
+      chart({
+        counts: [
+          { level: "error", project: "p1", count: 3 },
+          { level: "error", project: "p2", count: 2 },
+          { level: "info", project: "p1", count: 7 },
+        ],
+      }),
+    ),
+    ["the chart differs from the events' GROUP BY level, project"],
+  );
+  assert.deepEqual(
+    groupProblems(expected, chart({ counts: eventCounts.slice(1) })),
+    ["the chart differs from the events' GROUP BY level, project"],
+  );
 });

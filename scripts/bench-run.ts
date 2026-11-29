@@ -1,5 +1,5 @@
 /** A run's phases in order: seed, prepare, hold, tail, reference pass, cold samples, realtime session, and the summary they feed. */
-import { cpSync, mkdirSync, readFileSync } from "node:fs";
+import { cpSync, mkdirSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { brotliSummary, plannedArtifact } from "./bench-brotli.ts";
 import { BURST_VISITS_COLD, Bursts } from "./bench-burst.ts";
@@ -8,9 +8,11 @@ import {
   holdFailure,
   holdText,
   holdUntilLogged,
+  readClientEnv,
   startCalque,
   waitForReady,
 } from "./bench-calque.ts";
+import { isCalqueCandidate, type ServiceCandidate } from "./bench-candidate.ts";
 import {
   type ColdResult,
   coldSample,
@@ -28,6 +30,7 @@ import {
   expectedObject,
   referenceOf,
   type Run,
+  type RunCandidate,
   servedBrotli,
 } from "./bench-context.ts";
 import {
@@ -44,6 +47,7 @@ import {
   benchSeedSql,
   benchValidationSql,
   DATASETS,
+  GROUP_VIEW,
   QUERY_VIEW,
   readQueryExpectation,
   readSourceState,
@@ -52,6 +56,13 @@ import {
 } from "./bench-oracle.ts";
 import { requestPlan } from "./bench-page-server.ts";
 import { runSql } from "./bench-postgres.ts";
+import {
+  type CompleteSet,
+  prepareService,
+  preparationSummary,
+  readCalqueSet,
+  unreadySet,
+} from "./bench-preparation.ts";
 import {
   backgroundStart,
   realtimePasses,
@@ -110,11 +121,29 @@ export async function runBench(run: Run) {
     }
     run.server = null;
     try {
-      destroyState(run.calque, run.stateDirectory, run.serviceEnvironment);
+      const service = serviceOf(run);
+      if (service !== null) await service.candidate.destroy(service.run);
+      else
+        destroyState(
+          run.calque,
+          run.stateDirectory,
+          run.serviceEnvironment,
+          run.calqueContainer,
+        );
     } catch (error) {
       log(error instanceof Error ? error.message : String(error));
     }
   }
+}
+
+/** The run's candidate where it is another sync server, or null. */
+function serviceOf(
+  run: Run,
+): (RunCandidate & { readonly candidate: ServiceCandidate }) | null {
+  const candidate = run.candidate;
+  return candidate !== null && !isCalqueCandidate(candidate.candidate)
+    ? { ...candidate, candidate: candidate.candidate }
+    : null;
 }
 
 /**
@@ -123,7 +152,7 @@ export async function runBench(run: Run) {
  * cut is seeded by the variant's own seed, which asks the variant's checks
  * too.
  */
-async function seedSource(
+export async function seedSource(
   run: Pick<Run, "options" | "sourceEnvironment" | "serviceEnvironment">,
 ): Promise<void> {
   if (run.options.dataset === "v1") {
@@ -190,12 +219,54 @@ async function measure(run: Run) {
   prepareSchemaRun(run);
 
   const preparations: (number | null)[] = [];
+  // M1 for a candidate: each preparation's readiness and complete set.
+  const completeSets: CompleteSet[] = [];
+  const service = serviceOf(run);
+  let hold: Awaited<ReturnType<typeof holdUntilLogged>> | null = null;
+  const holdFor = holdText(run.options);
   for (let n = 0; n < run.plan.preparations; n += 1) {
     const last = n === run.plan.preparations - 1;
-    destroyState(run.calque, run.stateDirectory, run.serviceEnvironment);
+    const logPath = join(run.directory, "logs", `prepare-${String(n)}.log`);
+    if (service !== null) {
+      const before = readEnvironment(run.postgres);
+      const set = await prepareService(run, service, counted, n);
+      const after = readEnvironment(run.postgres);
+      run.readings.push(before, after);
+      preparations.push(set.readyMs);
+      completeSets.push(set);
+      writeRecord(run, `prepare-${String(n)}`, {
+        kind: "prepare",
+        n,
+        arm: service.candidate.arm,
+        verdict: set.completeSetMs === null ? "DNC" : "PASS",
+        failure: set.failure,
+        server_preparation_ms: set.readyMs,
+        ready_ms: set.readyMs,
+        complete_set_ms: set.completeSetMs,
+        rows: set.rows,
+        containers: set.containers,
+        images: set.images,
+        storage: set.storage,
+        log: relative(run.directory, logPath),
+        environment: { before, after },
+      });
+      log(
+        `preparation ${String(n)}: ${set.completeSetMs === null ? `DNC (${set.failure ?? ""})` : `ready in ${set.readyMs?.toFixed(0) ?? "?"} ms, complete set in ${set.completeSetMs.toFixed(0)} ms`}`,
+      );
+      if (!last || set.completeSetMs === null)
+        await service.candidate.stop(service.run);
+      if (last && set.completeSetMs === null)
+        throw new Error("the last preparation did not complete");
+      continue;
+    }
+    destroyState(
+      run.calque,
+      run.stateDirectory,
+      run.serviceEnvironment,
+      run.calqueContainer,
+    );
     mkdirSync(dirname(run.stateDirectory), { recursive: true });
     const before = readEnvironment(run.postgres);
-    const logPath = join(run.directory, "logs", `prepare-${String(n)}.log`);
     const started = hrtimeMs();
     const server = startCalque(
       run.calque,
@@ -207,84 +278,129 @@ async function measure(run: Run) {
       run.serviceEnvironment,
       logPath,
       [...devArguments(run.options), ...schemaDevArguments(run)],
+      run.calqueContainer,
     );
     run.server = server;
     run.servers.add(server.handle);
     const ready = await waitForReady(server, started);
+    const ms = "ms" in ready ? ready.ms : null;
+    // A candidate's preparation holds and reads its complete set, as each
+    // other candidate's reader does.
+    let set: CompleteSet | null = null;
+    if (run.candidate !== null) {
+      if (ms === null)
+        set = await unreadySet(
+          run,
+          run.candidate,
+          started,
+          "failure" in ready ? ready.failure : "not ready",
+        );
+      else {
+        hold = await holdUntilLogged(server.log, server.handle.exited, holdFor);
+        const failure = holdFailure(run.options, hold);
+        set =
+          failure === null
+            ? await readCalqueSet(
+                run,
+                run.candidate,
+                server,
+                counted,
+                started,
+                ms,
+              )
+            : await unreadySet(run, run.candidate, started, failure);
+        set = { ...set, readyMs: ms };
+      }
+      completeSets.push(set);
+    }
     const after = readEnvironment(run.postgres);
     run.readings.push(before, after);
-    const ms = "ms" in ready ? ready.ms : null;
     preparations.push(ms);
+    const done = set === null ? ms : set.completeSetMs;
     writeRecord(run, `prepare-${String(n)}`, {
       kind: "prepare",
       n,
-      verdict: ms === null ? "DNC" : "PASS",
-      failure: "failure" in ready ? ready.failure : null,
+      verdict: done === null ? "DNC" : "PASS",
+      failure: set?.failure ?? ("failure" in ready ? ready.failure : null),
       server_preparation_ms: ms,
+      ...(set === null
+        ? {}
+        : {
+            arm: run.candidate?.candidate.arm ?? null,
+            ready_ms: set.readyMs,
+            complete_set_ms: set.completeSetMs,
+            rows: set.rows,
+            hold,
+            containers: set.containers,
+            images: set.images,
+            storage: set.storage,
+          }),
       log: relative(run.directory, logPath),
       environment: { before, after },
     });
     log(
-      `preparation ${String(n)}: ${ms === null ? `DNC (${"failure" in ready ? ready.failure : ""})` : `${ms.toFixed(0)} ms`}`,
+      `preparation ${String(n)}: ${done === null ? `DNC (${set?.failure ?? ("failure" in ready ? ready.failure : "")})` : `${(ms ?? 0).toFixed(0)} ms${set === null ? "" : `, complete set in ${done.toFixed(0)} ms`}`}`,
     );
-    if (!last || ms === null) {
+    if (!last || done === null) {
       await stopChild(server.handle);
       run.servers.delete(server.handle);
       run.server = null;
     }
-    if (last && ms === null)
+    if (last && done === null)
       throw new Error("the last preparation did not complete");
   }
-  if (!run.server) throw new Error("the last preparation did not complete");
+  if (service === null && !run.server)
+    throw new Error("the last preparation did not complete");
   let tail: TailRecord | null = null;
-  const holdFor = holdText(run.options);
-  log(`holding until calque logs "${holdFor}"`);
-  const hold = await holdUntilLogged(
-    run.server.log,
-    run.server.handle.exited,
-    holdFor,
-  );
-  log(
-    `held ${hold.heldMs.toFixed(0)} ms: ${hold.logged ? "logged" : "not logged"}`,
-  );
-  const failure = holdFailure(run.options, hold);
-  if (failure !== null) throw new Error(failure);
-  // The artifacts every cold sample fetches, before teardown destroys them.
-  if (run.options.diagnostic)
-    cpSync(
-      join(run.stateDirectory, "objects"),
-      join(run.directory, "objects"),
-      { recursive: true },
+  if (run.server !== null) {
+    const server = run.server;
+    if (hold === null) {
+      log(`holding until calque logs "${holdFor}"`);
+      hold = await holdUntilLogged(server.log, server.handle.exited, holdFor);
+      log(
+        `held ${hold.heldMs.toFixed(0)} ms: ${hold.logged ? "logged" : "not logged"}`,
+      );
+      const failure = holdFailure(run.options, hold);
+      if (failure !== null) throw new Error(failure);
+    }
+    // The artifacts every cold sample fetches, before teardown destroys them.
+    if (run.options.diagnostic && server.container === null)
+      cpSync(
+        join(run.stateDirectory, "objects"),
+        join(run.directory, "objects"),
+        { recursive: true },
+      );
+    const settings = parsePrivateClientEnvironment(
+      readClientEnv(server, run.stateDirectory),
     );
-  const settings = parsePrivateClientEnvironment(
-    readFileSync(join(run.stateDirectory, "client.env"), "utf8"),
-  );
-  if (!run.server || settings.endpoint !== run.server.endpoint)
-    throw new Error(
-      "client.env names another endpoint than the running calque dev",
-    );
-  run.connection = {
-    // client.env names calque's loopback address; the page reaches it through
-    // the edge when there is one.
-    endpoint: `${run.server.publicEndpoint}/`,
-    bearerToken: settings.bearerToken,
-  };
-  // Outside the `try`: an answer that is no plan ends the run.
-  const plan = await requestPlan(run.connection, `${run.server.endpoint}/`);
-  try {
-    run.calqueArtifact = plannedArtifact(plan);
-    log(
-      `calque plans its ${run.calqueArtifact.encoding} object of ${String(run.calqueArtifact.encodedBytes)} bytes`,
-    );
-  } catch (error) {
-    log(
-      `the run's own plan names no single compressed artifact: ${String(error)}`,
-    );
+    if (settings.endpoint !== server.endpoint)
+      throw new Error(
+        "client.env names another endpoint than the running calque dev",
+      );
+    run.connection = {
+      // client.env names calque's loopback address; the page reaches it
+      // through the edge when there is one.
+      endpoint: `${server.publicEndpoint}/`,
+      bearerToken: settings.bearerToken,
+    };
+    // Outside the `try`: an answer that is no plan ends the run.
+    const plan = await requestPlan(run.connection, `${server.endpoint}/`);
+    try {
+      run.calqueArtifact = plannedArtifact(plan);
+      log(
+        `calque plans its ${run.calqueArtifact.encoding} object of ${String(run.calqueArtifact.encodedBytes)} bytes`,
+      );
+    } catch (error) {
+      log(
+        `the run's own plan names no single compressed artifact: ${String(error)}`,
+      );
+    }
   }
 
   let recut: RecutRecord | null = null;
   if (run.options.tail !== undefined) {
-    if (!run.server) throw new Error("--tail needs the serving calque");
+    if (!run.server || !run.connection)
+      throw new Error("--tail needs the serving calque");
     const recutsBefore = (await readRecut(run.server.metricsEndpoint)).recuts;
     const sampler = new RecutSampler(run.server, run.stateDirectory);
     sampler.start();
@@ -343,6 +459,7 @@ async function measure(run: Run) {
     // the instrument alone is taken again, as a cold sample is; every other
     // sample counts as it ran.
     const server = run.server;
+    if (!server) throw new Error("--schema-change needs the serving calque");
     const take = async (kind: SchemaResult["kind"], n: number) => {
       const sample = await schemaSample(run, kind, n);
       if (server.handle.child.exitCode !== null)
@@ -382,7 +499,8 @@ async function measure(run: Run) {
       run.options.burst === undefined
         ? null
         : new Bursts(run.options.burst, "cold", BURST_VISITS_COLD, () => {
-            if (!run.server) throw new Error("a burst needs calque running");
+            if (!run.server || run.server.pid === null)
+              throw new Error("a burst needs calque running on this host");
             return {
               start: backgroundStart(run, run.server),
               calquePid: run.server.pid,
@@ -457,6 +575,7 @@ async function measure(run: Run) {
   const incorrect =
     cold.some((sample) => sample.verdict === "INCORRECT") ||
     cold.some((sample) => sample.query?.verdict === "INCORRECT") ||
+    cold.some((sample) => sample.group?.verdict === "INCORRECT") ||
     traced.some((sample) => sample.verdict === "INCORRECT") ||
     realtime.probes.some((sample) => sample.verdict === "INCORRECT") ||
     realtime.underLoad.some((sample) => sample.verdict === "INCORRECT") ||
@@ -495,7 +614,14 @@ async function measure(run: Run) {
       valueMs: sample.query?.queryMs ?? null,
     }),
   );
-  const wire = passedCold.map((sample) => wireByPurpose(sample.requests));
+  // A candidate's other requests to its own origin are its sync traffic.
+  const syncOrigin =
+    run.candidate === null
+      ? null
+      : new URL(run.candidate.run.syncOrigin).origin;
+  const wire = passedCold.map((sample) =>
+    wireByPurpose(sample.requests, syncOrigin, sample.webSockets),
+  );
   // The link's rate where the run set one, in Chrome's emulation or the
   // kernel shaper; `above_wire_ms` is null where it did not.
   const linkMegabitsPerSecond = run.options.network?.megabitsPerSecond ?? null;
@@ -504,7 +630,11 @@ async function measure(run: Run) {
       {
         verdict: sample.verdict,
         valueMs: sample.coldMs,
-        totalBytes: wireByPurpose(sample.requests).total,
+        totalBytes: wireByPurpose(
+          sample.requests,
+          syncOrigin,
+          sample.webSockets,
+        ).total,
       },
       linkMegabitsPerSecond,
     ),
@@ -537,6 +667,9 @@ async function measure(run: Run) {
     verdicts: {
       cold: cold.map((sample) => sample.verdict),
       query: cold.map((sample) => sample.query?.verdict ?? "DNC"),
+      ...(referenceOf(run).chartRoi === null
+        ? {}
+        : { group: cold.map((sample) => sample.group?.verdict ?? "DNC") }),
       traced: traced.map((sample) => sample.verdict),
       probes: realtime.probes.map((sample) => sample.verdict),
       schema: schema.map((sample) => sample.verdict),
@@ -560,6 +693,16 @@ async function measure(run: Run) {
       relaunched: run.launches.filter((launches) => launches > 1).length,
     },
     server_preparation_ms: distribution(preparations),
+    ...(run.candidate === null
+      ? {}
+      : {
+          candidate: {
+            arm: run.candidate.candidate.arm,
+            pageOrigin: new URL(run.candidate.run.pageOrigin).origin,
+            syncOrigin: new URL(run.candidate.run.syncOrigin).origin,
+            preparation: preparationSummary(completeSets),
+          },
+        }),
     hold,
     tail,
     recut,
@@ -609,6 +752,9 @@ async function measure(run: Run) {
         artifact: distribution(wire.map((bytes) => bytes.artifact)),
         catchUp: distribution(wire.map((bytes) => bytes.catchUp)),
         page: distribution(wire.map((bytes) => bytes.page)),
+        ...(syncOrigin === null
+          ? {}
+          : { sync: distribution(wire.map((bytes) => bytes.sync ?? 0)) }),
         total: distribution(wire.map((bytes) => bytes.total)),
       },
     },
@@ -619,6 +765,24 @@ async function measure(run: Run) {
       interaction: QUERY_VIEW,
       expectedMatches: run.queryExpectation?.rows ?? null,
     },
+    // The Chart control set to the events' counts after the query, on a
+    // candidate's page; reported, not judged.
+    ...(referenceOf(run).chartRoi === null
+      ? {}
+      : {
+          post_load_group_ms: distribution(
+            cold.map((sample) =>
+              rankedValue({
+                verdict: sample.group?.verdict ?? "DNC",
+                valueMs: sample.group?.groupMs ?? null,
+              }),
+            ),
+          ),
+          post_load_group: {
+            interaction: GROUP_VIEW,
+            expectedSegments: run.queryExpectation?.eventCounts.length ?? null,
+          },
+        }),
     traced: traced.map((sample) => sample.trace),
     browser_process_tree_peak_rss_bytes: measurements.peakRssBytes,
     // The same browser on a blank page, sampled the same way; reported.

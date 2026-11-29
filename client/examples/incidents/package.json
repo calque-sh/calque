@@ -16,6 +16,7 @@
   "scripts": {
     "build": "vite build",
     "build:harness": "vite build --mode harness",
+    "build:chart-control": "vite build --mode chart-control",
     "build:showcase": "vite build --mode showcase",
     "dev": "vite",
     "format": "prettier --write .",

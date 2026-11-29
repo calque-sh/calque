@@ -426,11 +426,29 @@ BEGIN
   FOR n IN 0..${last} LOOP
     UPDATE incidents.issues SET title = substr(title, 2) WHERE bench_index = ANY (${issues}) AND NOT is_sentinel;
     UPDATE incidents.comments SET body = substr(body, 2) WHERE bench_index = ANY (${comments}) AND NOT is_sentinel;
+    IF n = ${last} THEN
+      PERFORM set_config('calque_bench.last_write_lsn', pg_current_wal_insert_lsn()::text, false);
+    END IF;
     COMMIT;
   END LOOP;
 END
 $between$;
+SELECT current_setting('calque_bench.last_write_lsn');
 `;
+}
+
+/**
+ * The WAL position `betweenVisitsSql` prints: taken inside its last
+ * transaction, before the commit, so only that commit's end or a later
+ * position is past it.
+ */
+export function betweenVisitsLsn(output: string): string {
+  const lsn = output.trim().split("\n").at(-1) ?? "";
+  if (!/^[0-9A-F]{1,8}\/[0-9A-F]{1,8}$/u.test(lsn))
+    throw new Error(
+      `the writes between visits printed no WAL position: ${lsn}`,
+    );
+  return lsn;
 }
 
 // Canonical rows --------------------------------------------------------------
@@ -1020,12 +1038,49 @@ export const QUERY_VIEW = Object.freeze({
 /** How many of the view's first ids PostgreSQL is asked for; the grid shows fewer. */
 const QUERY_WINDOW = 200;
 
+/**
+ * The post-load group: the Chart control set to the events' counts by level
+ * and project, which the chart-control build and every candidate's page
+ * carry.
+ */
+export const GROUP_VIEW = Object.freeze({ chart: "events" } as const);
+
+/** One segment of the events chart: a level's events in one project. */
+export interface EventCount {
+  readonly level: string;
+  readonly project: string;
+  readonly count: number;
+}
+
 /** What PostgreSQL says the grid shows once the query has run. */
 export interface QueryExpectation {
   /** The events matching the filter. */
   readonly rows: number;
   /** The first ids of the sorted matches. */
   readonly ids: readonly string[];
+  /** Every event counted by level and project, for the post-load group. */
+  readonly eventCounts: readonly EventCount[];
+}
+
+/** `counts` in one order, as text, so two readings compare equal. */
+export function eventCountsText(counts: readonly EventCount[] | null): string {
+  return JSON.stringify(
+    counts === null
+      ? null
+      : [...counts]
+          .map(({ level, project, count }) => ({ level, project, count }))
+          .sort((a, b) =>
+            a.level === b.level
+              ? a.project < b.project
+                ? -1
+                : a.project > b.project
+                  ? 1
+                  : 0
+              : a.level < b.level
+                ? -1
+                : 1,
+          ),
+  );
 }
 
 export function readQueryExpectation(
@@ -1043,7 +1098,17 @@ export function readQueryExpectation(
   )
     .split("\n")
     .filter((line) => line.length > 0);
-  return { rows, ids };
+  const eventCounts = runSql(
+    "SELECT level, project_id, count(*) FROM incidents.events GROUP BY 1, 2;\n",
+    environment,
+  )
+    .split("\n")
+    .filter((line) => line.length > 0)
+    .map((line) => {
+      const [level = "", project = "", count = ""] = line.split("\t");
+      return { level, project, count: Number(count) };
+    });
+  return { rows, ids, eventCounts };
 }
 
 export function chartText(buckets: readonly Bucket[] | null): string {

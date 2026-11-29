@@ -652,9 +652,17 @@ async fn prepare_and_serve(command: DevCommand) -> Result<(), DevError> {
     // Bound before any state exists, so a port another process holds is
     // refused here rather than after enrollment and the initial snapshot.
     let reserved_listener = ReservedListener::bind(binding.socket_address(), "--port")?;
+    // On the HTTP listener's address, so a container that publishes both
+    // ports on the host's loopback serves the scrape there too.
     let metrics_binding = command
         .metrics_port
-        .map(HttpBinding::loopback)
+        .map(|port| {
+            HttpBinding::configured(
+                command.bind_address,
+                port,
+                Some(&format!("127.0.0.1:{port}")),
+            )
+        })
         .transpose()?;
     let reserved_metrics_listener = metrics_binding
         .as_ref()

@@ -231,7 +231,7 @@ async function underLoadSample(
 export function underLoadSummary(samples: readonly UnderLoadResult[]) {
   const passed = samples.filter((sample) => sample.verdict === "PASS");
   const bytes = (purpose: keyof WireByPurpose) =>
-    distribution(passed.map((sample) => sample.wire[purpose]));
+    distribution(passed.map((sample) => sample.wire[purpose] ?? 0));
   const objects: Record<string, number> = {};
   for (const sample of passed)
     for (const object of sample.objects) {

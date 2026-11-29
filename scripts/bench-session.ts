@@ -42,6 +42,7 @@ import {
 } from "./bench-page.ts";
 import { RssSampler } from "./bench-sampling.ts";
 import { reachedMs } from "./bench-samples.ts";
+import { freePort, SharedWorkerTraffic } from "./bench-workers.ts";
 import { delay } from "./demo-process.ts";
 
 export const COLD_TIMEOUT_MS = 120_000;
@@ -74,6 +75,11 @@ export interface Session {
    * for none.
    */
   readonly decoderRequests: DecoderRequests | null;
+  /**
+   * The page's shared workers' traffic, which the network ledger counts, in a
+   * candidate's run; null in any other.
+   */
+  readonly workers: SharedWorkerTraffic | null;
   /** How many browsers `openSession` launched for it, this one included. */
   readonly browserLaunches: number;
 }
@@ -99,15 +105,30 @@ async function launchSession(
   keepLastPng: boolean,
   profile: string | null,
 ): Promise<Omit<Session, "browserLaunches">> {
-  if (!run.connection || !run.server)
+  if ((!run.connection || !run.server) && run.candidate === null)
     throw new Error("the run has no running calque dev");
-  const target = run.browser;
+  // A candidate's page may sync from a shared worker, whose requests only a
+  // socket on Chrome's debugging port sees (`SharedWorkerTraffic`).
+  const debugPort = run.candidate === null ? null : await freePort();
+  const target =
+    debugPort === null
+      ? run.browser
+      : {
+          ...run.browser,
+          args: [
+            ...(run.browser.args ?? []),
+            `--remote-debugging-port=${String(debugPort)}`,
+          ],
+        };
   const viewport = { width: VIEWPORT.width, height: VIEWPORT.height };
   const { browser, context: persistent } =
     profile === null
       ? { browser: await launchBrowser(target, true), context: null }
       : await launchPersistentBrowser(target, profile, viewport, true);
+  let workers: SharedWorkerTraffic | null = null;
   try {
+    workers =
+      debugPort === null ? null : await SharedWorkerTraffic.open(debugPort);
     const context =
       persistent ??
       (await browser.newContext({ viewport, deviceScaleFactor: 1 }));
@@ -149,6 +170,7 @@ async function launchSession(
     }
     await browserCdp.detach();
     const network = new NetworkLedger(cdp, run.pageUrl);
+    if (workers !== null) network.listen(workers.network);
     return {
       browser,
       context,
@@ -163,11 +185,13 @@ async function launchSession(
         () => network.frameOffsetSeconds(),
       ),
       network,
-      rss: new RssSampler(browserProcess.id, run.server.pid),
+      rss: new RssSampler(browserProcess.id, run.server?.pid ?? null),
       pageErrors,
       decoderRequests,
+      workers,
     };
   } catch (error) {
+    workers?.close();
     await closeBrowser(browser);
     throw error;
   }
@@ -175,6 +199,7 @@ async function launchSession(
 
 export async function closeSession(session: Session): Promise<void> {
   await session.rss.stop();
+  session.workers?.close();
   await closeBrowser(session.browser);
 }
 

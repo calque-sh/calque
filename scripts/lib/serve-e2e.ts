@@ -8,7 +8,11 @@
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { createServer, type ServerResponse } from "node:http";
+import {
+  createServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
 import { dirname, extname, join, normalize, resolve, sep } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -292,10 +296,43 @@ function dynamicPage(html: string, coding: "br" | "gzip" | null): StaticFile {
   };
 }
 
+/**
+ * `html` with `value`, as JSON with `<` written as `\u003c`, inside its one
+ * empty `<script type="application/json" id="<id>"></script>`.
+ */
+export function renderElement(
+  html: string,
+  id: string,
+  value: unknown,
+): string {
+  const empty = `<script type="application/json" id="${id}"></script>`;
+  const at = html.indexOf(empty);
+  if (at === -1 || html.indexOf(empty, at + 1) !== -1)
+    throw new Error(`the page needs exactly one empty ${id} element`);
+  const json = JSON.stringify(value).replaceAll("<", "\\u003c");
+  return `${html.slice(0, at)}<script type="application/json" id="${id}">${json}</script>${html.slice(at + empty.length)}`;
+}
+
 /** What the page server renders into the build's `index.html`. */
 export interface ServedPage {
   /** The connection to render, or null to send the page as stored. */
   readonly connection: RenderedConnection | null;
+  /**
+   * A value to render, in place of a connection, into the page's one empty
+   * JSON element of this id, as `renderElement` does.
+   */
+  readonly element?: { readonly id: string; readonly value: unknown } | null;
+  /**
+   * Answers a request that names no file of the build, or null for a 404:
+   * the application's backend beside the page.
+   */
+  readonly fallback?:
+    | ((request: IncomingMessage) => Promise<{
+        readonly status: number;
+        readonly headers: Readonly<Record<string, string>>;
+        readonly body: Buffer;
+      } | null>)
+    | null;
   /**
    * The HTML the application's backend renders into the page's head for
    * each request, after the connection, given the request's
@@ -388,11 +425,48 @@ export function servePage(
     }
     const stored = files.get(relative);
     if (stored === undefined) {
-      response.writeHead(404).end();
+      const fallback = served.fallback;
+      if (!fallback) {
+        response.writeHead(404).end();
+        return;
+      }
+      fallback(request).then(
+        (answer) => {
+          if (answer === null) response.writeHead(404).end();
+          else
+            response.writeHead(answer.status, answer.headers).end(answer.body);
+        },
+        (error: unknown) => {
+          process.stderr.write(
+            `the page's backend could not answer ${requested}: ${String(error)}\n`,
+          );
+          response.writeHead(500).end();
+        },
+      );
       return;
     }
     const coding = staticCoding(request.headers["accept-encoding"]);
     const { connection, head } = served;
+    const element = served.element ?? null;
+    if (relative === "/index.html" && element !== null) {
+      const key = JSON.stringify(element);
+      let page = rendered.get(key);
+      if (page === undefined) {
+        page = staticFile(
+          Buffer.from(
+            renderElement(
+              stored.identity.toString("utf8"),
+              element.id,
+              element.value,
+            ),
+          ),
+          MIME[".html"],
+        );
+        rendered.set(key, page);
+      }
+      send(response, page, coding, true);
+      return;
+    }
     if (relative !== "/index.html" || connection === null) {
       send(
         response,

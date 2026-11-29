@@ -630,7 +630,10 @@ export async function schemaSample(
   if (!reference.grid) throw new Error("the reference pass has no grid hash");
   const name =
     kind === "schema" ? `schema-${String(n)}` : `schema-${kind}-${String(n)}`;
+  // `--schema-change` takes no `--candidate`, so calque runs on this host.
   const pid = server.pid;
+  if (pid === null)
+    throw new Error("a schema sample needs calque on this host");
   const generation = await plannedGeneration(run);
   const next = generation + 1;
   const follower = new LogFollower(server.log);

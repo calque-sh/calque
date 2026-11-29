@@ -36,10 +36,14 @@ import {
 import { delay, exitWithin } from "./demo-process.ts";
 import { runChecked, sanitizePostgresRoutingEnvironment } from "./demo.ts";
 
-const CONTAINER = "calque-bench";
+export const CONTAINER = "calque-bench";
 const CONTAINER_LABEL_KEY = "calque.bench";
 const CONTAINER_LABEL_VALUE = "true";
-const POSTGRES_IMAGE = "postgres:18";
+/** The label every container and network the benchmark makes carries. */
+export const BENCH_LABEL = `${CONTAINER_LABEL_KEY}=${CONTAINER_LABEL_VALUE}`;
+export const POSTGRES_IMAGE = "postgres:18";
+/** The container's name on its network, for a container beside it. */
+export const POSTGRES_ALIAS = "postgres";
 /**
  * How long a Docker query may take. A healthy daemon answers in well under a
  * second; one that has stopped answering would otherwise hold the run for
@@ -135,9 +139,17 @@ function containerLabel(): string | null {
  */
 export class ContainerPostgres implements BenchPostgres {
   readonly #initDirectory: string;
+  /**
+   * The Docker network the container joins as `postgres`, made with the
+   * benchmark's label and removed with the container, or null for none.
+   */
+  readonly network: string | null;
+  /** Containers of the run's own besides this one, which no reading counts as another's. */
+  readonly ownContainers = new Set<string>();
 
-  constructor(initDirectory: string) {
+  constructor(initDirectory: string, network: string | null = null) {
     this.#initDirectory = initDirectory;
+    this.network = network;
   }
 
   start(port: number): void {
@@ -149,6 +161,16 @@ export class ContainerPostgres implements BenchPostgres {
         );
       runChecked("docker", ["rm", "-f", "-v", CONTAINER]);
     }
+    if (this.network !== null) {
+      this.#removeNetwork();
+      runChecked("docker", [
+        "network",
+        "create",
+        "--label",
+        `${CONTAINER_LABEL_KEY}=${CONTAINER_LABEL_VALUE}`,
+        this.network,
+      ]);
+    }
     runChecked("docker", [
       "run",
       "-d",
@@ -157,6 +179,9 @@ export class ContainerPostgres implements BenchPostgres {
       CONTAINER,
       "--label",
       `${CONTAINER_LABEL_KEY}=${CONTAINER_LABEL_VALUE}`,
+      ...(this.network === null
+        ? []
+        : ["--network", this.network, "--network-alias", POSTGRES_ALIAS]),
       "-p",
       `127.0.0.1:${String(port)}:5432`,
       "-e",
@@ -180,6 +205,25 @@ export class ContainerPostgres implements BenchPostgres {
       return;
     }
     if (label === CONTAINER_LABEL_VALUE) docker(["rm", "-f", "-v", CONTAINER]);
+    this.#removeNetwork();
+  }
+
+  /** Removes the run's network when it carries the benchmark's label. */
+  #removeNetwork(): void {
+    if (this.network === null) return;
+    const label = dockerOutput([
+      "network",
+      "inspect",
+      "--format",
+      `{{index .Labels "${CONTAINER_LABEL_KEY}"}}`,
+      this.network,
+    ])?.trim();
+    if (label === undefined) return;
+    if (label !== CONTAINER_LABEL_VALUE)
+      throw new Error(
+        `a network named ${this.network} exists without the label ${CONTAINER_LABEL_KEY}=${CONTAINER_LABEL_VALUE}; the benchmark removes only its own`,
+      );
+    docker(["network", "rm", this.network]);
   }
 
   cpuSeconds(): number | null {
@@ -198,7 +242,11 @@ export class ContainerPostgres implements BenchPostgres {
       "--format",
       `{{.Names}}\t{{.Label "${CONTAINER_LABEL_KEY}"}}`,
     ]);
-    return table === null ? null : parseOtherContainers(table).length > 0;
+    return table === null
+      ? null
+      : parseOtherContainers(table).some(
+          (name) => !this.ownContainers.has(name),
+        );
   }
 
   record(): PostgresRecord {

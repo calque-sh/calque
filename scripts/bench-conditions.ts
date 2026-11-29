@@ -130,6 +130,21 @@ export interface BenchOptions {
    * case's schema change under the write load.
    */
   readonly schemaChange?: SchemaChange;
+  /**
+   * `--candidate <module>`: the server the run measures in place of the
+   * host's `calque dev`, as the module's default export
+   * (`bench-candidate.ts`) names it. `service` is set once the run has
+   * loaded it: whether it is another sync server rather than `calque dev`.
+   */
+  readonly candidate: {
+    readonly module: string;
+    readonly service?: boolean;
+  } | null;
+  /**
+   * `--judged <n>`: the judged cold samples and the judged probes, each in
+   * place of the full run's 30, with one traced sample.
+   */
+  readonly judged?: number;
 }
 
 /** The schema changes `--schema-change` takes. */
@@ -247,14 +262,25 @@ export function emulatedNetwork(
  * Whether the page server renders a bootstrap plan into every page, as an
  * application's backend does. Not under the kernel shaper: there its own
  * request to calque crosses the shaped link, and a rendered plan gains time
- * only for a backend close to the Calque server.
+ * only for a backend close to the Calque server. A calque candidate's run
+ * behind the edge renders one under the shaper too: there the page server
+ * reaches calque on its loopback address, beside it and outside the shaped
+ * link. Another sync server's page carries no plan.
  */
-export function rendersPlan(options: Pick<BenchOptions, "network">): boolean {
-  return options.network === null || !("shaper" in options.network);
+export function rendersPlan(
+  options: Pick<BenchOptions, "network"> &
+    Partial<Pick<BenchOptions, "candidate" | "edge">>,
+): boolean {
+  if (options.candidate?.service === true) return false;
+  return (
+    options.network === null ||
+    !("shaper" in options.network) ||
+    (options.candidate != null && options.edge === true)
+  );
 }
 
 const USAGE =
-  "usage: pnpm bench [-- --smoke] [--calque <path>] [--dataset <content-v1|v1>] [--network <off|Mbit/s/latency ms|shaped:Mbit/s/RTT ms>] [--diagnostic] [--hold-until-logged <text>] [--realtime-only] [--postgres-bin <dir>] [--no-edge] [--background-clients <n>] [--background-qos utility] [--load-rate <tx/s>] [--bootstrap-probe <narrow sets>] [--cold-under-load] [--burst <first visits>] [--tail <transactions>] [--recut-tail-ratio <ratio>] [--recut-min-interval <seconds>] [--recut-keep-ratio <ratio>] [--no-stored-rows] [--no-compacted-catch-up] [--returning] [--between-visits <transactions>] [--schema-change <config-add|rewrite-whole|rename-suspend>]";
+  "usage: pnpm bench [-- --smoke] [--calque <path>] [--dataset <content-v1|v1>] [--network <off|Mbit/s/latency ms|shaped:Mbit/s/RTT ms>] [--diagnostic] [--hold-until-logged <text>] [--realtime-only] [--postgres-bin <dir>] [--no-edge] [--background-clients <n>] [--background-qos utility] [--load-rate <tx/s>] [--bootstrap-probe <narrow sets>] [--cold-under-load] [--burst <first visits>] [--tail <transactions>] [--recut-tail-ratio <ratio>] [--recut-min-interval <seconds>] [--recut-keep-ratio <ratio>] [--no-stored-rows] [--no-compacted-catch-up] [--returning] [--between-visits <transactions>] [--schema-change <config-add|rewrite-whole|rename-suspend>] [--candidate <module>] [--judged <n>]";
 
 export function parseBenchArguments(
   arguments_: readonly string[],
@@ -284,6 +310,8 @@ export function parseBenchArguments(
   let returning = false;
   let betweenVisits: number | null = null;
   let schemaChange: SchemaChange | null = null;
+  let candidate: BenchOptions["candidate"] = null;
+  let judged: number | null = null;
   const value = (index: number) => {
     const next = rest[index + 1];
     if (next === undefined || next.startsWith("--")) throw new Error(USAGE);
@@ -367,6 +395,12 @@ export function parseBenchArguments(
         SCHEMA_CHANGES.find((candidate) => candidate === name) ?? null;
       if (schemaChange === null) throw new Error(USAGE);
       index += 1;
+    } else if (argument === "--candidate" && candidate === null) {
+      candidate = { module: resolve(value(index)) };
+      index += 1;
+    } else if (argument === "--judged" && judged === null) {
+      judged = parseJudged(value(index));
+      index += 1;
     } else throw new Error(USAGE);
   }
   // The clients follow the realtime session, and would load every cold sample.
@@ -410,6 +444,27 @@ export function parseBenchArguments(
     throw new Error(
       "--schema-change makes every cold sample a schema sample, so it takes no --realtime-only, --returning or --tail",
     );
+  if (judged !== null && smoke)
+    throw new Error(
+      "--judged sets a full run's samples, so it takes no --smoke",
+    );
+  // A candidate runs in the Docker VM beside the run's PostgreSQL container,
+  // and is measured on what every candidate shares.
+  if (candidate !== null) {
+    const refused = [
+      ...(calque === null ? [] : ["--calque"]),
+      ...(postgresBin === null ? [] : ["--postgres-bin"]),
+      ...(backgroundClients === null ? [] : ["--background-clients"]),
+      ...(bootstrapProbe === null ? [] : ["--bootstrap-probe"]),
+      ...(burst === null ? [] : ["--burst"]),
+      ...(tail === null ? [] : ["--tail"]),
+      ...(schemaChange === null ? [] : ["--schema-change"]),
+    ];
+    if (refused.length > 0)
+      throw new Error(
+        `--candidate runs a server in a container beside the run's PostgreSQL container, so it takes no ${refused.join(", ")}`,
+      );
+  }
   return {
     smoke,
     calque,
@@ -435,7 +490,17 @@ export function parseBenchArguments(
     returning,
     ...(betweenVisits === null ? {} : { betweenVisits }),
     ...(schemaChange === null ? {} : { schemaChange }),
+    candidate,
+    ...(judged === null ? {} : { judged }),
   };
+}
+
+/** `--judged`'s value: a whole number of samples from 1 to 30. */
+export function parseJudged(text: string): number {
+  const count = /^[0-9]+$/u.test(text) ? Number(text) : Number.NaN;
+  if (!Number.isSafeInteger(count) || count < 1 || count > 30)
+    throw new Error("--judged takes a whole number of samples from 1 to 30");
+  return count;
 }
 
 /** `--background-clients`'s value: a whole number from 1 to 100,000. */
@@ -564,13 +629,22 @@ export interface BenchPlan {
 
 /**
  * A full run's sample counts, or `--smoke`'s. A realtime-only run keeps the
- * probes and prepares once.
+ * probes and prepares once. `judged` (`--judged`) sets a full run's judged
+ * cold samples and probes, with one traced sample.
  */
 export function benchPlan(
   smoke: boolean,
   realtimeOnly = false,
   coldUnderLoad = false,
+  judged: number | null = null,
 ): BenchPlan {
+  if (judged !== null && !smoke)
+    return {
+      ...benchPlan(smoke, realtimeOnly, coldUnderLoad),
+      ...(realtimeOnly ? {} : { cold: judged, traced: 1 }),
+      probes: judged,
+      ...(coldUnderLoad ? { underLoad: judged } : {}),
+    };
   if (realtimeOnly)
     return {
       ...benchPlan(smoke),
@@ -611,7 +685,8 @@ export function benchPlan(
  * traced sample's `network` is its request ledger.
  */
 export function withConditions(
-  options: Pick<BenchOptions, "dataset" | "network" | "edge">,
+  options: Pick<BenchOptions, "dataset" | "network" | "edge"> &
+    Partial<Pick<BenchOptions, "candidate">>,
   record: object,
 ): object {
   return {

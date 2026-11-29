@@ -23,6 +23,7 @@ import {
   probeSessionSql,
   SEED_ORDER,
   tailSql,
+  betweenVisitsLsn,
   betweenVisitsSql,
 } from "./bench-oracle.ts";
 import {
@@ -504,6 +505,30 @@ test("the writes between visits mark the load's rows in the first half and unmar
   assert.ok(!/INSERT|DELETE/u.test(sql));
   for (const odd of [0, 1, 3, -2, 2.5])
     assert.throws(() => betweenVisitsSql(odd), /an even number/u, String(odd));
+});
+
+test("the writes between visits print a WAL position taken inside their last transaction, before its commit", () => {
+  const sql = betweenVisitsSql(6);
+  const [, unmarking = ""] = [
+    ...sql.matchAll(/FOR n IN 0\.\.(\d+) LOOP\n([^]*?)\n {2}END LOOP;/gu),
+  ].map((loop) => loop[2] ?? "");
+  assert.match(
+    unmarking,
+    /IF n = 2 THEN\n\s+PERFORM set_config\('calque_bench\.last_write_lsn', pg_current_wal_insert_lsn\(\)::text, false\);\n\s+END IF;\n\s+COMMIT;$/u,
+  );
+  assert.ok(!/last_write_lsn/u.test(sql.slice(0, sql.indexOf(unmarking))));
+  assert.match(
+    sql,
+    /\nSELECT current_setting\('calque_bench\.last_write_lsn'\);\n$/u,
+  );
+  assert.equal(betweenVisitsLsn("0/5AB0880\n"), "0/5AB0880");
+  assert.equal(betweenVisitsLsn("SET\nDO\n1A/FF0\n"), "1A/FF0");
+  for (const printed of ["", "\n", "0/5ab0880", "5AB0880", "0/5AB0880; DROP"])
+    assert.throws(
+      () => betweenVisitsLsn(printed),
+      /printed no WAL position/u,
+      printed,
+    );
 });
 
 test("the load changes no key, so it runs on either dataset", () => {

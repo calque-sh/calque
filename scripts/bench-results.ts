@@ -776,6 +776,11 @@ export interface WireByPurpose {
   readonly catchUp: number;
   /** Everything else: the page, its scripts, the decoder. */
   readonly page: number;
+  /**
+   * Under `--candidate`, every other request to the candidate's origin: its
+   * sync traffic. Absent otherwise.
+   */
+  readonly sync?: number;
   readonly total: number;
 }
 
@@ -797,17 +802,32 @@ export function wireByPurpose(
     readonly status: number | null;
     readonly contentLength: number | null;
   }[],
+  syncOrigin: string | null = null,
+  webSockets: readonly {
+    readonly url: string;
+    readonly payloadBytesReceived: number;
+  }[] = [],
 ): WireByPurpose {
-  const bytes = { plan: 0, artifact: 0, catchUp: 0, page: 0 };
+  const bytes = { plan: 0, artifact: 0, catchUp: 0, page: 0, sync: 0 };
+  // A WebSocket has no wire bytes in CDP: its received frames' payloads count.
+  for (const socket of webSockets) {
+    const url = new URL(socket.url);
+    url.protocol = url.protocol === "wss:" ? "https:" : "http:";
+    bytes[syncOrigin !== null && url.origin === syncOrigin ? "sync" : "page"] +=
+      socket.payloadBytesReceived;
+  }
   for (const request of requests) {
-    const path = new URL(request.url).pathname;
+    const url = new URL(request.url);
+    const path = url.pathname;
     const purpose = path.endsWith("/v1/bootstrap")
       ? "plan"
       : path.includes("/v1/artifact-objects/")
         ? "artifact"
         : path.endsWith("/v1/changes")
           ? "catchUp"
-          : "page";
+          : syncOrigin !== null && url.origin === syncOrigin
+            ? "sync"
+            : "page";
     bytes[purpose] +=
       request.state === "finished"
         ? request.encoded
@@ -815,9 +835,11 @@ export function wireByPurpose(
           ? Math.max(request.chunkEncoded, request.contentLength)
           : request.chunkEncoded;
   }
+  const { sync, ...rest } = bytes;
   return {
-    ...bytes,
-    total: bytes.plan + bytes.artifact + bytes.catchUp + bytes.page,
+    ...rest,
+    ...(syncOrigin === null ? {} : { sync }),
+    total: bytes.plan + bytes.artifact + bytes.catchUp + bytes.page + sync,
   };
 }
 
@@ -983,6 +1005,73 @@ function metadataName(event: TraceEvent): string | null {
  */
 export function summarizeTrace(trace: unknown): TraceSummary {
   const events = traceEvents(trace);
+  return summarizeEvents(events, events.length);
+}
+
+/** Every event name `summarizeEvents` reads. */
+const SUMMARIZED_EVENT =
+  /"(?:process_name|thread_name|MinorGC|ScavengeGC|MajorGC|RunTask|ThreadControllerImpl::RunTask)"/u;
+
+/**
+ * `summarizeTrace` over Chrome's JSON trace in `json`, read one event at a
+ * time. A trace longer than V8's longest string, about 512 MiB, has no single
+ * parse, and a page whose workers run WebAssembly writes one; so each event's
+ * text is cut out of the array on its own, and parsed only when it can be one
+ * the summary reads.
+ */
+export function summarizeTraceJson(json: Buffer): TraceSummary {
+  const events: TraceEvent[] = [];
+  let count = 0;
+  for (const text of traceEventTexts(json)) {
+    count += 1;
+    if (SUMMARIZED_EVENT.test(text))
+      events.push(JSON.parse(text) as TraceEvent);
+  }
+  return summarizeEvents(events, count);
+}
+
+const QUOTE = 0x22;
+const BACKSLASH = 0x5c;
+const OPEN_BRACE = 0x7b;
+const CLOSE_BRACE = 0x7d;
+const OPEN_BRACKET = 0x5b;
+const CLOSE_BRACKET = 0x5d;
+
+/** The text of each object in the trace's event array, in order. */
+function* traceEventTexts(json: Buffer): Generator<string> {
+  const head = json.subarray(0, 64).toString("utf8").trimStart();
+  const key = json.indexOf('"traceEvents"');
+  const open = head.startsWith("[")
+    ? json.indexOf(OPEN_BRACKET)
+    : key === -1
+      ? -1
+      : json.indexOf(OPEN_BRACKET, key);
+  if (open === -1) throw new Error("the trace holds no event array");
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  for (let index = open + 1; index < json.length; index += 1) {
+    const byte = json[index];
+    if (inString) {
+      if (byte === BACKSLASH) index += 1;
+      else if (byte === QUOTE) inString = false;
+    } else if (byte === QUOTE) inString = true;
+    else if (byte === OPEN_BRACE || byte === OPEN_BRACKET) {
+      if (depth === 0) start = index;
+      depth += 1;
+    } else if (byte === CLOSE_BRACE || byte === CLOSE_BRACKET) {
+      if (depth === 0) return;
+      depth -= 1;
+      if (depth === 0) yield json.subarray(start, index + 1).toString("utf8");
+    }
+  }
+  throw new Error("the trace's event array is not closed");
+}
+
+function summarizeEvents(
+  events: readonly TraceEvent[],
+  count: number,
+): TraceSummary {
   const processNames = new Map<string, string>();
   const threadNames = new Map<string, string>();
   for (const event of events) {
@@ -1045,6 +1134,6 @@ export function summarizeTrace(trace: unknown): TraceSummary {
         };
       })
       .sort((left, right) => left.thread.localeCompare(right.thread)),
-    events: events.length,
+    events: count,
   };
 }

@@ -20,6 +20,7 @@ import {
   framesRecord,
   judgementRecord,
   type RequestRecord,
+  type SocketRecord,
 } from "./bench-capture.ts";
 import {
   expectedObject,
@@ -43,9 +44,20 @@ import {
   screenshotCalibration,
   withDeadline,
 } from "./bench-launch.ts";
-import { chartText, pageOracle } from "./bench-oracle.ts";
+import { waitForSlotsToConfirm } from "./bench-candidate.ts";
+import {
+  betweenVisitsLsn,
+  betweenVisitsSql,
+  chartText,
+  pageOracle,
+} from "./bench-oracle.ts";
 import { requestPlan } from "./bench-page-server.ts";
-import { type QueryOutcome, queryPage } from "./bench-query.ts";
+import {
+  type GroupOutcome,
+  groupPage,
+  type QueryOutcome,
+  queryPage,
+} from "./bench-query.ts";
 import {
   artifactRetryMarks,
   longTaskSummary,
@@ -55,6 +67,7 @@ import {
   reportedError,
   resourceTotals,
 } from "./bench-page.ts";
+import { runSql } from "./bench-postgres.ts";
 import {
   log,
   redactedUrl,
@@ -62,7 +75,7 @@ import {
   writeRecord,
 } from "./bench-record.ts";
 import {
-  summarizeTrace,
+  summarizeTraceJson,
   type TraceSummary,
   type Verdict,
 } from "./bench-results.ts";
@@ -95,6 +108,12 @@ import { delay } from "./demo-process.ts";
 
 const TRACE_CATEGORIES = ["devtools.timeline", "v8", "toplevel"];
 
+/** A candidate's sample whose stable paint came before its page's `coldLoad.readyAt`. */
+const PAINTED_BEFORE_COMPLETE = {
+  reason: "painted before the working set was complete",
+  instrument: false,
+} as const;
+
 /**
  * An unmeasured load whose settled frame, once the oracle has verified the
  * page behind it, becomes the run's reference.
@@ -114,6 +133,10 @@ export async function referencePass(
     const started = hrtimeMs();
     let lastHash: string | null = null;
     let lastChangeSeenAt = hrtimeMs();
+    // A page that draws nothing while it loads can hold one picture for
+    // longer than the window before it reports ready, so the window starts
+    // no earlier than that report.
+    let readySeenAt: number | null = null;
     for (;;) {
       await delay(100);
       if (hrtimeMs() - started > COLD_TIMEOUT_MS)
@@ -127,12 +150,12 @@ export async function referencePass(
       const state = await readPageFacts(session.page);
       const error = reportedError(state, session.pageErrors);
       if (error) throw new Error(`the reference pass failed: ${error}`);
+      if (state.coldLoad?.chartAt == null || !state.issueShown) continue;
+      readySeenAt ??= hrtimeMs();
       if (
-        state.coldLoad?.chartAt != null &&
-        state.issueShown &&
         hash !== null &&
         session.capture.complete &&
-        hrtimeMs() - lastChangeSeenAt >= quietMs
+        hrtimeMs() - Math.max(lastChangeSeenAt, readySeenAt) >= quietMs
       )
         break;
     }
@@ -193,6 +216,7 @@ export async function referencePass(
         `the reference pass failed the oracle: ${problems.join("; ")}`,
       );
     const queried = await queryPage(run, session, {
+      name: record,
       expected: queryExpectationOf(run),
       gridRoi,
       before: last.full,
@@ -209,6 +233,41 @@ export async function referencePass(
       );
     if (queried.settledGrid === null)
       throw new Error("the reference pass's query settled on no picture");
+    // A candidate's page carries the Chart control: its column, from the
+    // control's top to the grid's bottom, holds either chart.
+    const chartRoi =
+      run.candidate === null || facts.chartRect === null
+        ? null
+        : roiFromRect({
+            ...facts.chartRect,
+            bottom: Math.max(facts.chartRect.bottom, facts.gridRect.bottom),
+          });
+    if (run.candidate !== null && chartRoi === null)
+      throw new Error("the candidate's reference page has no Chart control");
+    let groupChart: string | null = null;
+    if (chartRoi !== null) {
+      if (queried.lastFull === null)
+        throw new Error("the reference pass's query left no picture");
+      const grouped = await groupPage(run, session, {
+        name: record,
+        expected: queryExpectationOf(run),
+        chartRoi,
+        before: queried.lastFull,
+        reference: null,
+        sessionClockPassed: true,
+      });
+      writeRecord(run, `${record}-group`, {
+        kind: "reference-group",
+        ...grouped.record,
+      });
+      if (grouped.verdict !== "PASS" && grouped.verdict !== "INVALID_RUN")
+        throw new Error(
+          `the reference pass's group failed: ${grouped.failure ?? grouped.problems.join("; ")}`,
+        );
+      if (grouped.settledChart === null)
+        throw new Error("the reference pass's group settled on no picture");
+      groupChart = grouped.settledChart;
+    }
     run.reference = {
       full: last.full,
       grid: hashes.grid,
@@ -218,6 +277,8 @@ export async function referencePass(
       gridRows: facts.gridRows,
       chart: chartText(facts.chart),
       queryGrid: queried.settledGrid,
+      chartRoi,
+      groupChart,
     };
   } finally {
     await closeSession(session);
@@ -439,12 +500,18 @@ export interface ColdResult extends TakenSample {
    * protocol witnesses look.
    */
   readonly requests: readonly RequestRecord[];
+  readonly webSockets: readonly SocketRecord[];
   readonly trace: TraceSummary | null;
   /**
    * The post-load query on the sample's loaded page, or null where the sample
    * took none: a warm-up, a traced sample, or one that did not finish.
    */
   readonly query: QueryOutcome | null;
+  /**
+   * The post-load group after the query, under `--candidate`, or null where
+   * the sample took none: no query, or one that did not settle.
+   */
+  readonly group: GroupOutcome | null;
   /**
    * What the sample received of calque's brotli object, packed or plain;
    * absent where the run's pages load none (`servedBrotli`).
@@ -500,14 +567,43 @@ export async function coldSample(
 async function writeBetween(
   run: Run,
   transactions: number,
-): Promise<BetweenVisitsRecord> {
+): Promise<BetweenVisitsRecord | CandidateBetweenVisits> {
+  if (run.candidate !== null && !run.server) {
+    log(`between visits: committing ${String(transactions)} transactions`);
+    const started = hrtimeMs();
+    const lsn = betweenVisitsLsn(
+      runSql(betweenVisitsSql(transactions), run.sourceEnvironment),
+    );
+    const commitMs = hrtimeMs() - started;
+    const confirmed = await waitForSlotsToConfirm(run.adminEnvironment, lsn);
+    log(
+      `between visits: committed in ${commitMs.toFixed(0)} ms; ${String(confirmed.slots)} slots confirmed them ${confirmed.waitedMs.toFixed(0)} ms later`,
+    );
+    return { transactions, commitMs, confirmed };
+  }
   if (!run.server || !run.connection)
     throw new Error("--between-visits needs the serving calque");
   const record = await writeBetweenVisits(run.server, run, transactions);
   run.calqueArtifact = plannedArtifact(
     await requestPlan(run.connection, `${run.server.endpoint}/`),
   );
+  // Every candidate's next visit waits for its slots to confirm the writes.
+  if (run.candidate !== null)
+    return {
+      ...record,
+      confirmed: await waitForSlotsToConfirm(
+        run.adminEnvironment,
+        record.lastWriteLsn,
+      ),
+    };
   return record;
+}
+
+/** A service candidate's writes between visits: committed, then confirmed by every slot. */
+interface CandidateBetweenVisits {
+  readonly transactions: number;
+  readonly commitMs: number;
+  readonly confirmed: Awaited<ReturnType<typeof waitForSlotsToConfirm>>;
 }
 
 async function unmeasuredVisit(run: Run, profile: string): Promise<FirstVisit> {
@@ -544,7 +640,7 @@ async function measuredSample(
   returning: {
     readonly profile: string;
     readonly firstVisit: FirstVisit;
-    readonly betweenVisits: BetweenVisitsRecord | null;
+    readonly betweenVisits: BetweenVisitsRecord | CandidateBetweenVisits | null;
   } | null,
 ): Promise<ColdResult> {
   const source = run.source;
@@ -574,16 +670,13 @@ async function measuredSample(
     const runner = stalls.stop();
     await session.rss.stop();
     const rawTrace =
-      kind === "traced"
-        ? (await session.browser.stopTracing()).toString("utf8")
-        : null;
+      kind === "traced" ? await session.browser.stopTracing() : null;
     if (rawTrace !== null && run.options.diagnostic)
       writeFileSync(
         join(run.directory, "samples", `${name}.trace.json`),
-        withoutHostPaths(rawTrace),
+        withoutHostPaths(rawTrace.toString("utf8")),
       );
-    const trace =
-      rawTrace === null ? null : summarizeTrace(JSON.parse(rawTrace));
+    const trace = rawTrace === null ? null : summarizeTraceJson(rawTrace);
     const deadline =
       failure === NO_PRESENT_FAILURE
         ? await deadlineReadings(run, session, frames.at(-1))
@@ -632,7 +725,22 @@ async function measuredSample(
       );
     if (ended === null && chartText(facts.chart) !== reference.chart)
       problems.push("the chart differs from the reference pass");
-    const invalid = coldInvalidity(judgement, clock.passed);
+    const coldMs =
+      judgement?.matchMs != null && navigation !== null
+        ? judgement.matchMs - navigation
+        : null;
+    // A candidate's page paints its views only once its engine holds every
+    // table: a match before that showed a working set that was not complete.
+    const readyAt = facts.coldLoad?.readyAt;
+    const paintedEarly =
+      run.candidate !== null &&
+      coldMs !== null &&
+      typeof readyAt === "number" &&
+      coldMs < readyAt;
+    const invalid = [
+      ...coldInvalidity(judgement, clock.passed),
+      ...(paintedEarly ? [PAINTED_BEFORE_COMPLETE] : []),
+    ];
     const verdict: Verdict =
       ended !== null
         ? "DNC"
@@ -643,10 +751,6 @@ async function measuredSample(
             : judgement?.matchMs == null
               ? "DNC"
               : "PASS";
-    const coldMs =
-      judgement?.matchMs != null && navigation !== null
-        ? judgement.matchMs - navigation
-        : null;
     const longTasks = longTaskSummary(facts);
     const rss = session.rss.summary();
     const network = session.network.totals();
@@ -674,10 +778,26 @@ async function measuredSample(
     const query =
       kind === "cold" && ended === null
         ? await queryPage(run, session, {
+            name,
             expected: queryExpectationOf(run),
             gridRoi: reference.gridRoi,
             before: expected,
             reference: reference.queryGrid,
+            sessionClockPassed: clock.passed,
+          })
+        : null;
+    const group =
+      query !== null &&
+      (query.verdict === "PASS" || query.verdict === "INVALID_RUN") &&
+      query.lastFull !== null &&
+      reference.chartRoi !== null &&
+      reference.groupChart !== null
+        ? await groupPage(run, session, {
+            name,
+            expected: queryExpectationOf(run),
+            chartRoi: reference.chartRoi,
+            before: query.lastFull,
+            reference: reference.groupChart,
             sessionClockPassed: clock.passed,
           })
         : null;
@@ -716,6 +836,14 @@ async function measuredSample(
       memory: rss,
       longTasks,
       network,
+      ...(session.workers === null
+        ? {}
+        : {
+            sharedWorkers: {
+              urls: session.workers.workers.map((url) => redactedUrl(url)),
+              failure: session.workers.failure,
+            },
+          }),
       resourceTiming: {
         totals: resourceTotals(facts),
         entries: facts.resources.map((entry) => ({
@@ -740,6 +868,7 @@ async function measuredSample(
       frames: framesRecord(frames, session.capture),
       environment: { before, after },
       query: query?.record ?? null,
+      ...(reference.chartRoi === null ? {} : { group: group?.record ?? null }),
       storedRows,
       firstVisit: returning?.firstVisit ?? null,
       betweenVisits: returning?.betweenVisits ?? null,
@@ -764,8 +893,10 @@ async function measuredSample(
       declaredBodyBytes: network.declaredBodyBytes,
       decodedBodyBytes: network.decodedBodyBytes,
       requests: network.byRequest,
+      webSockets: network.webSockets,
       trace,
       query,
+      group,
       storedRows,
       expectedObjectUrl: expectedObject(run)?.objectUrl ?? null,
       ...(brotliRead === null ? {} : { brotli: brotliRead }),

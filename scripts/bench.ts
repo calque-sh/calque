@@ -19,6 +19,14 @@ import { BROWSER_EXIT_LOOKBACK_MS } from "./bench-browser.ts";
 import { fetchCaddy } from "./bench-caddy.ts";
 import { CONFIG_PATH } from "./bench-calque.ts";
 import {
+  CGROUP_SAMPLER_CONTAINER,
+  CgroupSampler,
+  type CandidateRun,
+  isCalqueCandidate,
+  loadCandidate,
+} from "./bench-candidate.ts";
+import {
+  type BenchOptions,
   benchPlan,
   emulatedNetwork,
   NETWORK_CAVEAT,
@@ -49,7 +57,7 @@ import {
   NETSHAPE_SOURCE,
   SHAPER_CAVEAT,
 } from "./bench-netshape.ts";
-import { DATASETS, oracleTables } from "./bench-oracle.ts";
+import { DATASETS, oracleTables, SEED_ORDER } from "./bench-oracle.ts";
 import {
   PAGE_ROOT,
   servePageCommand,
@@ -62,6 +70,8 @@ import {
   ContainerPostgres,
   databaseUrl,
   NativePostgres,
+  POSTGRES_ALIAS,
+  POSTGRES_IMAGE,
   SOURCE_ROLE,
   waitForPostgres,
 } from "./bench-postgres.ts";
@@ -95,6 +105,17 @@ const DECODER_MODULE = join(
 
 const DEFAULT_POSTGRES_PORT = "55521";
 
+/** The Docker network a candidate's containers share with the run's PostgreSQL. */
+const CANDIDATE_NETWORK = "calque-bench-net";
+
+/** A calque candidate's container and the volume its state lives on. */
+const CALQUE_CONTAINER = "calque-bench-calque";
+const CALQUE_VOLUME = "calque-bench-calque-state";
+
+/** The seeded database and the schema its tables are in. */
+const SOURCE_DATABASE = "calque_dev";
+const SOURCE_SCHEMA = "incidents";
+
 const HASH_WORKERS = 4;
 
 async function main(arguments_: readonly string[]): Promise<void> {
@@ -102,7 +123,23 @@ async function main(arguments_: readonly string[]): Promise<void> {
     await servePageCommand(arguments_.slice(1));
     return;
   }
-  const options = parseBenchArguments(arguments_);
+  const parsed = parseBenchArguments(arguments_);
+  // Loaded before anything starts, so a module that is no candidate is
+  // refused as an option is.
+  const loaded =
+    parsed.candidate === null
+      ? null
+      : await loadCandidate(root, parsed.candidate.module);
+  const options: BenchOptions =
+    loaded === null
+      ? parsed
+      : {
+          ...parsed,
+          candidate: {
+            module: loaded.modulePath,
+            service: !isCalqueCandidate(loaded.candidate),
+          },
+        };
   const shaper =
     options.network !== null && "shaper" in options.network
       ? new KernelShaper(
@@ -117,25 +154,33 @@ async function main(arguments_: readonly string[]): Promise<void> {
     options.smoke,
     options.realtimeOnly,
     options.coldUnderLoad === true,
+    options.judged ?? null,
   );
   const mode = options.smoke ? "smoke" : "full";
   const postgresPort = parsePort(
     process.env.CALQUE_BENCH_POSTGRES_PORT ?? DEFAULT_POSTGRES_PORT,
     "CALQUE_BENCH_POSTGRES_PORT",
   );
-  const id = `${new Date().toISOString().replace(/[:.]/gu, "-")}${options.smoke ? "-smoke" : ""}${options.diagnostic ? "-diagnostic" : ""}${options.realtimeOnly ? "-realtime" : ""}${options.coldUnderLoad ? "-under-load" : ""}${options.burst === undefined ? "" : `-burst-${String(options.burst)}`}${shaper ? "-shaped" : ""}${options.postgresBin === null ? "" : "-native-postgres"}${options.edge ? "" : "-no-edge"}${options.backgroundClients === undefined ? "" : `-background-${String(options.backgroundClients)}`}${options.backgroundQos === undefined ? "" : `-${options.backgroundQos}`}${options.loadRate === undefined ? "" : `-load-${String(options.loadRate)}`}${options.tail === undefined ? "" : `-tail-${String(options.tail)}`}${options.recutTailRatio === undefined ? "" : `-recut-ratio-${String(options.recutTailRatio)}`}${options.recutMinIntervalSeconds === undefined ? "" : `-recut-interval-${String(options.recutMinIntervalSeconds)}`}${options.recutKeepRatio === undefined ? "" : `-keep-ratio-${String(options.recutKeepRatio)}`}${options.storedRows ? "" : "-no-stored-rows"}${options.compactedCatchUp ? "" : "-no-compacted"}${options.returning ? "-returning" : ""}${options.betweenVisits === undefined ? "" : `-between-${String(options.betweenVisits)}`}${options.schemaChange === undefined ? "" : `-schema-${options.schemaChange}`}`;
+  const id = `${new Date().toISOString().replace(/[:.]/gu, "-")}${options.smoke ? "-smoke" : ""}${options.diagnostic ? "-diagnostic" : ""}${options.realtimeOnly ? "-realtime" : ""}${options.coldUnderLoad ? "-under-load" : ""}${options.burst === undefined ? "" : `-burst-${String(options.burst)}`}${shaper ? "-shaped" : ""}${options.postgresBin === null ? "" : "-native-postgres"}${options.edge ? "" : "-no-edge"}${options.backgroundClients === undefined ? "" : `-background-${String(options.backgroundClients)}`}${options.backgroundQos === undefined ? "" : `-${options.backgroundQos}`}${options.loadRate === undefined ? "" : `-load-${String(options.loadRate)}`}${options.tail === undefined ? "" : `-tail-${String(options.tail)}`}${options.recutTailRatio === undefined ? "" : `-recut-ratio-${String(options.recutTailRatio)}`}${options.recutMinIntervalSeconds === undefined ? "" : `-recut-interval-${String(options.recutMinIntervalSeconds)}`}${options.recutKeepRatio === undefined ? "" : `-keep-ratio-${String(options.recutKeepRatio)}`}${options.storedRows ? "" : "-no-stored-rows"}${options.compactedCatchUp ? "" : "-no-compacted"}${options.returning ? "-returning" : ""}${options.betweenVisits === undefined ? "" : `-between-${String(options.betweenVisits)}`}${options.schemaChange === undefined ? "" : `-schema-${options.schemaChange}`}${loaded === null ? "" : `-${loaded.candidate.arm.toLowerCase()}`}${options.judged === undefined ? "" : `-judged-${String(options.judged)}`}`;
   const directory = join(root, "target/bench", id);
   mkdirSync(join(directory, "samples"), { recursive: true });
   mkdirSync(join(directory, "logs"), { recursive: true });
   const postgresInit = join(root, "docker/postgres-init");
-  const postgres: BenchPostgres =
+  // A candidate's containers reach PostgreSQL on the run's network.
+  const containerPostgres =
     options.postgresBin === null
-      ? new ContainerPostgres(postgresInit)
-      : new NativePostgres(
-          options.postgresBin,
+      ? new ContainerPostgres(
           postgresInit,
-          join(directory, "logs", "postgres.log"),
-        );
+          loaded === null ? null : CANDIDATE_NETWORK,
+        )
+      : null;
+  const postgres: BenchPostgres =
+    containerPostgres ??
+    new NativePostgres(
+      options.postgresBin ?? "",
+      postgresInit,
+      join(directory, "logs", "postgres.log"),
+    );
   // It holds the bearer while the run lasts, in a private temporary directory
   // rather than the run's, whose files a record copies: a run that dies
   // before its cleanup leaves this copy outside them.
@@ -148,6 +193,8 @@ async function main(arguments_: readonly string[]): Promise<void> {
   const children: ChildHandle[] = [];
   const servers = new Set<ChildHandle>();
   let hasher: FrameHasher | null = null;
+  let sampler: CgroupSampler | null = null;
+  let candidateRun: CandidateRun | null = null;
   let postgresStarted = false;
   let aborted: string | null = null;
   let result: unknown = null;
@@ -170,6 +217,20 @@ async function main(arguments_: readonly string[]): Promise<void> {
     );
     servers.clear();
     children.length = 0;
+    // Before PostgreSQL goes: a candidate's own cleanup may drop what it
+    // made there.
+    if (
+      loaded !== null &&
+      !isCalqueCandidate(loaded.candidate) &&
+      candidateRun !== null
+    )
+      await loaded.candidate
+        .destroy(candidateRun)
+        .catch((error: unknown) =>
+          log(`${loaded.candidate.arm}'s destroy failed: ${String(error)}`),
+        );
+    await sampler?.stop();
+    sampler = null;
     scrubRunLogs(directory);
     await hasher?.close();
     hasher = null;
@@ -188,6 +249,13 @@ async function main(arguments_: readonly string[]): Promise<void> {
     rule: STABLE_PAINT_RULE,
     plan: {
       ...plan,
+      candidate:
+        loaded === null
+          ? null
+          : {
+              arm: loaded.candidate.arm,
+              service: options.candidate?.service ?? false,
+            },
       realtimeOnly: options.realtimeOnly,
       schemaChange: options.schemaChange ?? null,
       renderedPlan: rendersPlan(options),
@@ -215,28 +283,42 @@ async function main(arguments_: readonly string[]): Promise<void> {
 
   try {
     log(`run ${id} (${mode})`);
-    const calque =
-      options.calque ??
-      calqueExecutable(
-        runChecked(
-          "cargo",
-          [
-            "build",
-            "--release",
-            ...CARGO_TARGET_ARGUMENTS,
-            "-p",
-            "calque",
-            "--message-format=json",
-          ],
-          { env: process.env, stdio: ["ignore", "pipe", "inherit"] },
-        ).stdout,
-      );
-    log("building the page");
-    // The page's dependencies, then the page with the entry that publishes
-    // what this reads on `globalThis.__incidents`.
-    runChecked("pnpm", ["--filter", "@calque/incidents^...", "build"]);
-    runChecked("pnpm", ["--filter", "@calque/incidents", "build:harness"]);
-    const decoder = decoderFiles(PAGE_ROOT, readFileSync(DECODER_MODULE));
+    let calque: string;
+    let pageRoot = PAGE_ROOT;
+    if (loaded !== null) {
+      log(`building ${loaded.candidate.arm}`);
+      ({ pageRoot } = await loaded.candidate.build());
+      calque = isCalqueCandidate(loaded.candidate)
+        ? loaded.candidate.calqueImage
+        : "";
+    } else {
+      calque =
+        options.calque ??
+        calqueExecutable(
+          runChecked(
+            "cargo",
+            [
+              "build",
+              "--release",
+              ...CARGO_TARGET_ARGUMENTS,
+              "-p",
+              "calque",
+              "--message-format=json",
+            ],
+            { env: process.env, stdio: ["ignore", "pipe", "inherit"] },
+          ).stdout,
+        );
+      log("building the page");
+      // The page's dependencies, then the page with the entry that publishes
+      // what this reads on `globalThis.__incidents`.
+      runChecked("pnpm", ["--filter", "@calque/incidents^...", "build"]);
+      runChecked("pnpm", ["--filter", "@calque/incidents", "build:harness"]);
+    }
+    // Another sync server's page loads no artifact of calque's.
+    const decoder =
+      options.candidate?.service === true
+        ? null
+        : decoderFiles(pageRoot, readFileSync(DECODER_MODULE));
     const caddy = options.edge ? await fetchCaddy({ log }) : null;
 
     log(`starting PostgreSQL on port ${String(postgresPort)}`);
@@ -251,7 +333,28 @@ async function main(arguments_: readonly string[]): Promise<void> {
       databaseUrl(postgresPort, ADMIN_ROLE, ADMIN_ROLE),
     );
     await waitForPostgres(sourceEnvironment);
-    host = readHost(calque, postgres);
+    host = readHost(
+      loaded === null ? calque : null,
+      postgres,
+      loaded === null
+        ? null
+        : {
+            arm: loaded.candidate.arm,
+            modulePath: loaded.modulePath,
+            calqueImage: isCalqueCandidate(loaded.candidate)
+              ? loaded.candidate.calqueImage
+              : null,
+          },
+    );
+    if (loaded !== null) {
+      sampler = new CgroupSampler(
+        POSTGRES_IMAGE,
+        join(directory, "logs", "cgroup.tsv"),
+      );
+      containerPostgres?.ownContainers.add(CGROUP_SAMPLER_CONTAINER);
+      sampler.start();
+      await sampler.ready();
+    }
 
     // Behind the edge the browser connects only to the edge's ports, so
     // those are the shaped ones and the page and calque listen unshaped.
@@ -298,7 +401,7 @@ async function main(arguments_: readonly string[]): Promise<void> {
           "serve-page",
           String(pagePort),
           pageControl,
-          PAGE_ROOT,
+          pageRoot,
         ],
         // The page server loads Playwright too, which would truncate the
         // browser log this process writes there.
@@ -324,6 +427,35 @@ async function main(arguments_: readonly string[]): Promise<void> {
     }
 
     hasher = new FrameHasher(HASH_WORKERS);
+    const tables = oracleTables(
+      readFileSync(CONFIG_PATH, "utf8"),
+      readFileSync(INSPECTION_PATH, "utf8"),
+    );
+    if (loaded !== null && sampler !== null) {
+      candidateRun = {
+        directory,
+        network: CANDIDATE_NETWORK,
+        postgres: {
+          host: POSTGRES_ALIAS,
+          port: 5432,
+          database: SOURCE_DATABASE,
+          superuser: { user: ADMIN_ROLE, password: ADMIN_ROLE },
+          owner: { user: SOURCE_ROLE, password: SOURCE_ROLE },
+          hostPort: postgresPort,
+        },
+        schema: SOURCE_SCHEMA,
+        tables: SEED_ORDER,
+        syncPort: calquePort,
+        syncOrigin:
+          edgePlan?.calqueBaseUrl ?? `http://127.0.0.1:${String(calquePort)}`,
+        pageOrigin,
+        pagePort,
+      };
+      for (const name of isCalqueCandidate(loaded.candidate)
+        ? [CALQUE_CONTAINER]
+        : loaded.candidate.containers(candidateRun))
+        containerPostgres?.ownContainers.add(name);
+    }
     const run: Run = {
       id,
       directory,
@@ -354,10 +486,7 @@ async function main(arguments_: readonly string[]): Promise<void> {
           SOURCE_ROLE,
         ),
       },
-      tables: oracleTables(
-        readFileSync(CONFIG_PATH, "utf8"),
-        readFileSync(INSPECTION_PATH, "utf8"),
-      ),
+      tables,
       servers,
       browser:
         edgePlan === null ? browser : { ...browser, args: edgePlan.chromeArgs },
@@ -374,6 +503,26 @@ async function main(arguments_: readonly string[]): Promise<void> {
       pageControl,
       decoder,
       calqueArtifact: null,
+      candidate:
+        loaded === null || sampler === null || candidateRun === null
+          ? null
+          : {
+              candidate: loaded.candidate,
+              modulePath: loaded.modulePath,
+              run: candidateRun,
+              sampler,
+              pageRoot,
+            },
+      calqueContainer:
+        loaded === null || !isCalqueCandidate(loaded.candidate)
+          ? null
+          : {
+              image: loaded.candidate.calqueImage,
+              name: CALQUE_CONTAINER,
+              network: CANDIDATE_NETWORK,
+              volume: CALQUE_VOLUME,
+              databaseUrl: `postgresql://${SOURCE_ROLE}:${SOURCE_ROLE}@${POSTGRES_ALIAS}:5432/${SOURCE_DATABASE}?sslmode=disable`,
+            },
     };
     result = await runBench(run);
   } catch (error) {

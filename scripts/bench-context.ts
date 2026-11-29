@@ -6,7 +6,14 @@ import {
   type PlannedArtifact,
   plannedObject,
 } from "./bench-brotli.ts";
-import type { CalqueServer } from "./bench-calque.ts";
+import type { CalqueContainer, CalqueServer } from "./bench-calque.ts";
+import {
+  type Candidate,
+  CANDIDATE_CONNECTION_ELEMENT,
+  type CandidateRun,
+  type CgroupSampler,
+  isCalqueCandidate,
+} from "./bench-candidate.ts";
 import {
   type BenchOptions,
   type BenchPlan,
@@ -22,10 +29,20 @@ import type {
   SourceState,
 } from "./bench-oracle.ts";
 import { type Connection, writePageControl } from "./bench-page-server.ts";
-import type { BenchPostgres } from "./bench-postgres.ts";
+import { type BenchPostgres, CONTAINER } from "./bench-postgres.ts";
 import { redactedUrl } from "./bench-record.ts";
 import type { EnvironmentReading } from "./bench-results.ts";
 import type { ChildHandle } from "./demo.ts";
+
+/** The server `--candidate` names, as a run holds it. */
+export interface RunCandidate {
+  readonly candidate: Candidate;
+  readonly modulePath: string;
+  readonly run: CandidateRun;
+  readonly sampler: CgroupSampler;
+  /** The built page the page server serves. */
+  readonly pageRoot: string;
+}
 
 export interface Run {
   readonly id: string;
@@ -73,13 +90,17 @@ export interface Run {
    * into the page (`showPage`).
    */
   readonly pageControl: string;
-  /** The client's decoder as the served build carries it. */
-  readonly decoder: DecoderFiles;
+  /** The client's decoder as the served build carries it; null for another sync server's page. */
+  readonly decoder: DecoderFiles | null;
   /**
    * The artifact calque planned for the run's own request after its hold, or
    * null before then and where the plan names no single compressed artifact.
    */
   calqueArtifact: PlannedArtifact | null;
+  /** The server `--candidate` names, or null for the host's `calque dev`. */
+  readonly candidate: RunCandidate | null;
+  /** Where a calque candidate's `calque dev` runs, or null on this host. */
+  readonly calqueContainer: CalqueContainer | null;
 }
 
 export interface ReferencePass {
@@ -94,6 +115,12 @@ export interface ReferencePass {
   readonly chart: string;
   /** The grid's picture once the post-load query has run. */
   readonly queryGrid: string;
+  /**
+   * Under `--candidate`: the chart's column beside the grid, and its picture
+   * once the post-load group has run. Null for a page with no Chart control.
+   */
+  readonly chartRoi: Roi | null;
+  readonly groupChart: string | null;
 }
 
 export function referenceOf(run: Run): ReferencePass {
@@ -107,6 +134,24 @@ export function referenceOf(run: Run): ReferencePass {
  * replaced whole, so no request reads half of it.
  */
 export function showPage(run: Run): void {
+  const candidate = run.candidate;
+  if (candidate !== null && !isCalqueCandidate(candidate.candidate)) {
+    writePageControl(run.pageControl, {
+      connection: null,
+      renderedPlan: false,
+      backendEndpoint: null,
+      immutableAssets: run.options.returning,
+      candidate: {
+        element: {
+          id: CANDIDATE_CONNECTION_ELEMENT,
+          value: candidate.candidate.connection(candidate.run),
+        },
+        modulePath: candidate.modulePath,
+        run: candidate.run,
+      },
+    });
+    return;
+  }
   if (!run.connection || !run.server)
     throw new Error("the run has no connection to render");
   writePageControl(run.pageControl, {
@@ -125,7 +170,7 @@ export function showPage(run: Run): void {
 export function servedBrotli(
   run: Pick<Run, "decoder" | "calqueArtifact" | "pageUrl">,
 ): BrotliServed | null {
-  return run.calqueArtifact === null
+  return run.calqueArtifact === null || run.decoder === null
     ? null
     : calqueServed(run.calqueArtifact, redactedUrl, {
         moduleUrl: new URL(run.decoder.module.path, run.pageUrl).href,
@@ -144,4 +189,19 @@ export function expectedObject(
   return run.calqueArtifact === null
     ? null
     : plannedObject(run.calqueArtifact, redactedUrl);
+}
+
+/**
+ * The containers a candidate run reads with the cgroup sampler: the
+ * candidate's own, then the run's PostgreSQL.
+ */
+export function candidateContainers(run: Run): string[] {
+  const candidate = run.candidate;
+  if (candidate === null) return [];
+  const own = isCalqueCandidate(candidate.candidate)
+    ? run.calqueContainer === null
+      ? []
+      : [run.calqueContainer.name]
+    : [...candidate.candidate.containers(candidate.run)];
+  return [...own, CONTAINER];
 }

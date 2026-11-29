@@ -1,8 +1,8 @@
 /** `--tail`: the transactions a run commits after the hold, and the re-cuts calque makes while it catches up. */
-import type { CalqueServer } from "./bench-calque.ts";
+import { type CalqueServer, stateBytes } from "./bench-calque.ts";
 import type { Run } from "./bench-context.ts";
 import { execFileAsync, hrtimeMs } from "./bench-host.ts";
-import { betweenVisitsSql, tailSql } from "./bench-oracle.ts";
+import { betweenVisitsLsn, betweenVisitsSql, tailSql } from "./bench-oracle.ts";
 import { runSql } from "./bench-postgres.ts";
 import { log } from "./bench-record.ts";
 import { parseCpuTime, parseMetric } from "./bench-results.ts";
@@ -31,23 +31,25 @@ export async function writeTail(
   run: Pick<Run, "sourceEnvironment">,
   transactions: number,
 ): Promise<TailRecord> {
-  return await commitAppended(
-    metricsEndpoint,
-    run,
-    transactions,
-    tailSql(transactions),
-    "tail",
-  );
+  return (
+    await commitAppended(
+      metricsEndpoint,
+      run,
+      transactions,
+      tailSql(transactions),
+      "tail",
+    )
+  ).record;
 }
 
-/** Commits `sql`'s `transactions` and waits until calque has appended each. */
+/** Commits `sql`'s `transactions` and waits until calque has appended each; `output` is what `sql` printed. */
 async function commitAppended(
   metricsEndpoint: string,
   run: Pick<Run, "sourceEnvironment">,
   transactions: number,
   sql: string,
   label: string,
-): Promise<TailRecord> {
+): Promise<{ readonly record: TailRecord; readonly output: string }> {
   const appended = async (): Promise<number> => {
     const response = await fetch(`${metricsEndpoint}/metrics`, {
       signal: AbortSignal.timeout(10_000),
@@ -67,7 +69,7 @@ async function commitAppended(
   const before = await appended();
   log(`${label}: committing ${String(transactions)} transactions`);
   const started = hrtimeMs();
-  runSql(sql, run.sourceEnvironment);
+  const output = runSql(sql, run.sourceEnvironment);
   const committed = hrtimeMs();
   const deadline = committed + TAIL_APPEND_TIMEOUT_MS;
   for (;;) {
@@ -86,7 +88,7 @@ async function commitAppended(
   log(
     `${label}: ${String(transactions)} transactions committed in ${record.commitMs.toFixed(0)} ms and appended ${record.appendMs.toFixed(0)} ms later`,
   );
-  return record;
+  return { record, output };
 }
 
 /** What `--between-visits` wrote between a sample's visits, and calque then. */
@@ -103,6 +105,8 @@ export interface BetweenVisitsRecord extends TailRecord {
   readonly retainedEntries: number;
   /** calque's state directory once quiet. */
   readonly stateBytes: number;
+  /** The WAL position taken inside the last write, before its commit (`betweenVisitsLsn`). */
+  readonly lastWriteLsn: string;
 }
 
 /**
@@ -116,7 +120,7 @@ export async function writeBetweenVisits(
   transactions: number,
 ): Promise<BetweenVisitsRecord> {
   const recutsBefore = (await readRecut(server.metricsEndpoint)).recuts;
-  const written = await commitAppended(
+  const { record: written, output } = await commitAppended(
     server.metricsEndpoint,
     run,
     transactions,
@@ -124,12 +128,12 @@ export async function writeBetweenVisits(
     "between visits",
   );
   const settled = await settleRecuts(server, recutsBefore, 1);
-  const { stdout } = await execFileAsync("du", ["-sk", run.stateDirectory]);
   const record = {
     ...written,
     ...settled,
     retainedEntries: (await readRecut(server.metricsEndpoint)).retainedEntries,
-    stateBytes: Number(stdout.trim().split(/\s+/u)[0]) * 1024,
+    stateBytes: stateBytes(server, run.stateDirectory),
+    lastWriteLsn: betweenVisitsLsn(output),
   };
   log(
     `between visits: re-cut ${String(record.recuts)} times; ${String(record.retainedEntries)} entries retained, ${String(record.tailEntries)} past the newest cut`,

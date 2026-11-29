@@ -330,7 +330,7 @@ impl SnapshotBuildJournal {
         if self.progress.stage == SnapshotBuildStage::Published {
             return Ok(());
         }
-        validate_timestamp_order(self.progress.last_progress_at_unix_millis, now_ms)?;
+        let now_ms = ordered_timestamp(self.progress.last_progress_at_unix_millis, now_ms)?;
         self.progress.stage = SnapshotBuildStage::Published;
         self.progress.last_progress_at_unix_millis = now_ms;
         self.progress.ended_at_unix_millis = Some(now_ms);
@@ -367,7 +367,7 @@ impl SnapshotBuildJournal {
         next: SnapshotBuildStage,
         now_ms: i64,
     ) -> Result<(), SnapshotBuildProgressError> {
-        validate_timestamp_order(self.progress.last_progress_at_unix_millis, now_ms)?;
+        let now_ms = ordered_timestamp(self.progress.last_progress_at_unix_millis, now_ms)?;
         if !valid_transition(self.progress.stage, next) {
             return Err(SnapshotBuildProgressError::InvalidTransition {
                 current: self.progress.stage,
@@ -409,7 +409,7 @@ impl SnapshotBuildJournal {
         {
             return Err(SnapshotBuildProgressError::InvalidCopyProgress);
         }
-        validate_timestamp_order(self.progress.last_progress_at_unix_millis, now_ms)?;
+        let now_ms = ordered_timestamp(self.progress.last_progress_at_unix_millis, now_ms)?;
         self.progress.tables_completed = tables_completed;
         self.progress.rows_copied = rows_copied;
         self.progress.decoded_value_bytes = decoded_value_bytes;
@@ -444,7 +444,7 @@ impl SnapshotBuildJournal {
         {
             return Err(SnapshotBuildProgressError::InvalidBarrierProgress);
         }
-        validate_timestamp_order(self.progress.last_progress_at_unix_millis, now_ms)?;
+        let now_ms = ordered_timestamp(self.progress.last_progress_at_unix_millis, now_ms)?;
         self.progress.barrier_minimum_sequence = Some(minimum_sequence);
         self.progress.barrier_head_sequence = Some(head_sequence);
         self.progress.barrier_records_scanned = records_scanned;
@@ -461,7 +461,7 @@ impl SnapshotBuildJournal {
         if is_terminal(self.progress.stage) {
             return Err(SnapshotBuildProgressError::Terminal);
         }
-        validate_timestamp_order(self.progress.last_progress_at_unix_millis, now_ms)?;
+        let now_ms = ordered_timestamp(self.progress.last_progress_at_unix_millis, now_ms)?;
         self.progress.retained_wal_bytes = Some(sample.retained_wal_bytes);
         self.progress.catalog_xid_age = Some(sample.catalog_xid_age);
         self.progress.oldest_copy_transaction_millis =
@@ -484,7 +484,7 @@ impl SnapshotBuildJournal {
         {
             return Err(SnapshotBuildProgressError::Terminal);
         }
-        validate_timestamp_order(self.progress.last_progress_at_unix_millis, now_ms)?;
+        let now_ms = ordered_timestamp(self.progress.last_progress_at_unix_millis, now_ms)?;
         self.progress.stage = SnapshotBuildStage::CleaningUp;
         self.progress.failure_code = Some(code);
         self.progress.disposition = Some(disposition);
@@ -502,7 +502,7 @@ impl SnapshotBuildJournal {
                 next: SnapshotBuildStage::Failed,
             });
         }
-        validate_timestamp_order(self.progress.last_progress_at_unix_millis, now_ms)?;
+        let now_ms = ordered_timestamp(self.progress.last_progress_at_unix_millis, now_ms)?;
         let next = if self.progress.disposition == Some(SnapshotBuildDisposition::Cancelled) {
             SnapshotBuildStage::Cancelled
         } else {
@@ -668,13 +668,12 @@ fn validate_timestamp(now_ms: i64) -> Result<(), SnapshotBuildProgressError> {
     }
 }
 
-fn validate_timestamp_order(prior: i64, now_ms: i64) -> Result<(), SnapshotBuildProgressError> {
+/// `now_ms`, or `prior` where the wall clock has stepped back since: a
+/// status's timestamps never regress, and a clock that NTP or a VM's time sync
+/// steps back fails no build.
+fn ordered_timestamp(prior: i64, now_ms: i64) -> Result<i64, SnapshotBuildProgressError> {
     validate_timestamp(now_ms)?;
-    if now_ms < prior {
-        Err(SnapshotBuildProgressError::InvalidTimestamp)
-    } else {
-        Ok(())
-    }
+    Ok(now_ms.max(prior))
 }
 
 /// Whether `progress` is written to disk: at admission, revision 0, and once
@@ -740,7 +739,7 @@ pub enum SnapshotBuildProgressError {
     UnsafeStatus(PathBuf),
     #[error("snapshot build private workspace identity is unsafe: {0}")]
     UnsafePrivateWorkDir(PathBuf),
-    #[error("snapshot build status has an invalid or regressing timestamp")]
+    #[error("snapshot build status has an invalid timestamp")]
     InvalidTimestamp,
     #[error("snapshot build status identity does not match its requested build")]
     IdentityMismatch,
@@ -790,6 +789,27 @@ mod tests {
         )
         .unwrap();
         (root, journal)
+    }
+
+    #[test]
+    fn a_wall_clock_stepped_back_holds_the_status_at_its_last_timestamp() {
+        let (_root, mut journal) = journal();
+        journal
+            .transition(SnapshotBuildStage::RetentionLeased, 1_500)
+            .unwrap();
+        journal
+            .transition(SnapshotBuildStage::Exported, 1_389)
+            .unwrap();
+        assert_eq!(journal.progress().stage, SnapshotBuildStage::Exported);
+        assert_eq!(journal.progress().last_progress_at_unix_millis, 1_500);
+        journal
+            .transition(SnapshotBuildStage::RollingForward, 1_501)
+            .unwrap();
+        assert_eq!(journal.progress().last_progress_at_unix_millis, 1_501);
+        assert!(matches!(
+            journal.transition(SnapshotBuildStage::Copying, -1),
+            Err(SnapshotBuildProgressError::InvalidTimestamp)
+        ));
     }
 
     #[test]

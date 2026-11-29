@@ -27,7 +27,8 @@ export class RssSampler {
 
   constructor(
     private readonly rootPid: number,
-    private readonly calquePid: number,
+    /** calque dev's pid on this host, or null where it is not on this host. */
+    private readonly calquePid: number | null,
   ) {}
 
   start(): void {
@@ -46,7 +47,10 @@ export class RssSampler {
           browserBytes: tree.reduce((sum, row) => sum + row.rssBytes, 0),
           browserProcesses: tree.length,
           calqueBytes:
-            rows.find((row) => row.pid === this.calquePid)?.rssBytes ?? null,
+            this.calquePid === null
+              ? null
+              : (rows.find((row) => row.pid === this.calquePid)?.rssBytes ??
+                null),
         });
       })
       .catch((error: unknown) => {

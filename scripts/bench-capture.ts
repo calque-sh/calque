@@ -180,6 +180,35 @@ export class Capture {
   }
 }
 
+/**
+ * One WebSocket as CDP reported it. Its bytes are the frames' payloads as
+ * `Network.webSocketFrameReceived` and `webSocketFrameSent` carry them, after
+ * any permessage-deflate: CDP reports no WebSocket's wire bytes.
+ * `extensions` is the handshake's Sec-WebSocket-Extensions answer, which
+ * says whether the wire carried them deflated.
+ */
+export interface SocketRecord {
+  readonly url: string;
+  status: number | null;
+  extensions: string | null;
+  framesReceived: number;
+  payloadBytesReceived: number;
+  framesSent: number;
+  payloadBytesSent: number;
+  openedMs: number;
+  closedMs: number | null;
+}
+
+/** A frame's payload bytes: text as UTF-8, binary as CDP's base64 decodes. */
+function payloadBytes(response: {
+  readonly opcode: number;
+  readonly payloadData: string;
+}): number {
+  return response.opcode === 2
+    ? Buffer.from(response.payloadData, "base64").length
+    : Buffer.byteLength(response.payloadData, "utf8");
+}
+
 /** One request as the page target's Network domain reported it. */
 export interface RequestRecord {
   readonly url: string;
@@ -255,12 +284,26 @@ export class NetworkLedger {
   documentCacheControl: string | null = null;
   #documentRequestId: string | null = null;
   readonly #requests = new Map<string, RequestRecord>();
+  readonly #sockets = new Map<string, SocketRecord>();
 
   constructor(
     cdp: Pick<CDPSession, "on">,
     private readonly url: string,
   ) {
+    this.listen(cdp);
+  }
+
+  /**
+   * Counts the requests another source of `Network` events reports, into the
+   * same table: a request one source starts and another ends is one request.
+   */
+  listen(cdp: Pick<CDPSession, "on">): void {
     cdp.on("Network.requestWillBeSent", (payload) => {
+      if (
+        this.#requests.has(payload.requestId) &&
+        payload.redirectResponse === undefined
+      )
+        return;
       this.#requests.set(payload.requestId, {
         url: redactedUrl(payload.request.url),
         method: payload.request.method,
@@ -321,6 +364,45 @@ export class NetworkLedger {
       request.state = "finished";
       request.endedMs = payload.timestamp * 1_000;
     });
+    cdp.on("Network.webSocketCreated", (payload) => {
+      this.#sockets.set(payload.requestId, {
+        url: redactedUrl(payload.url),
+        status: null,
+        extensions: null,
+        framesReceived: 0,
+        payloadBytesReceived: 0,
+        framesSent: 0,
+        payloadBytesSent: 0,
+        openedMs: hrtimeMs(),
+        closedMs: null,
+      });
+    });
+    cdp.on("Network.webSocketHandshakeResponseReceived", (payload) => {
+      const socket = this.#sockets.get(payload.requestId);
+      if (!socket) return;
+      socket.status = payload.response.status;
+      const headers = Object.entries(payload.response.headers);
+      socket.extensions =
+        headers.find(
+          ([name]) => name.toLowerCase() === "sec-websocket-extensions",
+        )?.[1] ?? null;
+    });
+    cdp.on("Network.webSocketFrameReceived", (payload) => {
+      const socket = this.#sockets.get(payload.requestId);
+      if (!socket) return;
+      socket.framesReceived += 1;
+      socket.payloadBytesReceived += payloadBytes(payload.response);
+    });
+    cdp.on("Network.webSocketFrameSent", (payload) => {
+      const socket = this.#sockets.get(payload.requestId);
+      if (!socket) return;
+      socket.framesSent += 1;
+      socket.payloadBytesSent += payloadBytes(payload.response);
+    });
+    cdp.on("Network.webSocketClosed", (payload) => {
+      const socket = this.#sockets.get(payload.requestId);
+      if (socket) socket.closedMs = hrtimeMs();
+    });
     cdp.on("Network.loadingFailed", (payload) => {
       const request = this.#requests.get(payload.requestId);
       if (!request) return;
@@ -373,6 +455,7 @@ export class NetworkLedger {
       ).length,
       decodedBodyBytes: sum(requests, (request) => request.decoded),
       byRequest: requests.map((request) => ({ ...request })),
+      webSockets: [...this.#sockets.values()].map((socket) => ({ ...socket })),
     };
   }
 }
