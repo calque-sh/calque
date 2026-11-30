@@ -1984,6 +1984,44 @@ fn a_stream_carries_each_change_until_a_newer_request_or_its_wait_ends_it() {
     fixture.drop_source();
 }
 
+/// A stop ends the open streams at once, so a page holding the longest one
+/// the protocol allows does not hold the stop past its bound.
+#[test]
+#[ignore = "requires TEST_DATABASE_URL"]
+fn a_stop_ends_the_open_streams() {
+    let _exclusive = exclusive();
+    let fixture = Fixture::new("stopstream");
+    fixture.seed();
+    let relation = fixture.relation();
+    let serving = serve(&fixture, 1);
+    let port = serving.port;
+    let grant = fixture.grant(1);
+    let plan = bootstrap(port, &grant, &relation);
+    let head = drain(port, &plan, &plan.activation_cursor);
+    let open = open_stream(
+        port,
+        plan.title_column,
+        &stream_request(&plan, &head, Duration::from_secs(120), &[]),
+    );
+    open.opens_within(SETTLE);
+    std::thread::sleep(SETTLE);
+
+    let stopping = Instant::now();
+    assert!(
+        serving.shutdown(),
+        "serve must exit cleanly on SIGTERM with a stream open"
+    );
+    let stopped = stopping.elapsed();
+    assert!(
+        stopped < Duration::from_secs(5),
+        "serve took {stopped:?} to stop with a stream open"
+    );
+    let batch = open.batch(SETTLE);
+    assert_eq!((&batch.from, &batch.through), (&head, &head), "{batch:?}");
+    open.ends_within(SETTLE);
+    fixture.drop_source();
+}
+
 /// A fenced catch-up asked for as a stream is answered with its batches back
 /// to back, each starting where the last ended, and the response ends after
 /// the batch that reaches the fence, long before its wait would end it, also

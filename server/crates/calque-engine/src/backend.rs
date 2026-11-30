@@ -245,6 +245,7 @@ struct LocalBackendInner {
     tail: Option<Arc<ChangeTail>>,
     /// One permit for each change stream held open.
     open_streams: Arc<Semaphore>,
+    changes_end: CancellationToken,
     log_batch_room: LogBatchRoom,
     artifact_resolver: LocalArtifactResolver,
     artifact_capabilities: ArtifactCapabilities,
@@ -463,6 +464,7 @@ impl LocalBackend {
                 log_readers: config.log_readers,
                 tail,
                 open_streams: Arc::new(Semaphore::new(config.max_open_streams)),
+                changes_end: CancellationToken::new(),
                 log_batch_room: LogBatchRoom::new(LOG_BATCH_ROOM_BYTES),
                 artifact_resolver: config.artifact_resolver,
                 artifact_capabilities: ArtifactCapabilities::new(plan_key, generation),
@@ -522,6 +524,12 @@ impl LocalBackend {
         }
         self.cancel_reencode();
         self.wake_builds_for_revocation();
+    }
+
+    /// Ends every open change stream and parked long-poll at once, and every
+    /// one opened after, as calque stops.
+    pub fn end_change_streams(&self) {
+        self.inner.changes_end.cancel();
     }
 
     fn retired(&self) -> bool {

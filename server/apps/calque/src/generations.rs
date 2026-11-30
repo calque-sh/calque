@@ -211,6 +211,10 @@ pub(crate) async fn serve_generations<S: GenerationSource>(
             .into_future(),
     );
     let (serving, served) = supervise(source, first, routes, stop, &mut server).await;
+    // The graceful shutdown waits for every open response.
+    if let Some(generation) = &serving {
+        generation.backend.end_change_streams();
+    }
     server_stop.cancel();
     let result = match served {
         Some(joined) => joined,

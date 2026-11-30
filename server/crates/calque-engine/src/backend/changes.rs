@@ -495,6 +495,7 @@ impl LocalBackend {
             tokio::select! {
                 _ = wakes.changed(tail_fresh) => {}
                 () = parked.superseded() => {}
+                () = self.inner.changes_end.cancelled() => {}
                 () = tokio::time::sleep(bounded_wait) => {}
             }
         }
@@ -581,9 +582,10 @@ impl LocalBackend {
     /// Writes a batch each time the head moves, or for a fenced stream each
     /// batch at once, until the stream's deadline, a newer request of its
     /// plan, a batch that ends on a revocation barrier, a fenced batch that
-    /// reaches the fence, a refused build, or the client leaving. The client's
-    /// next request meets a refusal with its status, so the stream ends after
-    /// its last complete batch rather than carrying an error.
+    /// reaches the fence, a refused build, calque stopping, or the client
+    /// leaving. The client's next request meets a refusal with its status, so
+    /// the stream ends after its last complete batch rather than carrying an
+    /// error.
     ///
     /// `stream` is dropped before `sender`, so the stream's place among the
     /// open streams is free by the time its body ends.
@@ -601,6 +603,7 @@ impl LocalBackend {
                     biased;
                     () = sender.closed() => return,
                     () = stream.parked.superseded() => break,
+                    () = self.inner.changes_end.cancelled() => break,
                     () = &mut deadline => break,
                     woke = stream.wakes.changed(tail_fresh) => if !woke { break },
                 }
@@ -614,6 +617,7 @@ impl LocalBackend {
                 biased;
                 () = sender.closed() => return,
                 () = stream.parked.superseded() => break,
+                () = self.inner.changes_end.cancelled() => break,
                 () = &mut deadline => break,
                 built = self.build_under_fence(
                     &stream.incoming,
@@ -654,6 +658,7 @@ impl LocalBackend {
             tokio::select! {
                 biased;
                 () = stream.parked.superseded() => break,
+                () = self.inner.changes_end.cancelled() => break,
                 () = &mut deadline => break,
                 sent = sender.send(batch.chunks) => if sent.is_err() { return },
             }
