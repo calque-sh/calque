@@ -605,6 +605,7 @@ impl LocalBackend {
                     woke = stream.wakes.changed(tail_fresh) => if !woke { break },
                 }
             }
+            let woke = delivery_stamp();
             // Each build asks again whether the grant stands, for the
             // revocation ceiling and for the acknowledgeable receipts, as a
             // long-poll's second build does.
@@ -621,6 +622,7 @@ impl LocalBackend {
                     now,
                 ) => built,
             };
+            let built_at = delivery_stamp();
             let batch = match built {
                 Ok((batch, _)) => batch,
                 Err(error) => {
@@ -636,12 +638,36 @@ impl LocalBackend {
                 continue;
             }
             let last = batch.revocation_barrier_emitted || batch.reached_requested_fence;
+            let carried = tracing::enabled!(target: "calque::delivery", tracing::Level::DEBUG)
+                .then(|| {
+                    let codec = self.inner.activated.cursor_codec();
+                    let sequence = |cursor: &OpaqueCursor| {
+                        codec.decode(cursor).map_or(0, |position| position.sequence)
+                    };
+                    (
+                        sequence(&stream.request.from_cursor_exclusive),
+                        sequence(&batch.through_cursor_inclusive),
+                        batch.chunks.iter().map(Bytes::len).sum::<usize>(),
+                    )
+                });
             stream.request.from_cursor_exclusive = batch.through_cursor_inclusive;
             tokio::select! {
                 biased;
                 () = stream.parked.superseded() => break,
                 () = &mut deadline => break,
                 sent = sender.send(batch.chunks) => if sent.is_err() { return },
+            }
+            if let Some((from, through, bytes)) = carried {
+                tracing::debug!(
+                    target: "calque::delivery",
+                    event = "stream",
+                    woke,
+                    built = built_at,
+                    handed = delivery_stamp(),
+                    from,
+                    through,
+                    bytes,
+                );
             }
             stream.unsent = None;
             if last {

@@ -445,6 +445,7 @@ pub(crate) async fn follow<R>(
         let Some(held) = tail.upgrade() else {
             return;
         };
+        let started = crate::backend::delivery_stamp();
         let read = {
             let reading = async {
                 let reader = readers.acquire().await?;
@@ -471,6 +472,7 @@ pub(crate) async fn follow<R>(
                     target: "calque::delivery",
                     event = "tail",
                     head = held.head(),
+                    started,
                     at = crate::backend::delivery_stamp(),
                 );
                 held.notify();

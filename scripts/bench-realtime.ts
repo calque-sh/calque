@@ -396,6 +396,11 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
       const prober = new PsqlSession(run.sourceEnvironment, "bench-probe");
       const setup = probeSessionSql(run.options.dataset);
       if (setup.length > 0) await prober.run(setup, "bench-probe-setup");
+      if (run.tap !== null)
+        runSql(
+          "ALTER SYSTEM SET track_wal_io_timing = on;\nSELECT pg_reload_conf();\n",
+          run.adminEnvironment,
+        );
       if (run.options.backgroundClients !== undefined) {
         log(
           `starting ${String(run.options.backgroundClients)} background clients`,
@@ -872,6 +877,7 @@ async function probe(
   const wallShiftMs = (await readWallDriftMs(session.page)) - wallDriftAtLoadMs;
   session.network.wallShiftMs = wallShiftMs;
   const drift = new DriftAtChanges(() => readWallDriftMs(session.page), frames);
+  let xid: number | null = null;
   await prober.run(
     `BEGIN;\n${probeInsertSql(run.options.dataset, k)}`,
     `bench-probe-${String(k)}-begin`,
@@ -884,6 +890,11 @@ async function probe(
     if (!hex?.trim())
       throw new Error(`probe ${String(k)}'s row has no message to mark`);
     await run.tap.watch(k, Buffer.from(hex.trim(), "hex"));
+    const [id] = await prober.query(
+      "SELECT pg_current_xact_id()::text::bigint % 4294967296;\n",
+      `bench-probe-${String(k)}-xid`,
+    );
+    xid = Number(id?.trim());
   }
   const tBefore = hrtimeMs();
   await prober.run("COMMIT;\n", `bench-probe-${String(k)}-commit`);
@@ -991,7 +1002,8 @@ async function probe(
     expectedGridRows: expectedRows,
     judgement: judgementRecord(judgement),
     publications,
-    split: run.tap === null ? null : { leftMs: run.tap.seen(k), publishedMs },
+    split:
+      run.tap === null ? null : { leftMs: run.tap.seen(k), publishedMs, xid },
     frames: framesRecord(window),
   };
 }
@@ -1039,14 +1051,16 @@ interface WalReading {
   readonly walBytes: number;
   readonly writes: number;
   readonly fsyncs: number;
+  readonly writeMs: number;
+  readonly fsyncMs: number;
   readonly postgresCpuSeconds: number | null;
 }
 
 /** The source cluster's WAL counters: pg_stat_wal's and the wal rows of pg_stat_io. */
 function readWal(run: Run): WalReading {
   const atMs = hrtimeMs();
-  const [walRecords, walBytes, writes, fsyncs] = runSql(
-    "SELECT w.wal_records, w.wal_bytes, io.writes, io.fsyncs FROM pg_stat_wal w, (SELECT coalesce(sum(writes), 0) AS writes, coalesce(sum(fsyncs), 0) AS fsyncs FROM pg_stat_io WHERE object = 'wal') io;\n",
+  const [walRecords, walBytes, writes, fsyncs, writeMs, fsyncMs] = runSql(
+    "SELECT w.wal_records, w.wal_bytes, io.writes, io.fsyncs, io.write_time, io.fsync_time FROM pg_stat_wal w, (SELECT coalesce(sum(writes), 0) AS writes, coalesce(sum(fsyncs), 0) AS fsyncs, coalesce(sum(write_time), 0) AS write_time, coalesce(sum(fsync_time), 0) AS fsync_time FROM pg_stat_io WHERE object = 'wal') io;\n",
     run.adminEnvironment,
   )
     .trim()
@@ -1058,6 +1072,8 @@ function readWal(run: Run): WalReading {
     walBytes: walBytes ?? Number.NaN,
     writes: writes ?? Number.NaN,
     fsyncs: fsyncs ?? Number.NaN,
+    writeMs: writeMs ?? Number.NaN,
+    fsyncMs: fsyncMs ?? Number.NaN,
     postgresCpuSeconds: run.postgres.cpuSeconds(null),
   };
 }

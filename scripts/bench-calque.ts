@@ -135,12 +135,17 @@ export function startCalque(
             `${container.volume}:${CONTAINER_VOLUME_PATH}`,
             "-e",
             "CALQUE_DATABASE_URL",
+            ...(environment.RUST_LOG === undefined ? [] : ["-e", "RUST_LOG"]),
             container.image,
             ...arguments_,
           ],
           {
             cwd: root,
-            env: { ...process.env, CALQUE_DATABASE_URL: container.databaseUrl },
+            env: {
+              ...process.env,
+              CALQUE_DATABASE_URL: container.databaseUrl,
+              RUST_LOG: environment.RUST_LOG,
+            },
             stdio: ["ignore", fd, fd],
             detached: true,
           },

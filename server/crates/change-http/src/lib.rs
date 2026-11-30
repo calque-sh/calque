@@ -233,6 +233,7 @@ fn stream_response(stream: ChangeStream, encoder: Option<ZstdEncoder>) -> Respon
                     head.chain(
                         stream::unfold(rest, |mut rest| async move {
                             let batch = rest.recv().await?;
+                            framed(batch.iter().map(Bytes::len).sum(), false);
                             Some((stream::iter(batch.into_iter().map(Ok)), rest))
                         })
                         .flatten(),
@@ -342,15 +343,33 @@ fn zstd_body(
                     None => None,
                 },
             };
+            let bytes = batch
+                .as_ref()
+                .map(|batch| batch.iter().map(Bytes::len).sum::<usize>());
             let compressed = tokio::task::spawn_blocking(move || compress(encoder, batch))
                 .await
                 .unwrap_or_else(|error| Err(io::Error::other(error)));
+            if let (Some(bytes), Ok(_)) = (bytes, &compressed) {
+                framed(bytes, true);
+            }
             Some(match compressed {
                 Ok((encoder, bytes)) => (Ok(bytes), (encoder, first, rest)),
                 Err(error) => (Err(error), (None, first, rest)),
             })
         },
     ))
+}
+
+fn framed(bytes: usize, compressed: bool) {
+    tracing::debug!(
+        target: "calque::delivery",
+        event = "framed",
+        at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| u64::try_from(elapsed.as_micros()).unwrap_or(0)),
+        bytes,
+        compressed,
+    );
 }
 
 /// Writes and flushes one batch, or with none left ends the frame. The

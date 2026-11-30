@@ -760,7 +760,17 @@ impl DurableAppender for ReceiptMarkingAppender {
         .map_err(|error| AppendFailure::Other(Box::new(error)))?;
         self.observer
             .observe(PersistentIngestBoundary::BeforeCanonicalAppend);
+        let xids =
+            tracing::enabled!(target: "calque::delivery", tracing::Level::DEBUG).then(|| {
+                entries
+                    .iter()
+                    .map(|entry| entry.key().postgres_xid.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            });
+        let started = unix_micros();
         let outcomes = self.log.append_group(entries, checkpoint)?;
+        let durable = unix_micros();
         if outcomes.len() != receipts.len() {
             return Err(AppendFailure::CanonicalLog(LogError::PostgresHeadCorrupt));
         }
@@ -770,6 +780,16 @@ impl DurableAppender for ReceiptMarkingAppender {
             .find(|outcome| matches!(outcome, AppendOutcome::Appended(_)))
         {
             self.observer.observe_durable_append(position);
+            if let Some(xids) = xids {
+                tracing::debug!(
+                    target: "calque::delivery",
+                    event = "durable",
+                    started,
+                    durable,
+                    head = position.sequence,
+                    xids,
+                );
+            }
         }
         self.observer.observe_appended_entries(
             outcomes
@@ -1144,7 +1164,13 @@ where
                     && u64::from(authorized.wal_end()) == ack_lsn;
                 stats.last_canonical_position = Some(authorized.canonical_position().clone());
             }
-            stamps.appended(transactions);
+            stamps.appended(
+                transactions,
+                stats
+                    .last_canonical_position
+                    .as_ref()
+                    .map_or(0, |position| position.sequence),
+            );
             if !checkpoint_is_durable {
                 observer.observe(PersistentIngestBoundary::BeforeCheckpoint);
                 authority.advance_durable_canonical_lsn(lease, ack_lsn)?;
@@ -1441,7 +1467,7 @@ impl DeliveryStamps {
         }
     }
 
-    fn appended(&self, transactions: usize) {
+    fn appended(&self, transactions: usize, head: u64) {
         tracing::debug!(
             target: "calque::delivery",
             event = "append",
@@ -1451,6 +1477,7 @@ impl DeliveryStamps {
             received = self.received,
             appended = unix_micros(),
             transactions,
+            head,
         );
     }
 }
