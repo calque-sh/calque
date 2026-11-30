@@ -33,17 +33,10 @@ pub(crate) struct Generation {
 }
 
 impl Generation {
-    /// Stops serving: the backend is retired, so a change request under one of
-    /// its plans is refused and no build publishes, then the background work
-    /// and the runtime stop.
-    pub(crate) async fn retire<E: CommandError>(self) -> Result<(), E> {
-        self.backend.retire().await;
-        self.stop().await
-    }
-
-    /// Stops the background work and the runtime as the process stops. A
-    /// retirement would first wait out the writes and builds in flight, which
-    /// hang on a PostgreSQL that stopped answering.
+    /// Stops the background work and the runtime as the process stops, or
+    /// once the backend is retired. A retirement would first wait out the
+    /// writes and builds in flight, which hang on a PostgreSQL that stopped
+    /// answering.
     async fn stop<E: CommandError>(self) -> Result<(), E> {
         self.cancellation.cancel();
         shutdown_runtime(self.runtime).await
@@ -202,15 +195,24 @@ pub(crate) async fn serve_generations<S: GenerationSource>(
     routes: &GenerationRoutes,
     listener: HttpListener,
     router: Router,
-    stop: impl Future<Output = ()>,
+    stop: impl Future<Output = ()> + Send + 'static,
 ) -> (Result<(), S::Error>, Option<Generation>) {
+    let stop_requested = CancellationToken::new();
+    tokio::spawn({
+        let stop_requested = stop_requested.clone();
+        async move {
+            bounded_stop(stop).await;
+            stop_requested.cancel();
+        }
+    });
     let server_stop = CancellationToken::new();
     let mut server = tokio::spawn(
         axum::serve(listener, router)
-            .with_graceful_shutdown(bounded_stop(server_stop.clone().cancelled_owned()))
+            .with_graceful_shutdown(server_stop.clone().cancelled_owned())
             .into_future(),
     );
-    let (serving, served) = supervise(source, first, routes, stop, &mut server).await;
+    let (serving, served, left_behind) =
+        supervise(source, first, routes, &stop_requested, &mut server).await;
     // The graceful shutdown waits for every open response.
     if let Some(generation) = &serving {
         generation.backend.end_change_streams();
@@ -224,18 +226,23 @@ pub(crate) async fn serve_generations<S: GenerationSource>(
         Ok(result) => result.map_err(S::Error::from),
         Err(error) => Err(S::Error::blocking_task(error.to_string())),
     };
-    (result, serving)
+    (
+        result.and_then(|()| left_behind.map_or(Ok(()), Err)),
+        serving,
+    )
 }
 
 type Served = Result<std::io::Result<()>, tokio::task::JoinError>;
+
+type Supervised<E> = (Option<Generation>, Option<Served>, Option<E>);
 
 async fn supervise<S: GenerationSource>(
     source: &mut S,
     first: FirstGeneration,
     routes: &GenerationRoutes,
-    stop: impl Future<Output = ()>,
+    stop: &CancellationToken,
     server: &mut tokio::task::JoinHandle<std::io::Result<()>>,
-) -> (Option<Generation>, Option<Served>) {
+) -> Supervised<S::Error> {
     // `moving` is `Some(force)` while the source is to move; `force` moves it
     // even when its catalog shows nothing to move for.
     let (mut serving, mut moving, mut last_refusal) = match first {
@@ -247,11 +254,11 @@ async fn supervise<S: GenerationSource>(
     };
     let mut tick = tokio::time::interval(SUPERVISE_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    tokio::pin!(stop);
+    let mut left_behind = None;
     loop {
         tokio::select! {
-            () = &mut stop => return (serving, None),
-            joined = &mut *server => return (serving, Some(joined)),
+            () = stop.cancelled() => return (serving, None, left_behind),
+            joined = &mut *server => return (serving, Some(joined), left_behind),
             _ = tick.tick() => {}
         }
         if source.configuration_changed() {
@@ -277,14 +284,24 @@ async fn supervise<S: GenerationSource>(
         };
         if let Some(generation) = serving.take() {
             routes.replace(source.between_generations(BetweenGenerations::Preparing));
+            // A stop skips the retirement, which waits on writes a frozen PostgreSQL holds.
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => return (Some(generation), None, None),
+                () = generation.backend.retire() => {}
+            }
             // A generation that stopped on a schema change fails its stop with
             // that change, which the move has already printed.
-            match generation.retire::<S::Error>().await {
+            match generation.stop::<S::Error>().await {
                 Err(error) if !error.moves_schema() => {
                     tracing::warn!(%error, "stopping the retired schema generation failed");
+                    left_behind = Some(error);
                 }
                 _ => {}
             }
+        }
+        if stop.is_cancelled() {
+            return (None, None, left_behind);
         }
         match start(source, force_move).await {
             Ok(generation) => {
@@ -296,6 +313,7 @@ async fn supervise<S: GenerationSource>(
                 serving = Some(generation);
                 moving = None;
                 last_refusal = None;
+                left_behind = None;
             }
             Err(error) => {
                 let suspended = error.suspends_schema();

@@ -214,7 +214,8 @@ const STOP_BOUND: Duration = Duration::from_secs(10);
 /// Resolves when `requested` does, and bounds the stop that follows. A
 /// PostgreSQL that stops answering can hold a query, and the stop with it,
 /// forever; a process still running `STOP_BOUND` after the request exits
-/// without finishing the stop.
+/// without finishing the stop. It is polled on a task of its own, so the bound
+/// starts at the request even while the supervisor is busy with a move.
 pub(crate) async fn bounded_stop(requested: impl Future<Output = ()>) {
     requested.await;
     let watchdog = std::thread::Builder::new()

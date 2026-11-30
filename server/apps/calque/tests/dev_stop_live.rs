@@ -973,6 +973,59 @@ fn a_schema_generation_move_ends_the_open_streams() {
     );
 }
 
+/// A SIGTERM that arrives while the source moves to its next schema
+/// generation, with PostgreSQL frozen, is acted on at once rather than once
+/// the move's stop and start give up on PostgreSQL. The retired generation's
+/// stop cannot release its lease, so `dev` exits 1 before `STOP_BOUND` and
+/// says the cleanup failed, as it does for any stop that cannot release it.
+#[test]
+#[ignore = "requires TEST_DATABASE_URL"]
+fn dev_stops_within_its_stop_bound_while_it_moves_to_its_next_schema_generation() {
+    let _one = exclusive();
+    let fixture = Fixture::create();
+    let relation = format!("public.{}", fixture.table);
+    Client::connect(&database_url(), NoTls)
+        .unwrap()
+        .batch_execute(&format!(
+            "ALTER TABLE {relation} ADD COLUMN note text NOT NULL DEFAULT ''"
+        ))
+        .unwrap();
+    let config = fixture.manifest(&["id", "title"]);
+    let proxy = Proxy::start();
+    let mut dev = Dev::launch(
+        &fixture,
+        &["--config", config.to_str().unwrap()],
+        &proxy.url,
+    );
+
+    proxy.freeze();
+    fixture.manifest(&["id", "title", "note"]);
+    dev.prints_within(
+        "Configuration changed: moving to the next schema generation",
+        Duration::from_secs(10),
+    );
+    dev.signal("-TERM");
+    let (status, took) = dev.exit_within(STOP_BOUND + Duration::from_secs(20));
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "{status} after {took:?}: {:#?}",
+        dev.stderr()
+    );
+    assert!(took < STOP_BOUND, "{took:?}: {:#?}", dev.stderr());
+    let exited = Instant::now();
+    while dev.stderr().last().map(String::as_str)
+        != Some("calque: persistent CDC session cleanup failed")
+    {
+        assert!(
+            exited.elapsed() < Duration::from_secs(2),
+            "{:#?}",
+            dev.stderr()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Opens a live change stream of `plan` from its activation cursor that may
 /// stay open for `wait`, and reads its response to the end on a thread of its
 /// own, which sends the whole response once it ends.
