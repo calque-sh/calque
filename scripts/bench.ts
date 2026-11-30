@@ -316,7 +316,12 @@ async function main(arguments_: readonly string[]): Promise<void> {
       // The page's dependencies, then the page with the entry that publishes
       // what this reads on `globalThis.__incidents`.
       runChecked("pnpm", ["--filter", "@calque/incidents^...", "build"]);
-      runChecked("pnpm", ["--filter", "@calque/incidents", "build:harness"]);
+      runChecked("pnpm", [
+        "--filter",
+        "@calque/incidents",
+        "build:harness",
+        ...(options.diagnostic ? ["--sourcemap"] : []),
+      ]);
     }
     // Another sync server's page loads no artifact of calque's.
     const decoder =

@@ -68,6 +68,7 @@ import {
   resourceTotals,
 } from "./bench-page.ts";
 import { runSql } from "./bench-postgres.ts";
+import { PROFILE_TRACE_CATEGORIES } from "./bench-profile.ts";
 import {
   log,
   redactedUrl,
@@ -656,11 +657,7 @@ async function measuredSample(
     if (kind === "traced")
       await session.browser.startTracing(session.page, {
         categories: run.options.diagnostic
-          ? [
-              ...TRACE_CATEGORIES,
-              "blink.user_timing",
-              "disabled-by-default-v8.cpu_profiler",
-            ]
+          ? PROFILE_TRACE_CATEGORIES
           : TRACE_CATEGORIES,
       });
     stalls.start();

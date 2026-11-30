@@ -1038,7 +1038,7 @@ const OPEN_BRACKET = 0x5b;
 const CLOSE_BRACKET = 0x5d;
 
 /** The text of each object in the trace's event array, in order. */
-function* traceEventTexts(json: Buffer): Generator<string> {
+export function* traceEventTexts(json: Buffer): Generator<string> {
   const head = json.subarray(0, 64).toString("utf8").trimStart();
   const key = json.indexOf('"traceEvents"');
   const open = head.startsWith("[")

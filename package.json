@@ -18,6 +18,7 @@
     "demo:e2e:resnapshot": "node --import ./scripts/register.mjs scripts/demo-resnapshot-e2e.ts",
     "demo:smoke": "node --import ./scripts/register.mjs scripts/demo-smoke.ts",
     "bench": "exec node --import ./scripts/register.mjs scripts/bench.ts",
+    "bench:profile": "node --import ./scripts/register.mjs scripts/bench-profile.ts",
     "bench:fetch-browser": "node --import ./scripts/register.mjs scripts/bench-fetch-browser.ts",
     "incidents": "exec node --import ./scripts/register.mjs scripts/incidents.ts",
     "record:incidents": "node --import ./scripts/register.mjs scripts/record-incidents.ts",
@@ -51,6 +52,7 @@
   "devDependencies": {
     "@calque/config": "workspace:*",
     "@calque/grant": "workspace:*",
+    "@jridgewell/trace-mapping": "0.3.31",
     "@types/negotiator": "0.6.5",
     "@types/node": "24",
     "@types/pg": "8.23.1",

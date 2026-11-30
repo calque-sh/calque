@@ -73,6 +73,7 @@ import {
   startEngagement,
 } from "./bench-page.ts";
 import { PsqlSession, runSql } from "./bench-postgres.ts";
+import { PROFILED_PROBES, startProfile, stopProfile } from "./bench-profile.ts";
 import { log, writeRecord } from "./bench-record.ts";
 import {
   achievedTransactionsPerSecond,
@@ -456,6 +457,7 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
       const clockPassed = clock.passed;
       const driftAtLoad = wallDriftAtLoadMs;
       let engagementStart: EngagementStart | null = null;
+      let profiling = false;
       try {
         engagementStart = await startEngagement(session.page);
         const ran = await takeSamples(
@@ -470,6 +472,10 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
           async (k) => {
             if (voiding.reason !== null)
               throw new NetworkMemoryVoid(voiding.reason);
+            if (run.options.diagnostic && k === run.plan.probeWarmups) {
+              await startProfile(session);
+              profiling = true;
+            }
             const record = await probe(
               run,
               session,
@@ -478,6 +484,14 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
               clockPassed,
               driftAtLoad,
             );
+            if (
+              profiling &&
+              (record.timedOut ||
+                k === run.plan.probeWarmups + PROFILED_PROBES - 1)
+            ) {
+              profiling = false;
+              await stopProfile(run, session);
+            }
             if (!record.timedOut) await delay(250);
             return record;
           },
@@ -566,6 +580,7 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
         if (!(error instanceof NetworkMemoryVoid))
           sessionFailure = `a probe failed: ${error instanceof Error ? error.message : String(error)}`;
       } finally {
+        if (profiling) await stopProfile(run, session).catch(() => undefined);
         if (engagementStart !== null)
           engagement = await readEngagement(
             session.page,
