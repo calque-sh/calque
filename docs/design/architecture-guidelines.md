@@ -48,7 +48,7 @@ The rest of this document is the target. These parts of it are not built:
   route answers `200` with `private, no-store` (`serve_artifact` in
   `server/crates/calque-engine/src/artifacts.rs`), and the change stream holds
   each change response open only for the plan's long-poll wait, which `calque`
-  serves as 1 s (`LOCAL_LONG_POLL_TIMEOUT_MS` in
+  serves as 30 s (`LOCAL_LONG_POLL_TIMEOUT_MS` in
   `server/crates/calque-engine/src/limits.rs`), then asks again
   (`client/packages/worker/src/columnar-live.ts`).
 - Live delivery to many clients whose cost does not grow with them: one

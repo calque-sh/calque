@@ -2,6 +2,7 @@
 /** What the runner reads from the incident-operations page: its probe, paint log, publications and change requests. */
 import type { Page } from "playwright";
 import type { Bucket, OraclePage } from "./bench-oracle.ts";
+import { mapEpochSecondsToMonotonicMilliseconds } from "./bench-frames.ts";
 
 /** Run in every document before its own scripts, to record its long tasks. */
 export const LONG_TASK_SCRIPT = `globalThis.__benchLongTasks = [];
@@ -319,6 +320,15 @@ export interface Engagement extends ChangeTraffic {
   readonly resourceEntries: number;
   readonly resourceBufferSize: number;
   readonly spanMs: number;
+  /** Each change request on the frame clock, by start; null without the clock's offset. */
+  readonly changeSpans: readonly ChangeSpan[] | null;
+}
+
+/** One `/v1/changes` request, from its start to its response's end, on the frame clock. */
+export interface ChangeSpan {
+  readonly startMs: number;
+  readonly endMs: number;
+  readonly status: number;
 }
 
 /**
@@ -396,8 +406,9 @@ export function startEngagement(page: Page): Promise<EngagementStart> {
 export async function readEngagement(
   page: Page,
   start: EngagementStart,
+  monotonicMinusEpochSeconds: number | null,
 ): Promise<Engagement> {
-  const { changes, ...reading } = await page.evaluate(
+  const { changes, timeOrigin, ...reading } = await page.evaluate(
     ({ atMs, publications, size }) => {
       const entries = performance.getEntriesByType(
         "resource",
@@ -424,11 +435,36 @@ export async function readEngagement(
         resourceEntries: entries.length,
         resourceBufferSize: size,
         spanMs: performance.now() - atMs,
+        timeOrigin: performance.timeOrigin,
       };
     },
     { ...start, size: ENGAGEMENT_RESOURCE_BUFFER },
   );
-  return { ...changeTraffic(changes), ...reading };
+  return {
+    ...changeTraffic(changes),
+    ...reading,
+    changeSpans: onFrameClock(changes, timeOrigin, monotonicMinusEpochSeconds),
+  };
+}
+
+function onFrameClock(
+  changes: readonly ChangeEntry[],
+  timeOrigin: number,
+  monotonicMinusEpochSeconds: number | null,
+): ChangeSpan[] | null {
+  if (monotonicMinusEpochSeconds === null) return null;
+  const at = (time: number) =>
+    mapEpochSecondsToMonotonicMilliseconds(
+      (timeOrigin + time) / 1_000,
+      monotonicMinusEpochSeconds,
+    );
+  return [...changes]
+    .sort((a, b) => a.startTime - b.startTime)
+    .map((entry) => ({
+      startMs: at(entry.startTime),
+      endMs: at(entry.responseEnd),
+      status: entry.responseStatus,
+    }));
 }
 
 export function engagementLine(engagement: Engagement | null): string {

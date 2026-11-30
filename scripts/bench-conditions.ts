@@ -505,11 +505,11 @@ export function parseBenchArguments(
   };
 }
 
-/** `--judged`'s value: a whole number of samples from 1 to 30. */
+/** `--judged`'s value: a whole number of samples from 1 to 90. */
 export function parseJudged(text: string): number {
   const count = /^[0-9]+$/u.test(text) ? Number(text) : Number.NaN;
-  if (!Number.isSafeInteger(count) || count < 1 || count > 30)
-    throw new Error("--judged takes a whole number of samples from 1 to 30");
+  if (!Number.isSafeInteger(count) || count < 1 || count > 90)
+    throw new Error("--judged takes a whole number of samples from 1 to 90");
   return count;
 }
 

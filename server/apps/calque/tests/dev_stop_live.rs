@@ -30,6 +30,8 @@ use std::{
 
 use calque_engine::{LocalNames, StateStore};
 use postgres::{Client, NoTls};
+use prost::Message as _;
+use sync_protocol::change;
 
 const DATABASE_ENV: &str = "CALQUE_LIVE_DEV_STOP_DATABASE_URL";
 const READY_TIMEOUT: Duration = Duration::from_secs(300);
@@ -915,6 +917,113 @@ fn served_artifact(port: u16, bearer: &str, relations: &[String]) -> (serde_json
     assert_eq!(status, 200);
     assert_eq!(&artifact[..8], b"CALQART1");
     (plan, artifact)
+}
+
+/// A move to the next schema generation ends the streams the retired one
+/// held open, rather than leaving each page to wait out its stream before it
+/// learns to bootstrap again. PostgreSQL freezes first, so the next
+/// generation cannot start and nothing it writes can end the stream instead.
+#[test]
+#[ignore = "requires TEST_DATABASE_URL"]
+fn a_schema_generation_move_ends_the_open_streams() {
+    let _one = exclusive();
+    let fixture = Fixture::create();
+    let relation = format!("public.{}", fixture.table);
+    Client::connect(&database_url(), NoTls)
+        .unwrap()
+        .batch_execute(&format!(
+            "ALTER TABLE {relation} ADD COLUMN note text NOT NULL DEFAULT ''"
+        ))
+        .unwrap();
+    let config = fixture.manifest(&["id", "title"]);
+    let proxy = Proxy::start();
+    let dev = Dev::launch(
+        &fixture,
+        &["--config", config.to_str().unwrap()],
+        &proxy.url,
+    );
+    let (plan, _) = served_artifact(dev.port, &fixture.bearer(), std::slice::from_ref(&relation));
+    let ended = open_change_stream(dev.port, &plan, Duration::from_secs(120));
+    thread::sleep(Duration::from_secs(2));
+    assert!(
+        ended.try_recv().is_err(),
+        "the stream ended before the move"
+    );
+
+    proxy.freeze();
+    fixture.manifest(&["id", "title", "note"]);
+    dev.prints_within(
+        "Configuration changed: moving to the next schema generation",
+        Duration::from_secs(10),
+    );
+    let moving = Instant::now();
+    let response = ended
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap_or_else(|_| {
+            panic!(
+                "the stream was still open {:?} into the move: {:#?}",
+                moving.elapsed(),
+                dev.stderr()
+            )
+        });
+    assert!(
+        response.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+}
+
+/// Opens a live change stream of `plan` from its activation cursor that may
+/// stay open for `wait`, and reads its response to the end on a thread of its
+/// own, which sends the whole response once it ends.
+fn open_change_stream(
+    port: u16,
+    plan: &serde_json::Value,
+    wait: Duration,
+) -> mpsc::Receiver<Vec<u8>> {
+    let text = |value: &serde_json::Value| value.as_str().unwrap().to_owned();
+    let request = change::ChangeRequest {
+        protocol_version: 1,
+        from_cursor_exclusive: Some(change::Cursor {
+            token: text(&plan["activationCursor"]).into_bytes(),
+        }),
+        through_cursor_inclusive: None,
+        tables: vec![change::TableSubscription {
+            table_id: text(&plan["artifacts"][0]["runtime"]["tables"][0]["tableId"]),
+            shard_snapshot_cursor: None,
+        }],
+        authorization_scope_token: text(&plan["authorization"]["scopeToken"]).into_bytes(),
+        max_batch_bytes: 4 * 1024 * 1024,
+        max_transactions: 512,
+        long_poll_timeout_ms: u32::try_from(wait.as_millis()).unwrap(),
+        client_instance_id: "dev-artifact-live".to_owned(),
+        device_id: "dev-artifact-live-device".to_owned(),
+        pending_mutation_ids: Vec::new(),
+        accept_transaction_fragmentation: true,
+        accept_revocation_barrier: true,
+        plan_id: text(&plan["planId"]),
+        stream: true,
+        accept_compacted_batches: false,
+    }
+    .encode_to_vec();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(wait * 2)).unwrap();
+    write!(
+        stream,
+        "POST /v1/changes HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nconnection: close\r\n\
+         content-type: application/vnd.calque.change.v1+protobuf\r\n\
+         content-length: {}\r\n\r\n",
+        request.len()
+    )
+    .unwrap();
+    stream.write_all(&request).unwrap();
+    let (sender, ended) = mpsc::channel();
+    thread::spawn(move || {
+        let mut response = Vec::new();
+        let _ = stream.read_to_end(&mut response);
+        let _ = sender.send(response);
+    });
+    ended
 }
 
 /// With a manifest, `dev` publishes each table with a column list naming

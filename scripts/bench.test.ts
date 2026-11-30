@@ -26,6 +26,7 @@ import {
   loadTransactionsPerSecond,
   parseBenchArguments,
   parseClientCount,
+  parseJudged,
   parseLoadRate,
   parseTail,
   parseRecutMinInterval,
@@ -47,6 +48,7 @@ import {
   artifactRetryMarks,
   changeTraffic,
   engagementLine,
+  readEngagement,
 } from "./bench-page.ts";
 import { bootstrapElement } from "./bench-page-server.ts";
 import {
@@ -328,6 +330,15 @@ test("--load-rate sets a realtime-only run's writer and leaves the run unjudged"
   assert.equal(parseLoadRate("1000"), 1_000);
   for (const bad of ["0", "1001", "-5", "2.5", "1e2", "ten", ""])
     assert.throws(() => parseLoadRate(bad), /whole number/u, bad);
+});
+
+test("--judged sets a realtime-only run's probes, up to 90", () => {
+  const options = parseBenchArguments(["--realtime-only", "--judged", "90"]);
+  assert.equal(options.judged, 90);
+  assert.equal(benchPlan(false, true, false, 90).probes, 90);
+  assert.equal(parseJudged("1"), 1);
+  for (const bad of ["0", "91", "-5", "2.5", "1e1", "ten", ""])
+    assert.throws(() => parseJudged(bad), /from 1 to 90/u, bad);
 });
 
 test("--tail writes before the reference pass and leaves the run unjudged", () => {
@@ -2106,10 +2117,44 @@ test("change traffic counts statuses and finds the longest request and the longe
       resourceEntries: 9,
       resourceBufferSize: 100_000,
       spanMs: 1_250,
+      changeSpans: null,
     }),
     "engagement: 4 change requests (0 x1, 200 x2, 503 x2) and 2 publications over 1.3 s; longest request 40.0 ms, longest gap between requests 200.0 ms; 9 of 100000 resource entries held",
   );
   assert.equal(engagementLine(null), "engagement: not read");
+});
+
+test("the engagement reading puts each change request on the frame clock, by start", async () => {
+  const page = {
+    evaluate: async () => ({
+      changes: [
+        { startTime: 2_040, responseEnd: 3_040, responseStatus: 200 },
+        { startTime: 1_000, responseEnd: 2_000, responseStatus: 200 },
+      ],
+      publications: 3,
+      resourceEntries: 2,
+      resourceBufferSize: 100_000,
+      spanMs: 2_100,
+      timeOrigin: 1_800_000_000_000,
+    }),
+  } as unknown as Parameters<typeof readEngagement>[0];
+  const start = { atMs: 900, publications: 0 };
+
+  const engagement = await readEngagement(page, start, -1_799_999_000);
+
+  assert.deepEqual(
+    engagement.changeSpans?.map(({ startMs, endMs, status }) => ({
+      startMs: Math.round(startMs),
+      endMs: Math.round(endMs),
+      status,
+    })),
+    [
+      { startMs: 1_001_000, endMs: 1_002_000, status: 200 },
+      { startMs: 1_002_040, endMs: 1_003_040, status: 200 },
+    ],
+  );
+  assert.equal(engagement.longestChangeGapMs, 40);
+  assert.equal((await readEngagement(page, start, null)).changeSpans, null);
 });
 
 test("the realtime monitor samples every source each interval and records a failing one", async () => {

@@ -570,6 +570,7 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
           engagement = await readEngagement(
             session.page,
             engagementStart,
+            session.network.monotonicMinusEpochSeconds,
           ).catch(() => null);
         load = await writer.stop();
         loadStoppedMs = hrtimeMs();

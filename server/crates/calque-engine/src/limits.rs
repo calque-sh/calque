@@ -13,9 +13,12 @@ pub(crate) const LOCAL_ARTIFACT_GROWTH_RESERVE_BYTES: u64 = 64 * MIB;
 /// charges a sort or a filter for every row of the relation it reads.
 pub const LOCAL_QUERY_RESULT_RESERVE_BYTES: u64 = 256 * MIB;
 /// The change wait a bootstrap plan tells the client to ask for: a live
-/// request whose first build finds nothing waits at most this long for the
-/// canonical head to move. 1,000 ms is the public bootstrap contract's minimum.
-pub const LOCAL_LONG_POLL_TIMEOUT_MS: u32 = 1_000;
+/// stream stays open this long, and a long-poll whose first build finds
+/// nothing waits at most this long for the canonical head to move. A commit
+/// that lands while the page opens its next stream waits for that request,
+/// so a longer wait makes that rarer; the public bootstrap contract allows
+/// 1,000 to 120,000 ms.
+pub const LOCAL_LONG_POLL_TIMEOUT_MS: u32 = 30_000;
 /// Requests answered at once unless the deployment sets another bound.
 /// Accepted requests, including preflights, hold one permit for the complete
 /// response-body lifetime or fail immediately without queueing. A change
