@@ -22,7 +22,7 @@ use tracing::{info_span, Instrument};
 
 const MUTATION_PATH: &str = "/v1/mutations";
 const MUTATION_CONTENT_TYPE: &str = "application/vnd.calque.mutation.v1+protobuf";
-const MAX_REQUEST_BYTES: usize = 5 * 1024 * 1024;
+pub const MAX_REQUEST_BYTES: usize = 5 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 pub trait MutationHttpBackend: Clone + Send + Sync + 'static {

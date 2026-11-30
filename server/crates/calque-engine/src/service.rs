@@ -260,17 +260,30 @@ async fn refuse_unconnected(
     next: Next,
 ) -> Response {
     let path = request.uri().path();
-    if path.starts_with("/v1/")
-        && !path.starts_with(crate::artifacts::ARTIFACT_OBJECTS_PREFIX)
-        && !health.is_connected()
+    if !path.starts_with("/v1/")
+        || path.starts_with(crate::artifacts::ARTIFACT_OBJECTS_PREFIX)
+        || health.is_connected()
     {
-        return if path == bootstrap_http::BOOTSTRAP_PATH {
-            bootstrap_http::unavailable_response()
-        } else {
-            empty_response(StatusCode::SERVICE_UNAVAILABLE)
-        };
+        return next.run(request).await;
     }
-    next.run(request).await
+    let bootstrap = path == bootstrap_http::BOOTSTRAP_PATH;
+    // A socket closed with request bytes unread is reset, and the client never reads the answer.
+    let body = request.into_body();
+    let drained = body.size_hint().lower() <= mutation_http::MAX_REQUEST_BYTES as u64
+        && axum::body::to_bytes(body, mutation_http::MAX_REQUEST_BYTES)
+            .await
+            .is_ok();
+    let mut response = if bootstrap {
+        bootstrap_http::unavailable_response()
+    } else {
+        empty_response(StatusCode::SERVICE_UNAVAILABLE)
+    };
+    if !drained {
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    response
 }
 
 /// The routes served while no schema generation is: the bootstrap, change and
@@ -747,6 +760,55 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    async fn refused_over_tcp(declared: usize, body: &[u8]) -> (bool, String) {
+        use std::future::IntoFuture as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(axum::serve(listener, router(false)).into_future());
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        stream
+            .write_all(
+                format!(
+                    "POST /v1/bootstrap HTTP/1.1\r\nhost: 127.0.0.1:8787\r\n\
+                     content-length: {declared}\r\nconnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut first = [0_u8; 1];
+        let answered_early =
+            tokio::time::timeout(Duration::from_millis(200), stream.peek(&mut first))
+                .await
+                .is_ok();
+        if stream.write_all(body).await.is_err() {
+            return (answered_early, String::new());
+        }
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        (answered_early, String::from_utf8_lossy(&raw).into_owned())
+    }
+
+    #[tokio::test]
+    async fn a_refusal_reads_the_request_body_so_the_connection_is_answered_not_reset() {
+        let (answered_early, response) = refused_over_tcp(2, b"{}").await;
+        assert!(!answered_early, "answered before the body arrived");
+        assert!(response.starts_with("HTTP/1.1 503 "), "{response}");
+        assert!(response.contains("INTERNAL_RETRYABLE"), "{response}");
+
+        let (answered_early, response) =
+            refused_over_tcp(mutation_http::MAX_REQUEST_BYTES + 1, b"").await;
+        assert!(answered_early, "waited for a body past the bound");
+        assert!(response.starts_with("HTTP/1.1 503 "), "{response}");
+        assert!(response.contains("connection: close"), "{response}");
     }
 
     /// A source whose last CDC cycle did not catch up is behind: not ready,
