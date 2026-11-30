@@ -5,7 +5,10 @@ use std::{
     io,
     ops::Range,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     time::Duration,
 };
 
@@ -712,18 +715,34 @@ const APPEND_GROUP_SQL: &str = "WITH
  existing AS MATERIALIZED (
     SELECT input.ordinal, record.sequence, record.entry_bytes
       FROM input
-      JOIN calque_control.canonical_log_record AS record
-        ON record.source_id = $1 AND record.source_epoch = $2
-       AND record.transaction_identity = input.transaction_identity
       CROSS JOIN authorized
+      CROSS JOIN LATERAL (
+        SELECT record.source_id, record.source_epoch, record.transaction_identity,
+               record.sequence, record.entry_bytes
+          FROM calque_control.canonical_log_record AS record
+         WHERE (record.source_id, record.source_epoch, record.transaction_identity)
+               >= ($1, $2, input.transaction_identity)
+         ORDER BY record.source_id, record.source_epoch, record.transaction_identity
+         LIMIT 1
+      ) AS record
+     WHERE record.source_id = $1 AND record.source_epoch = $2
+       AND record.transaction_identity = input.transaction_identity
  ),
  retired AS MATERIALIZED (
     SELECT input.ordinal, record.original_sequence, record.entry_sha256
       FROM input
-      JOIN calque_control.canonical_log_retired_record AS record
-        ON record.source_id = $1 AND record.source_epoch = $2
-       AND record.transaction_identity = input.transaction_identity
       CROSS JOIN authorized
+      CROSS JOIN LATERAL (
+        SELECT record.source_id, record.source_epoch, record.transaction_identity,
+               record.original_sequence, record.entry_sha256
+          FROM calque_control.canonical_log_retired_record AS record
+         WHERE (record.source_id, record.source_epoch, record.transaction_identity)
+               >= ($1, $2, input.transaction_identity)
+         ORDER BY record.source_id, record.source_epoch, record.transaction_identity
+         LIMIT 1
+      ) AS record
+     WHERE record.source_id = $1 AND record.source_epoch = $2
+       AND record.transaction_identity = input.transaction_identity
  ),
  entry_status AS MATERIALIZED (
     SELECT input.ordinal,
@@ -844,6 +863,7 @@ pub struct PostgresFencedCanonicalLog {
     client: Mutex<DropOffRuntime<Client>>,
     append_statement: OnceLock<Statement>,
     read_statements: OnceLock<ReadStatements>,
+    plans: PlanAge,
     writer: FencedWriterIdentity,
     state_dir: PathBuf,
     observer: Arc<dyn PostgresAppendObserver>,
@@ -912,6 +932,7 @@ impl PostgresFencedCanonicalLog {
             client: Mutex::new(DropOffRuntime::new(client)),
             append_statement: OnceLock::new(),
             read_statements: OnceLock::new(),
+            plans: PlanAge::default(),
             writer,
             state_dir: state_dir.to_path_buf(),
             observer,
@@ -990,6 +1011,7 @@ impl PostgresFencedCanonicalLog {
             source_epoch: &self.writer.source_epoch,
             state_dir: &self.state_dir,
             statements: &self.read_statements,
+            plans: &self.plans,
         }
     }
 
@@ -1816,6 +1838,7 @@ impl PostgresFencedCanonicalLog {
             .client
             .lock()
             .map_err(|_| LogError::PostgresUnavailable)?;
+        self.plans.replan_if_grown(&mut client)?;
         let statement = self.append_statement(&mut client)?;
         if durable_lsn.is_some() {
             self.observer
@@ -1851,6 +1874,13 @@ impl PostgresFencedCanonicalLog {
                 }
             }
         };
+        if let Some(head) = outcomes
+            .iter()
+            .map(|outcome| outcome.position().sequence)
+            .max()
+        {
+            self.plans.saw(head);
+        }
         self.observer
             .observe(PostgresAppendBoundary::FenceAuthorized);
         if outcomes
@@ -2088,6 +2118,7 @@ struct PostgresLogSource<'a> {
     source_epoch: &'a SourceEpoch,
     state_dir: &'a Path,
     statements: &'a OnceLock<ReadStatements>,
+    plans: &'a PlanAge,
 }
 
 /// The head and the retention floor from one snapshot: one row whatever the
@@ -2158,10 +2189,44 @@ impl ReadStatements {
     }
 }
 
+const REPLAN_GROWTH: u64 = 4;
+const REPLAN_FLOOR: u64 = 256;
+
+#[derive(Default)]
+struct PlanAge {
+    planned_at: AtomicU64,
+    head: AtomicU64,
+}
+
+impl PlanAge {
+    fn saw(&self, head: u64) {
+        self.head.fetch_max(head, Ordering::Relaxed);
+    }
+
+    // PostgreSQL keeps a cached plan until the log's statistics change, however much the log grows.
+    fn replan_if_grown(&self, client: &mut Client) -> Result<(), LogError> {
+        let head = self.head.load(Ordering::Relaxed);
+        let due = self
+            .planned_at
+            .load(Ordering::Relaxed)
+            .saturating_mul(REPLAN_GROWTH)
+            .max(REPLAN_FLOOR);
+        if head < due {
+            return Ok(());
+        }
+        client
+            .batch_execute("DISCARD PLANS")
+            .map_err(postgres_log_error)?;
+        self.planned_at.store(head, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
 impl<'a> PostgresLogSource<'a> {
     /// The read statements on `client`, prepared on its first read. The
     /// caller holds `client`'s lock, so two reads never prepare them at once.
     fn statements(&self, client: &mut Client) -> Result<&'a ReadStatements, LogError> {
+        self.plans.replan_if_grown(client)?;
         if let Some(statements) = self.statements.get() {
             return Ok(statements);
         }
@@ -2171,9 +2236,20 @@ impl<'a> PostgresLogSource<'a> {
 
     fn bounds_row(&self, client: &mut Client) -> Result<Row, LogError> {
         let statement = &self.statements(client)?.bounds;
-        client
+        let row = client
             .query_one(statement, &[&self.source_id.as_str()])
-            .map_err(postgres_log_error)
+            .map_err(postgres_log_error)?;
+        self.saw_head_in(&row);
+        Ok(row)
+    }
+
+    fn saw_head_in(&self, bounds: &Row) {
+        if let Some(head) = bounds
+            .get::<_, Option<i64>>(1)
+            .and_then(|head| u64::try_from(head).ok())
+        {
+            self.plans.saw(head);
+        }
     }
 
     /// The head from a bounds row's first two columns: sequence 0 before the
@@ -2315,7 +2391,7 @@ impl<'a> PostgresLogSource<'a> {
         let row_fixed_bytes = i64::try_from(POSTGRES_READ_DATA_ROW_FIXED_BYTES)
             .map_err(|_| LogError::PostgresHeadCorrupt)?;
         let statement = &self.statements(client)?.page;
-        client
+        let rows = client
             .query(
                 statement,
                 &[
@@ -2328,7 +2404,11 @@ impl<'a> PostgresLogSource<'a> {
                     &row_fixed_bytes,
                 ],
             )
-            .map_err(postgres_log_error)
+            .map_err(postgres_log_error)?;
+        if let Some(bounds) = rows.first() {
+            self.saw_head_in(bounds);
+        }
+        Ok(rows)
     }
 
     /// The page the page statement's rows make, checked record by record.
@@ -2464,6 +2544,7 @@ pub struct PostgresCanonicalLogReader {
     /// A pool can drop a reader on a runtime thread.
     client: Mutex<DropOffRuntime<Client>>,
     read_statements: OnceLock<ReadStatements>,
+    plans: PlanAge,
     source_id: SourceId,
     source_epoch: SourceEpoch,
     state_dir: PathBuf,
@@ -2492,6 +2573,7 @@ impl PostgresCanonicalLogReader {
         Ok(Self {
             client: Mutex::new(DropOffRuntime::new(client)),
             read_statements: OnceLock::new(),
+            plans: PlanAge::default(),
             source_id: writer.source_id.clone(),
             source_epoch: writer.source_epoch.clone(),
             state_dir: state_dir.to_path_buf(),
@@ -2509,6 +2591,7 @@ impl PostgresCanonicalLogReader {
             source_epoch: &self.source_epoch,
             state_dir: &self.state_dir,
             statements: &self.read_statements,
+            plans: &self.plans,
         }
     }
 
@@ -3221,6 +3304,242 @@ mod tests {
             .unwrap();
         assert_eq!(page.records.len(), 1);
         cleanup(&mut control);
+    }
+
+    fn scanned_rows(plan: &serde_json::Value, relation: &str) -> f64 {
+        let own = if plan["Relation Name"] == relation && plan["Node Type"] != "ModifyTable" {
+            let loops = plan["Actual Loops"].as_f64().unwrap_or(0.0);
+            (plan["Actual Rows"].as_f64().unwrap_or(0.0)
+                + plan["Rows Removed by Filter"].as_f64().unwrap_or(0.0))
+                * loops
+        } else {
+            0.0
+        };
+        own + plan["Plans"].as_array().map_or(0.0, |plans| {
+            plans
+                .iter()
+                .map(|child| scanned_rows(child, relation))
+                .sum()
+        })
+    }
+
+    #[test]
+    #[ignore = "requires CALQUE_CONTROL_DATABASE_URL with database-create privilege"]
+    fn plans_made_on_a_new_log_read_records_by_key_once_the_log_grows() {
+        for analyzed_while_tiny in [false, true] {
+            for (statement, relation, scanned) in rows_read_after_the_log_grows(analyzed_while_tiny)
+            {
+                assert!(
+                    scanned <= 3.0,
+                    "{statement} of 3 entries read {scanned} rows of {relation} (analyzed \
+                     while tiny: {analyzed_while_tiny})"
+                );
+            }
+        }
+    }
+
+    fn rows_read_after_the_log_grows(
+        analyzed_while_tiny: bool,
+    ) -> Vec<(&'static str, &'static str, f64)> {
+        let url =
+            std::env::var("CALQUE_CONTROL_DATABASE_URL").expect("live control-store database URL");
+        let database = format!(
+            "calque_append_plan_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let (base, _) = url.rsplit_once('/').expect("database URL has a path");
+        let mut admin = Client::connect(&format!("{base}/postgres"), postgres::NoTls).unwrap();
+        admin
+            .batch_execute(&format!("CREATE DATABASE {database}"))
+            .unwrap();
+        let isolated = format!("{base}/{database}");
+        let mut control = Client::connect(&isolated, postgres::NoTls).unwrap();
+        PostgresFencedCanonicalLog::install_schema(&mut control).unwrap();
+        control
+            .batch_execute(
+                "CREATE TABLE calque_control.source_fence_lease (
+                    source_id text PRIMARY KEY, source_epoch text NOT NULL,
+                    fence_token bigint NOT NULL, lease_phase text NOT NULL,
+                    expires_at timestamptz NOT NULL);
+                 CREATE TABLE calque_control.canonical_log_writer_fence (
+                    source_id text PRIMARY KEY, source_epoch text NOT NULL,
+                    fence_token bigint NOT NULL);
+                 CREATE TABLE calque_control.source_slot_enrollment (
+                    source_id text PRIMARY KEY, source_epoch text NOT NULL,
+                    durable_canonical_lsn text NOT NULL);
+                 ALTER TABLE calque_control.canonical_log_record
+                    SET (autovacuum_enabled = false);
+                 ALTER TABLE calque_control.canonical_log_retired_record
+                    SET (autovacuum_enabled = false);",
+            )
+            .unwrap();
+        control
+            .execute(
+                "INSERT INTO calque_control.source_fence_lease
+                 VALUES ($1, $2, 1, 'active', clock_timestamp() + interval '5 minutes')",
+                &[&source_id().as_str(), &epoch().as_str()],
+            )
+            .unwrap();
+        control
+            .execute(
+                "INSERT INTO calque_control.canonical_log_writer_fence VALUES ($1, $2, 1)",
+                &[&source_id().as_str(), &epoch().as_str()],
+            )
+            .unwrap();
+        let datastore = PostgresDatastoreIdentity::inspect(&mut control).unwrap();
+        let writer = FencedWriterIdentity::new(source_id(), epoch(), 1, datastore).unwrap();
+        let state = Path::new("/srv/calque/state");
+        let log = PostgresFencedCanonicalLog::connect(&isolated, writer.clone(), state).unwrap();
+        let reader = PostgresCanonicalLogReader::connect(&isolated, &writer, state).unwrap();
+        for client in [&log.client, &reader.client] {
+            client
+                .lock()
+                .unwrap()
+                .batch_execute("SET plan_cache_mode = force_generic_plan")
+                .unwrap();
+        }
+
+        let append = |sequences: std::ops::RangeInclusive<u64>| {
+            log.append_group(
+                sequences
+                    .map(|sequence| CanonicalEntry::Transaction(transaction(sequence)))
+                    .collect(),
+                None,
+            )
+            .unwrap();
+        };
+        append(1..=1);
+        if analyzed_while_tiny {
+            control
+                .batch_execute(
+                    "ANALYZE calque_control.canonical_log_record,
+                             calque_control.canonical_log_retired_record",
+                )
+                .unwrap();
+        }
+        reader
+            .read_page_after_bounded(0, None, 10, 1 << 20)
+            .unwrap();
+        control
+            .execute(
+                "INSERT INTO calque_control.canonical_log_retired_record
+                 SELECT $1, $2, 10000 + n, 'retired-' || n, ''
+                   FROM generate_series(1, 2000) AS n",
+                &[&source_id().as_str(), &epoch().as_str()],
+            )
+            .unwrap();
+        for first in (2..=2_001).step_by(100) {
+            append(first..=first + 99);
+            reader.head().unwrap();
+        }
+
+        let group = (2_002..=2_004)
+            .map(|sequence| {
+                log.encode_append(&CanonicalEntry::Transaction(transaction(sequence)))
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let quoted = |text: &str| format!("'{}'", text.replace('\'', "''"));
+        let array =
+            |items: Vec<String>, kind: &str| format!("ARRAY[{}]::{kind}[]", items.join(","));
+        let explain = |client: &mut Client, statement: &str, arguments: String| {
+            let name: String = client
+                .query_one(
+                    "SELECT name FROM pg_prepared_statements WHERE statement = $1",
+                    &[&statement],
+                )
+                .unwrap()
+                .get(0);
+            let explained = client
+                .simple_query(&format!(
+                    "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE {name}({arguments})"
+                ))
+                .unwrap()
+                .into_iter()
+                .find_map(|message| match message {
+                    postgres::SimpleQueryMessage::Row(row) => Some(row.get(0).unwrap().to_owned()),
+                    _ => None,
+                })
+                .unwrap();
+            serde_json::from_str::<serde_json::Value>(&explained).unwrap()[0]["Plan"].clone()
+        };
+        let mut client = log.client.lock().unwrap();
+        let appended = explain(
+            &mut client,
+            APPEND_GROUP_SQL,
+            format!(
+                "{}, {}, 1, {}, {}, {}, NULL, {}",
+                quoted(source_id().as_str()),
+                quoted(epoch().as_str()),
+                array(
+                    group
+                        .iter()
+                        .map(|entry| quoted(&entry.transaction_identity))
+                        .collect(),
+                    "text"
+                ),
+                array(
+                    group
+                        .iter()
+                        .map(|entry| quoted(&format!("\\x{}", hex::encode(&entry.entry_bytes))))
+                        .collect(),
+                    "bytea"
+                ),
+                array(
+                    group
+                        .iter()
+                        .map(|entry| quoted(&entry.entry_sha256))
+                        .collect(),
+                    "text"
+                ),
+                array(
+                    group
+                        .iter()
+                        .map(|entry| quoted(&entry.end_lsn.to_string()))
+                        .collect(),
+                    "pg_lsn"
+                ),
+            ),
+        );
+        drop(client);
+        let paged = explain(
+            &mut reader.client.lock().unwrap(),
+            READ_PAGE_SQL,
+            format!(
+                "{}, {}, 1998, 2001, 10, 1048576, 64",
+                quoted(source_id().as_str()),
+                quoted(epoch().as_str())
+            ),
+        );
+        let scans = vec![
+            (
+                "an append",
+                "canonical_log_record",
+                scanned_rows(&appended, "canonical_log_record"),
+            ),
+            (
+                "an append",
+                "canonical_log_retired_record",
+                scanned_rows(&appended, "canonical_log_retired_record"),
+            ),
+            (
+                "a page read",
+                "canonical_log_record",
+                scanned_rows(&paged, "canonical_log_record"),
+            ),
+        ];
+
+        drop(log);
+        drop(reader);
+        drop(control);
+        admin
+            .batch_execute(&format!("DROP DATABASE {database} WITH (FORCE)"))
+            .unwrap();
+        scans
     }
 
     #[test]

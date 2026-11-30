@@ -2170,7 +2170,7 @@ test("the realtime monitor samples every source each interval and records a fail
       },
       metrics: () =>
         Promise.resolve(
-          "calque_cdc_lag_bytes 512\ncalque_canonical_append_duration_seconds_count 9\ncalque_canonical_entries_appended_total 1152\ncalque_cdc_reconnects_total 1\n",
+          "calque_cdc_lag_bytes 512\ncalque_canonical_append_duration_seconds_count 9\ncalque_canonical_append_duration_seconds_sum 0.036\ncalque_canonical_entries_appended_total 1152\ncalque_cdc_reconnects_total 1\n",
         ),
       slots: () => {
         slotsCalls += 1;
@@ -2193,6 +2193,7 @@ test("the realtime monitor samples every source each interval and records a fail
   assert.equal(first.cdcLagBytes, 512);
   assert.equal(first.canonicalEntries, 1_152);
   assert.equal(first.canonicalAppendCommits, 9);
+  assert.equal(first.canonicalAppendSeconds, 0.036);
   assert.equal(first.cdcReconnects, 1);
   assert.equal(second.publications, null);
   assert.deepEqual(second.failures, ["publications: page gone"]);

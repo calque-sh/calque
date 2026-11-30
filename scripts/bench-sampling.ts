@@ -231,6 +231,7 @@ interface RealtimeSample {
   readonly canonicalEntries: number | null;
   /** Fenced append commits; one carries a group of entries. */
   readonly canonicalAppendCommits: number | null;
+  readonly canonicalAppendSeconds: number | null;
   readonly cdcReconnects: number | null;
   /** Artifacts calque cut again, and whether one is being cut or encoded. */
   readonly artifactRecuts: number | null;
@@ -328,6 +329,13 @@ export class RealtimeMonitor {
           : parseMetric(
               metrics,
               "calque_canonical_append_duration_seconds_count",
+            ),
+      canonicalAppendSeconds:
+        metrics === null
+          ? null
+          : parseMetric(
+              metrics,
+              "calque_canonical_append_duration_seconds_sum",
             ),
       cdcReconnects:
         metrics === null
