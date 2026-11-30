@@ -29,12 +29,11 @@ use sync_protocol::{
         MutationBatchResponse, MutationEnvelope, MutationFootprint, MutationLogicalMarker,
         MutationOutcome, MutationOutcomeCode,
     },
-    validate_mutation_batch_request, MAX_ACKNOWLEDGEABLE_MUTATION_IDS,
-    MAX_CLIENT_INSTANCE_ID_BYTES, MAX_COMMAND_NAME_BYTES, MAX_CONFLICT_KIND_BYTES,
-    MAX_CONFLICT_PAYLOAD_BYTES, MAX_DEVICE_ID_BYTES, MAX_EXPECTED_VERSIONS,
-    MAX_MUTATION_BATCH_INPUT_BYTES, MAX_MUTATION_BATCH_SIZE, MAX_MUTATION_CANONICAL_INPUT_BYTES,
-    MAX_MUTATION_FOOTPRINT_ROWS, MAX_MUTATION_FOOTPRINT_TABLES, MAX_MUTATION_SCOPE_TOKEN_BYTES,
-    MAX_PENDING_MUTATION_IDS, PRIMARY_KEY_MAX_BYTES,
+    validate_mutation_batch_request, MAX_CLIENT_INSTANCE_ID_BYTES, MAX_COMMAND_NAME_BYTES,
+    MAX_CONFLICT_KIND_BYTES, MAX_CONFLICT_PAYLOAD_BYTES, MAX_DEVICE_ID_BYTES,
+    MAX_EXPECTED_VERSIONS, MAX_MUTATION_BATCH_INPUT_BYTES, MAX_MUTATION_BATCH_SIZE,
+    MAX_MUTATION_CANONICAL_INPUT_BYTES, MAX_MUTATION_FOOTPRINT_ROWS, MAX_MUTATION_FOOTPRINT_TABLES,
+    MAX_MUTATION_SCOPE_TOKEN_BYTES, MAX_PENDING_MUTATION_IDS, PRIMARY_KEY_MAX_BYTES,
 };
 use sync_types::{
     CursorCodec, CursorPosition, MutationId, OpaqueCursor, SourceEpoch, SourceId, TableId,
@@ -243,8 +242,8 @@ impl ResolvedMutationAcknowledgements {
             && self.policy_hash == Some(*scope.policy_hash().as_bytes())
             && self.scope_hash == Some(*scope.scope_hash().as_bytes())
             && self.device_id.as_deref() == Some(device_id)
-            && requested_ids.is_subset(&self.requested_ids)
-            && self.ids.is_subset(&self.requested_ids)
+            && &self.requested_ids == requested_ids
+            && self.ids.is_subset(requested_ids)
     }
 
     /// Constructs a proof from rows already read through a durable receipt
@@ -259,7 +258,7 @@ impl ResolvedMutationAcknowledgements {
         bindings: impl IntoIterator<Item = MutationReceiptBinding>,
     ) -> Result<Self, MutationBatchError> {
         if !valid_client_identifier(device_id, MAX_DEVICE_ID_BYTES)
-            || requested_ids.len() > MAX_ACKNOWLEDGEABLE_MUTATION_IDS
+            || requested_ids.len() > MAX_PENDING_MUTATION_IDS
         {
             return Err(MutationBatchError::InvalidRequest);
         }
@@ -301,7 +300,7 @@ pub fn resolve_acknowledgements(
     requested_ids: &BTreeSet<MutationId>,
 ) -> Result<ResolvedMutationAcknowledgements, MutationBatchError> {
     if !valid_client_identifier(device_id, MAX_DEVICE_ID_BYTES)
-        || requested_ids.len() > MAX_ACKNOWLEDGEABLE_MUTATION_IDS
+        || requested_ids.len() > MAX_PENDING_MUTATION_IDS
     {
         return Err(MutationBatchError::InvalidRequest);
     }
@@ -1744,12 +1743,6 @@ mod tests {
             device,
             &ids,
         ));
-        let named = BTreeSet::from([MutationId::new("mutation-2").unwrap()]);
-        assert!(resolved.matches_request(&source, &epoch, &scope, device, &named));
-        assert!(resolved.matches_request(&source, &epoch, &scope, device, &BTreeSet::new()));
-        let unresolved = BTreeSet::from([MutationId::new("mutation-9").unwrap()]);
-        assert!(!resolved.matches_request(&source, &epoch, &scope, device, &unresolved));
-        assert!(!resolved.matches_request(&source, &epoch, &scope, "device-2", &named));
     }
 
     #[test]
@@ -1886,73 +1879,6 @@ mod tests {
             .filter(|id: &String| !id.is_empty())
             .collect();
         assert_eq!(marked, [id("own").to_string()]);
-    }
-
-    #[test]
-    #[ignore = "requires CALQUE_TEST_DATABASE_URL with wal_level=logical"]
-    fn a_receipt_of_another_device_is_not_resolved_even_when_requested() {
-        let url = std::env::var("CALQUE_TEST_DATABASE_URL")
-            .expect("CALQUE_TEST_DATABASE_URL must be set");
-        let mut client = Client::connect(&url, postgres::NoTls).unwrap();
-        install_metadata(&mut client).unwrap();
-        let scope = authorized_scope(7, vec![1, 2]);
-        let epoch = SourceEpoch::new("epoch-devices").unwrap();
-        let tag = Uuid::new_v4().simple().to_string();
-        let id = |device: &str| MutationId::new(format!("{device}-{tag}")).unwrap();
-        for (device, transaction) in [("device-1", 1_u8), ("device-2", 2)] {
-            client
-                .execute(
-                    "INSERT INTO calque_internal.mutation_receipts (
-                         mutation_id, source_id, source_epoch, authorization_generation,
-                         authorization_policy_hash, authorization_scope_hash,
-                         command_name, command_version, canonical_input_sha256,
-                         server_transaction_id, device_id
-                     ) VALUES ($1, $2, $3, $4, $5, $6, 'test.devices', 1, $5, $7, $8)",
-                    &[
-                        &id(device).as_str(),
-                        &source_id().as_str(),
-                        &epoch.as_str(),
-                        &i64::try_from(scope.generation()).unwrap(),
-                        &scope.policy_hash().as_bytes().as_slice(),
-                        &scope.scope_hash().as_bytes().as_slice(),
-                        &&[transaction; 16][..],
-                        &device,
-                    ],
-                )
-                .unwrap();
-        }
-        let requested = BTreeSet::from([id("device-1"), id("device-2")]);
-        let resolved = resolve_acknowledgements(
-            &mut client,
-            &source_id(),
-            &epoch,
-            &scope,
-            "device-1",
-            &requested,
-        )
-        .unwrap();
-        assert!(resolved.contains(&id("device-1")));
-        assert!(!resolved.contains(&id("device-2")));
-        assert!(resolved.matches_request(
-            &source_id(),
-            &epoch,
-            &scope,
-            "device-1",
-            &BTreeSet::new()
-        ));
-        assert!(!resolved.matches_request(
-            &source_id(),
-            &epoch,
-            &scope,
-            "device-2",
-            &BTreeSet::new()
-        ));
-        client
-            .execute(
-                "DELETE FROM calque_internal.mutation_receipts WHERE mutation_id LIKE '%' || $1",
-                &[&tag],
-            )
-            .unwrap();
     }
 
     #[test]

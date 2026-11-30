@@ -89,7 +89,6 @@ mod fence;
 mod log_proxy;
 mod maintenance;
 mod moving;
-mod registry;
 mod subsets;
 #[cfg(test)]
 mod tests;
@@ -267,7 +266,6 @@ struct LocalBackendInner {
     /// resolves no acknowledgements and a poll carrying pending ids fails
     /// closed.
     mutations: OnceLock<Arc<LocalMutationSupport>>,
-    writes: registry::WriteRegistry,
 }
 
 /// The artifact catalog and the cuts a hint may plan, which share its lock: a
@@ -483,7 +481,6 @@ impl LocalBackend {
                 compacted_catch_up: config.compacted_catch_up,
                 metrics: config.metrics,
                 mutations: OnceLock::new(),
-                writes: registry::WriteRegistry::default(),
             }),
         })
     }

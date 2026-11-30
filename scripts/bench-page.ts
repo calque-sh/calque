@@ -48,6 +48,9 @@ export interface BenchWindow {
       readonly at: number;
     }[];
     readonly shown?: () => readonly unknown[];
+    readonly startWrites?: (everyMs: number) => Promise<void>;
+    readonly stopWrites?: () => void;
+    readonly pageWrites?: () => readonly PageWriteEntry[];
     readonly db: Record<
       string,
       {
@@ -57,6 +60,24 @@ export interface BenchWindow {
   };
   readonly __benchLongTasks?:
     { readonly startTime: number; readonly duration: number }[] | string;
+}
+
+interface PageWriteEntry {
+  readonly calledAt: number;
+  readonly answeredAt: number | null;
+  readonly canonicalAt: number | null;
+  readonly mutationId: string | null;
+  readonly state: string | null;
+  readonly failure: string | null;
+}
+
+/** One page write on the frame clock; a time is null where it did not happen. */
+export interface PageWrite {
+  readonly calledMs: number;
+  readonly answeredMs: number | null;
+  readonly canonicalMs: number | null;
+  readonly state: string | null;
+  readonly failure: string | null;
 }
 
 export interface PageFacts {
@@ -465,6 +486,74 @@ function onFrameClock(
       endMs: at(entry.responseEnd),
       status: entry.responseStatus,
     }));
+}
+
+export async function startPageWrites(
+  page: Page,
+  everyMs: number,
+): Promise<void> {
+  await page.evaluate(async (ms) => {
+    const probe = (globalThis as unknown as BenchWindow).__incidents;
+    if (!probe?.startWrites) throw new Error("the page cannot write");
+    await probe.startWrites(ms);
+  }, everyMs);
+}
+
+export async function stopPageWrites(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    (globalThis as unknown as BenchWindow).__incidents?.stopWrites?.();
+  });
+}
+
+/** The page's writes on the frame clock, null without the clock's offset. */
+export async function readPageWrites(
+  page: Page,
+  monotonicMinusEpochSeconds: number | null,
+): Promise<PageWrite[] | null> {
+  const { writes, timeOrigin } = await page.evaluate(() => ({
+    writes:
+      (globalThis as unknown as BenchWindow).__incidents?.pageWrites?.() ?? [],
+    timeOrigin: performance.timeOrigin,
+  }));
+  if (monotonicMinusEpochSeconds === null) return null;
+  const at = (time: number | null) =>
+    time === null
+      ? null
+      : mapEpochSecondsToMonotonicMilliseconds(
+          (timeOrigin + time) / 1_000,
+          monotonicMinusEpochSeconds,
+        );
+  return writes.map((write) => ({
+    calledMs: at(write.calledAt) ?? Number.NaN,
+    answeredMs: at(write.answeredAt),
+    canonicalMs: at(write.canonicalAt),
+    state: write.state,
+    failure: write.failure,
+  }));
+}
+
+export function pageWriteProblems(writes: readonly PageWrite[]): string[] {
+  return writes.flatMap((write, index) =>
+    write.state === "canonical" && write.canonicalMs !== null
+      ? []
+      : [
+          `page write ${String(index + 1)} ended ${write.state ?? "unanswered"}${write.failure === null ? "" : `: ${write.failure}`}`,
+        ],
+  );
+}
+
+export function pageWritesLine(writes: readonly PageWrite[] | null): string {
+  if (writes === null) return "page writes: not read";
+  const confirmed = writes
+    .flatMap((write) =>
+      write.canonicalMs === null ? [] : [write.canonicalMs - write.calledMs],
+    )
+    .sort((a, b) => a - b);
+  const median =
+    confirmed.length === 0
+      ? "-"
+      : `${(confirmed[Math.floor((confirmed.length - 1) / 2)] ?? 0).toFixed(1)} ms`;
+  return `page writes: ${String(writes.length)} made, ${String(confirmed.length)} canonical, median call to canonical ${median}`;
 }
 
 export function engagementLine(engagement: Engagement | null): string {

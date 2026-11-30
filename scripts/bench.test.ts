@@ -28,6 +28,7 @@ import {
   parseClientCount,
   parseJudged,
   parseLoadRate,
+  parsePageWrites,
   parseTail,
   parseRecutMinInterval,
   parseRecutTailRatio,
@@ -48,7 +49,10 @@ import {
   artifactRetryMarks,
   changeTraffic,
   engagementLine,
+  pageWriteProblems,
+  pageWritesLine,
   readEngagement,
+  readPageWrites,
 } from "./bench-page.ts";
 import { bootstrapElement } from "./bench-page-server.ts";
 import {
@@ -339,6 +343,112 @@ test("--judged sets a realtime-only run's probes, up to 90", () => {
   assert.equal(parseJudged("1"), 1);
   for (const bad of ["0", "91", "-5", "2.5", "1e1", "ten", ""])
     assert.throws(() => parseJudged(bad), /from 1 to 90/u, bad);
+});
+
+test("--page-writes writes from a realtime-only run's page and leaves the run unjudged", () => {
+  const options = parseBenchArguments([
+    "--realtime-only",
+    "--page-writes",
+    "1000",
+  ]);
+  assert.equal(options.pageWrites, 1_000);
+  assert.ok(unjudgedReasons(options).includes("page writing every 1000 ms"));
+  assert.throws(
+    () => parseBenchArguments(["--page-writes", "1000"]),
+    /needs --realtime-only/u,
+  );
+  assert.throws(
+    () =>
+      parseBenchArguments([
+        "--realtime-only",
+        "--candidate",
+        "candidate.ts",
+        "--page-writes",
+        "1000",
+      ]),
+    /takes no --page-writes/u,
+  );
+  assert.equal(parsePageWrites("100"), 100);
+  assert.equal(parsePageWrites("60000"), 60_000);
+  for (const bad of ["99", "60001", "-5", "2.5", "1e3", "ten", ""])
+    assert.throws(() => parsePageWrites(bad), /from 100 to 60000/u, bad);
+});
+
+test("the page's writes go on the frame clock, and each one not canonical is a problem", async () => {
+  const page = {
+    evaluate: async () => ({
+      writes: [
+        {
+          calledAt: 1_000,
+          answeredAt: 1_020,
+          canonicalAt: 1_050,
+          mutationId: "m1",
+          state: "canonical",
+          failure: null,
+        },
+        {
+          calledAt: 2_000,
+          answeredAt: 2_400,
+          canonicalAt: null,
+          mutationId: "m2",
+          state: "ambiguous",
+          failure: "mutation submission failed",
+        },
+        {
+          calledAt: 3_000,
+          answeredAt: null,
+          canonicalAt: null,
+          mutationId: null,
+          state: null,
+          failure: null,
+        },
+      ],
+      timeOrigin: 5_000,
+    }),
+  } as unknown as Parameters<typeof readPageWrites>[0];
+  const writes = await readPageWrites(page, 10);
+  const round = (ms: number | null) => (ms === null ? null : Math.round(ms));
+  assert.deepEqual(
+    writes?.map((write) => ({
+      ...write,
+      calledMs: round(write.calledMs),
+      answeredMs: round(write.answeredMs),
+      canonicalMs: round(write.canonicalMs),
+    })),
+    [
+      {
+        calledMs: 16_000,
+        answeredMs: 16_020,
+        canonicalMs: 16_050,
+        state: "canonical",
+        failure: null,
+      },
+      {
+        calledMs: 17_000,
+        answeredMs: 17_400,
+        canonicalMs: null,
+        state: "ambiguous",
+        failure: "mutation submission failed",
+      },
+      {
+        calledMs: 18_000,
+        answeredMs: null,
+        canonicalMs: null,
+        state: null,
+        failure: null,
+      },
+    ],
+  );
+  assert.equal(await readPageWrites(page, null), null);
+  assert.deepEqual(pageWriteProblems(writes ?? []), [
+    "page write 2 ended ambiguous: mutation submission failed",
+    "page write 3 ended unanswered",
+  ]);
+  assert.equal(
+    pageWritesLine(writes),
+    "page writes: 3 made, 1 canonical, median call to canonical 50.0 ms",
+  );
+  assert.equal(pageWritesLine(null), "page writes: not read");
 });
 
 test("--tail writes before the reference pass and leaves the run unjudged", () => {

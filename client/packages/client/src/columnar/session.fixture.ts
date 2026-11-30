@@ -804,7 +804,6 @@ export function controllableLongPoll() {
   const waiting: {
     resolve: (response: Response) => void;
     reject: (reason: unknown) => void;
-    signal: AbortSignal | null | undefined;
   }[] = [];
   const requests: change.ChangeRequest[] = [];
   const fetcher: typeof fetch = (_input, init) =>
@@ -815,7 +814,7 @@ export function controllableLongPoll() {
           new Uint8Array(init?.body as ArrayBuffer),
         ),
       );
-      const entry = { resolve, reject, signal: init?.signal };
+      const entry = { resolve, reject };
       waiting.push(entry);
       init?.signal?.addEventListener(
         "abort",
@@ -844,25 +843,6 @@ export function controllableLongPoll() {
         new Response(opaqueBatch(), {
           status: 200,
           headers: { "content-type": "application/octet-stream" },
-        }),
-      );
-    },
-    openRegistering() {
-      const entry = waiting.shift();
-      if (!entry) throw new Error("no poll is waiting");
-      const body = new ReadableStream<Uint8Array>({
-        start(controller) {
-          entry.signal?.addEventListener(
-            "abort",
-            () => controller.error(new DOMException("aborted", "AbortError")),
-            { once: true },
-          );
-        },
-      });
-      entry.resolve(
-        new Response(body, {
-          status: 200,
-          headers: { "x-calque-registers-writes": "1" },
         }),
       );
     },

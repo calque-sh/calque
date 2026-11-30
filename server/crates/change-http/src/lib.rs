@@ -68,7 +68,6 @@ pub trait ChangeHttpBackend: Clone + Send + Sync + 'static {
             Ok(ChangeStream {
                 first: Some(first.await?),
                 rest: None,
-                registers_writes: false,
             })
         }
     }
@@ -84,11 +83,7 @@ pub struct ChangeStream {
     /// own. The body ends when the sender drops, and dropping the receiver is
     /// how the backend learns the client left.
     pub rest: Option<mpsc::Receiver<Vec<Bytes>>>,
-    /// Whether the page's later writes are acknowledged unnamed.
-    pub registers_writes: bool,
 }
-
-pub const REGISTERS_WRITES_HEADER: &str = "x-calque-registers-writes";
 
 /// Marks a response that stays open for batches built after it was sent.
 /// What the backend holds for it is its own open-stream bound, not a request
@@ -220,11 +215,7 @@ impl http_body::Body for Chunks {
 }
 
 fn stream_response(stream: ChangeStream, encoder: Option<ZstdEncoder>) -> Response {
-    let ChangeStream {
-        first,
-        rest,
-        registers_writes,
-    } = stream;
+    let ChangeStream { first, rest } = stream;
     let open = rest.is_some();
     let first = first.map(|batch| batch.chunks);
     let zstd = encoder.is_some();
@@ -258,12 +249,6 @@ fn stream_response(stream: ChangeStream, encoder: Option<ZstdEncoder>) -> Respon
         header::HeaderName::from_static("x-accel-buffering"),
         HeaderValue::from_static("no"),
     );
-    if registers_writes {
-        response.headers_mut().insert(
-            header::HeaderName::from_static(REGISTERS_WRITES_HEADER),
-            HeaderValue::from_static("1"),
-        );
-    }
     if open {
         response.extensions_mut().insert(OpenChangeStream);
     }
@@ -869,7 +854,6 @@ mod tests {
         inner: TestBackend,
         opens_empty: bool,
         later: Vec<Vec<Bytes>>,
-        registers_writes: bool,
     }
 
     impl ChangeHttpBackend for StreamingBackend {
@@ -894,7 +878,6 @@ mod tests {
                 Ok(ChangeStream {
                     first: (!backend.opens_empty).then_some(first),
                     rest: Some(receiver),
-                    registers_writes: backend.registers_writes,
                 })
             }
         }
@@ -1076,7 +1059,6 @@ mod tests {
             inner: backend,
             opens_empty: false,
             later,
-            registers_writes: false,
         })
         .oneshot(
             Request::post(CHANGE_PATH)
@@ -1089,7 +1071,6 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()["x-accel-buffering"], "no");
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-        assert!(response.headers().get(REGISTERS_WRITES_HEADER).is_none());
         assert!(response.extensions().get::<OpenChangeStream>().is_some());
         let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         let rest = b"second-batchthird-batch";
@@ -1113,7 +1094,6 @@ mod tests {
             inner: backend,
             opens_empty: true,
             later: vec![vec![Bytes::from_static(b"later-batch")]],
-            registers_writes: true,
         })
         .oneshot(
             Request::post(CHANGE_PATH)
@@ -1124,7 +1104,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers()[REGISTERS_WRITES_HEADER], "1");
         assert!(response.extensions().get::<OpenChangeStream>().is_some());
         let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         assert_eq!(body.as_ref(), b"later-batch");
@@ -1290,7 +1269,6 @@ mod tests {
                 Ok(ChangeStream {
                     first: Some(backend.inner.execute(request).await?),
                     rest: backend.later.lock().unwrap().take(),
-                    registers_writes: false,
                 })
             }
         }

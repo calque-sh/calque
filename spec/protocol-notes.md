@@ -102,7 +102,7 @@ A transaction larger than one frame is split into consecutive `TransactionFragme
 
 - Operations are in canonical PostgreSQL transaction order.
 - All authorized operations for all requested resident/staging tables touched by one PostgreSQL transaction stay in one logical transaction envelope.
-- A transaction filtering leaves with no operation for this client sends no fragment. `BatchEnd.acknowledged_mutation_ids` names the request's pending mutation ids that a transaction the batch covers committed, whether or not that transaction sent a fragment, and on a stream that registers writes (below) the ids the page's writes registered too.
+- A transaction filtering leaves with no operation for this client sends no fragment. `BatchEnd.acknowledged_mutation_ids` names the request's pending mutation ids that a transaction the batch covers committed, whether or not that transaction sent a fragment.
 - A `TransactionFragment` carries at least one operation and nothing that depends on the client, so every client of one authorization scope and table set is sent the same bytes for it.
 - Streamed PostgreSQL transaction fragments have already been assembled/normalized server-side; client fragmentation is only a transport concern.
 - A client cursor advances only inside the engine generation that applies the complete logical transaction, and only once it applies completely.
@@ -218,17 +218,6 @@ back to back and ends after the batch that reaches the fence.
 - The response carries `X-Accel-Buffering: no`. A proxy that buffers it holds
   every batch until the response ends, which turns the stream's latency into
   its lifetime.
-- A live stream whose server mounts mutations carries
-  `X-Calque-Registers-Writes: 1`. The server registers the ids of
-  each mutation batch it authorizes under the batch's plan, client instance
-  and device before the batch executes, and each build of such a stream
-  resolves the ids its request names and those registered for its plan,
-  client instance and device. A page whose stream has answered with the
-  header, under the plan its write is sent with, may write without
-  restarting the stream: the stream acknowledges the write's echo. Every new
-  request still names every pending id, so a stream without the header, or
-  one that opened before the server restarted, acknowledges what it is
-  named.
 
 ## Compacted catch-up batches
 

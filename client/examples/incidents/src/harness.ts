@@ -1,5 +1,5 @@
 import "./main.js";
-import type { MutationStatus } from "@calque/client";
+import { MutationSubmissionError, type MutationStatus } from "@calque/client";
 import { client } from "./client.js";
 
 // The entry of `vite build --mode harness`, the build the benchmark and the
@@ -61,6 +61,14 @@ interface ShownValue {
   paintedAt: number | null;
 }
 
+interface PageWrite {
+  readonly calledAt: number;
+  answeredAt: number | null;
+  mutationId: string | null;
+  answer: string | null;
+  failure: string | null;
+}
+
 const MAX_RECORDS = 512;
 const ROW_HEIGHT = 34;
 const ID_COLUMN = 1;
@@ -76,6 +84,10 @@ const writes: TrackedWrite[] = [];
 /** The comments on screen when an insert was asked for, to find the new one. */
 const commentsBefore = new WeakMap<TrackedWrite, ReadonlySet<string>>();
 const shownValues: ShownValue[] = [];
+const pageWrites: PageWrite[] = [];
+const latestState = new Map<string, MutationStatus["state"]>();
+const canonicalAt = new Map<string, number>();
+let pageWriter: ReturnType<typeof setInterval> | undefined;
 let publications = 0;
 /** Every change of the client's status, as `performance.now()` saw it. */
 let statusLog: readonly { readonly state: string; readonly at: number }[] = [
@@ -329,6 +341,9 @@ document.addEventListener(
 
 client.subscribeMutations((status) => {
   const now = performance.now();
+  latestState.set(status.mutationId, status.state);
+  if (status.state === "canonical" && !canonicalAt.has(status.mutationId))
+    canonicalAt.set(status.mutationId, now);
   let write = writes.find(
     (candidate) => candidate.mutationId === status.mutationId,
   );
@@ -402,6 +417,58 @@ const probe = {
     return statusLog;
   },
   mutations: () => writes.map((write) => ({ ...write })),
+  startWrites: async (everyMs: number) => {
+    if (pageWriter !== undefined)
+      throw new Error("the page is already writing");
+    const rows = await client.db.issues.slice(0, 64);
+    const issue = rows.find((row) => !row.is_sentinel);
+    if (!issue) throw new Error("the working set holds no issue to write");
+    const write = () => {
+      const entry: PageWrite = {
+        calledAt: performance.now(),
+        answeredAt: null,
+        mutationId: null,
+        answer: null,
+        failure: null,
+      };
+      pageWrites.push(entry);
+      client.db.issues
+        .update({ id: issue.id }, { updated_at: new Date().toISOString() })
+        .then(
+          (result) => {
+            entry.answeredAt = performance.now();
+            entry.mutationId = result.mutationId;
+            entry.answer = result.state;
+          },
+          (error: unknown) => {
+            entry.answeredAt = performance.now();
+            if (error instanceof MutationSubmissionError)
+              entry.mutationId = error.mutationId;
+            entry.answer = "failed";
+            entry.failure =
+              error instanceof Error ? error.message : String(error);
+          },
+        );
+    };
+    write();
+    pageWriter = setInterval(write, everyMs);
+  },
+  stopWrites: () => {
+    clearInterval(pageWriter);
+    pageWriter = undefined;
+  },
+  pageWrites: () =>
+    pageWrites.map((write) => ({
+      ...write,
+      state:
+        write.mutationId === null
+          ? write.answer
+          : (latestState.get(write.mutationId) ?? write.answer),
+      canonicalAt:
+        write.mutationId === null
+          ? null
+          : (canonicalAt.get(write.mutationId) ?? null),
+    })),
   shown: () => shownValues.map((value) => ({ ...value })),
   scrollGrid: (row: number) => {
     const scroller = gridPanel()?.querySelector(".dvn-scroller");

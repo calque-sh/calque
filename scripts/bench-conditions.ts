@@ -147,6 +147,11 @@ export interface BenchOptions {
    * place of the full run's 30, with one traced sample.
    */
   readonly judged?: number;
+  /**
+   * `--page-writes <ms>`: the realtime page updates one issue every ms, from
+   * its warm-up probes until the load stops.
+   */
+  readonly pageWrites?: number;
 }
 
 /** The schema changes `--schema-change` takes. */
@@ -217,6 +222,9 @@ export function unjudgedReasons(options: BenchOptions): string[] {
       ? []
       : [`bootstrap probe with ${String(options.bootstrapProbe)} narrow sets`]),
     ...(options.coldUnderLoad ? ["cold samples under the load"] : []),
+    ...(options.pageWrites === undefined
+      ? []
+      : [`page writing every ${String(options.pageWrites)} ms`]),
     ...(options.probeSplit ? ["probes split by a tap"] : []),
     ...(options.burst === undefined
       ? []
@@ -283,7 +291,7 @@ export function rendersPlan(
 }
 
 const USAGE =
-  "usage: pnpm bench [-- --smoke] [--calque <path>] [--dataset <content-v1|v1>] [--network <off|Mbit/s/latency ms|shaped:Mbit/s/RTT ms>] [--diagnostic] [--hold-until-logged <text>] [--realtime-only] [--postgres-bin <dir>] [--no-edge] [--background-clients <n>] [--background-qos utility] [--load-rate <tx/s>] [--bootstrap-probe <narrow sets>] [--cold-under-load] [--probe-split] [--burst <first visits>] [--tail <transactions>] [--recut-tail-ratio <ratio>] [--recut-min-interval <seconds>] [--recut-keep-ratio <ratio>] [--no-stored-rows] [--no-compacted-catch-up] [--returning] [--between-visits <transactions>] [--schema-change <config-add|rewrite-whole|rename-suspend>] [--candidate <module>] [--judged <n>]";
+  "usage: pnpm bench [-- --smoke] [--calque <path>] [--dataset <content-v1|v1>] [--network <off|Mbit/s/latency ms|shaped:Mbit/s/RTT ms>] [--diagnostic] [--hold-until-logged <text>] [--realtime-only] [--postgres-bin <dir>] [--no-edge] [--background-clients <n>] [--background-qos utility] [--load-rate <tx/s>] [--bootstrap-probe <narrow sets>] [--cold-under-load] [--probe-split] [--burst <first visits>] [--tail <transactions>] [--recut-tail-ratio <ratio>] [--recut-min-interval <seconds>] [--recut-keep-ratio <ratio>] [--no-stored-rows] [--no-compacted-catch-up] [--returning] [--between-visits <transactions>] [--schema-change <config-add|rewrite-whole|rename-suspend>] [--candidate <module>] [--judged <n>] [--page-writes <ms>]";
 
 export function parseBenchArguments(
   arguments_: readonly string[],
@@ -316,6 +324,7 @@ export function parseBenchArguments(
   let schemaChange: SchemaChange | null = null;
   let candidate: BenchOptions["candidate"] = null;
   let judged: number | null = null;
+  let pageWrites: number | null = null;
   const value = (index: number) => {
     const next = rest[index + 1];
     if (next === undefined || next.startsWith("--")) throw new Error(USAGE);
@@ -406,6 +415,9 @@ export function parseBenchArguments(
     } else if (argument === "--judged" && judged === null) {
       judged = parseJudged(value(index));
       index += 1;
+    } else if (argument === "--page-writes" && pageWrites === null) {
+      pageWrites = parsePageWrites(value(index));
+      index += 1;
     } else throw new Error(USAGE);
   }
   // The clients follow the realtime session, and would load every cold sample.
@@ -424,6 +436,10 @@ export function parseBenchArguments(
   if (bootstrapProbe !== null && !realtimeOnly)
     throw new Error(
       "--bootstrap-probe posts beside the realtime session, so it needs --realtime-only",
+    );
+  if (pageWrites !== null && !realtimeOnly)
+    throw new Error(
+      "--page-writes writes from the realtime page, so it needs --realtime-only",
     );
   if (coldUnderLoad && !realtimeOnly)
     throw new Error(
@@ -468,6 +484,7 @@ export function parseBenchArguments(
       ...(burst === null ? [] : ["--burst"]),
       ...(tail === null ? [] : ["--tail"]),
       ...(schemaChange === null ? [] : ["--schema-change"]),
+      ...(pageWrites === null ? [] : ["--page-writes"]),
     ];
     if (refused.length > 0)
       throw new Error(
@@ -502,7 +519,18 @@ export function parseBenchArguments(
     ...(schemaChange === null ? {} : { schemaChange }),
     candidate,
     ...(judged === null ? {} : { judged }),
+    ...(pageWrites === null ? {} : { pageWrites }),
   };
+}
+
+/** `--page-writes`'s value: a whole number of milliseconds from 100 to 60,000. */
+export function parsePageWrites(text: string): number {
+  const ms = /^[0-9]+$/u.test(text) ? Number(text) : Number.NaN;
+  if (!Number.isSafeInteger(ms) || ms < 100 || ms > 60_000)
+    throw new Error(
+      "--page-writes takes a whole number of milliseconds from 100 to 60000",
+    );
+  return ms;
 }
 
 /** `--judged`'s value: a whole number of samples from 1 to 90. */

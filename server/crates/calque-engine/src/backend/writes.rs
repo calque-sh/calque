@@ -1,11 +1,6 @@
 //! Writes: the commands a deployment mounts and how a write is authorized.
 
-use super::registry::{RegistryFull, Writer};
 use super::*;
-use mutation_api::MutationBatchError;
-use sync_protocol::mutation::{MutationBatchResponse, MutationOutcomeCode};
-use sync_protocol::MAX_MUTATION_BATCH_SIZE;
-use sync_types::MutationId;
 
 /// The commands one deployment mounts: which collection maps to which
 /// registered command, and which operations that command may be asked for here.
@@ -184,7 +179,7 @@ impl LocalBackend {
         &self,
         bearer: &str,
         request: &MutationBatchRequest,
-    ) -> Result<(MutationAuthorization, RegisteringWriter), MutationHttpError> {
+    ) -> Result<MutationAuthorization, MutationHttpError> {
         let serving = self.serving();
         if serving.artifact() == ARTIFACT_RETIRED {
             return Err(MutationHttpError::Unavailable);
@@ -201,97 +196,21 @@ impl LocalBackend {
             return Err(MutationHttpError::Forbidden);
         }
         let now = now_unix_micros().map_err(|_| MutationHttpError::Unavailable)?;
-        let plan_id = self.inner.plans.authorize_write(
+        self.inner.plans.authorize_write(
             &request.authorization_scope_token,
             &request.client_instance_id,
             &request.device_id,
             &scope,
             now,
         )?;
-        let authorization = MutationAuthorization::new(
+        MutationAuthorization::new(
             self.inner.source_id.clone(),
             &self.inner.activated,
             request.authorization_scope_token.clone(),
             scope,
             capability,
         )
-        .map_err(|_| MutationHttpError::Unavailable)?;
-        let writer = Writer::new(&plan_id, &request.client_instance_id, &request.device_id);
-        Ok((authorization, RegisteringWriter(writer)))
-    }
-
-    pub(crate) fn register_writes(
-        &self,
-        writer: RegisteringWriter,
-        request: &MutationBatchRequest,
-    ) -> Result<RegisteredWrites, MutationHttpError> {
-        if request.mutations.len() > MAX_MUTATION_BATCH_SIZE {
-            return Err(MutationHttpError::InvalidRequest);
-        }
-        let ids = request
-            .mutations
-            .iter()
-            .map(|mutation| MutationId::new(mutation.mutation_id.clone()))
-            .collect::<Result<BTreeSet<_>, _>>()
-            .map_err(|_| MutationHttpError::InvalidRequest)?;
-        let writer = writer.0;
-        let added = self
-            .inner
-            .writes
-            .register(&writer, &ids, std::time::Instant::now())
-            .map_err(|RegistryFull| MutationHttpError::Unavailable)?;
-        Ok(RegisteredWrites { writer, added })
-    }
-
-    pub(crate) fn settle_writes(
-        &self,
-        registered: RegisteredWrites,
-        executed: &Result<MutationBatchResponse, MutationBatchError>,
-    ) {
-        let RegisteredWrites { writer, added } = registered;
-        match executed {
-            Ok(response) => {
-                let refused = response
-                    .outcomes
-                    .iter()
-                    .filter(|outcome| {
-                        !matches!(
-                            MutationOutcomeCode::try_from(outcome.code),
-                            Ok(MutationOutcomeCode::AcceptedAwaitingCanonicalEcho
-                                | MutationOutcomeCode::AlreadyAcceptedAwaitingCanonicalEcho
-                                | MutationOutcomeCode::AlreadyCanonical)
-                        )
-                    })
-                    .filter_map(|outcome| MutationId::new(outcome.mutation_id.clone()).ok())
-                    .collect::<Vec<_>>();
-                self.inner.writes.forget(&writer, &refused);
-            }
-            Err(
-                MutationBatchError::UnsupportedProtocol
-                | MutationBatchError::InvalidRequest
-                | MutationBatchError::InvalidAuthorization,
-            ) => self.inner.writes.forget(&writer, &added),
-            Err(_) => {}
-        }
-    }
-
-    pub(super) fn forget_acknowledged(
-        &self,
-        incoming: &IncomingChangeRequest,
-        acknowledged: &[String],
-    ) {
-        if acknowledged.is_empty() {
-            return;
-        }
-        self.inner
-            .writes
-            .forget_acknowledged(&writer_of(incoming), acknowledged);
-    }
-
-    pub(super) fn registers_writes(&self, request: &change_api::ChangeBatchRequest) -> bool {
-        self.inner.mutations.get().is_some()
-            && request.stream
-            && request.through_cursor_inclusive.is_none()
+        .map_err(|_| MutationHttpError::Unavailable)
     }
 
     pub(crate) fn server_time_unix_micros(&self) -> Result<u64, MutationHttpError> {
@@ -308,20 +227,11 @@ impl LocalBackend {
         &self,
         incoming: &IncomingChangeRequest,
         scope: &AuthorizedScope,
-        registered: bool,
     ) -> Result<ResolvedMutationAcknowledgements, ChangeBatchError> {
         let Some(support) = self.inner.mutations.get() else {
             return Ok(ResolvedMutationAcknowledgements::default());
         };
-        let mut requested = incoming.pending_mutation_ids().clone();
-        if registered {
-            requested.extend(
-                self.inner
-                    .writes
-                    .registered(&writer_of(incoming), std::time::Instant::now()),
-            );
-        }
-        if requested.is_empty() {
+        if incoming.pending_mutation_ids().is_empty() {
             return Ok(ResolvedMutationAcknowledgements::default());
         }
         let support = Arc::clone(support);
@@ -330,6 +240,7 @@ impl LocalBackend {
         // written under even after a fence has moved the deployment on.
         let scope = scope.clone();
         let device_id = incoming.device_id().to_owned();
+        let requested = incoming.pending_mutation_ids().clone();
         tokio::task::spawn_blocking(move || {
             support.with_client(|client| {
                 mutation_api::resolve_acknowledgements(
@@ -351,19 +262,4 @@ impl LocalBackend {
             _ => ChangeBatchError::InvalidMutationAcknowledgementProof,
         })
     }
-}
-
-pub(crate) struct RegisteringWriter(Writer);
-
-pub(crate) struct RegisteredWrites {
-    writer: Writer,
-    added: BTreeSet<MutationId>,
-}
-
-fn writer_of(incoming: &IncomingChangeRequest) -> Writer {
-    Writer::new(
-        incoming.request().plan_id.as_str(),
-        incoming.client_instance_id(),
-        incoming.device_id(),
-    )
 }

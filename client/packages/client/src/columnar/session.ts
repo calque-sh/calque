@@ -841,9 +841,8 @@ export class ColumnarSession {
 
   /**
    * Applies one mutation to the overlay, nudges the change stream so the poll
-   * in flight restarts carrying the new pending id unless that stream
-   * acknowledges the write unnamed, then submits it. Only the canonical echo
-   * confirms it.
+   * in flight restarts carrying the new pending id, then submits it. Only the
+   * canonical echo confirms it.
    */
   async #mutate(
     written: ResubmittableMutation,
@@ -865,8 +864,7 @@ export class ColumnarSession {
     if (operations.length > 0) this.#unshown.add(mutationId);
     this.#setMutationStatus({ ...target, state: "submitting" });
     this.#rerun(activation, false);
-    if (target.command === undefined) activation.live?.nudgeForWrite();
-    else activation.live?.nudge();
+    activation.live?.nudge();
     return this.#track(
       mutationId,
       this.#submitUntilDecided(mutationId, { ...written, send }),

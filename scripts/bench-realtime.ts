@@ -64,13 +64,19 @@ import {
   longTaskSummary,
   oraclePage,
   type PageFacts,
+  type PageWrite,
+  pageWriteProblems,
+  pageWritesLine,
   readEngagement,
   readGridRows,
   readPageFacts,
   readPageState,
+  readPageWrites,
   readPublications,
   reportedError,
   startEngagement,
+  startPageWrites,
+  stopPageWrites,
 } from "./bench-page.ts";
 import { PsqlSession, runSql } from "./bench-postgres.ts";
 import { PROFILED_PROBES, startProfile, stopProfile } from "./bench-profile.ts";
@@ -332,6 +338,7 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
   let shaping: ShapingWitness | KernelShapingWitness | null = null;
   let shapingFailure: string | null = null;
   let engagement: Engagement | null = null;
+  let pageWrites: PageWrite[] | null = null;
   let background: BackgroundClients | null = null;
   let backgroundReport: BackgroundReport | null = null;
   let burstOutcomes: BurstOutcome[] = [];
@@ -460,6 +467,8 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
       let profiling = false;
       try {
         engagementStart = await startEngagement(session.page);
+        if (run.options.pageWrites !== undefined)
+          await startPageWrites(session.page, run.options.pageWrites);
         const ran = await takeSamples(
           {
             warmups: run.plan.probeWarmups,
@@ -581,6 +590,8 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
           sessionFailure = `a probe failed: ${error instanceof Error ? error.message : String(error)}`;
       } finally {
         if (profiling) await stopProfile(run, session).catch(() => undefined);
+        if (run.options.pageWrites !== undefined)
+          await stopPageWrites(session.page).catch(() => undefined);
         if (engagementStart !== null)
           engagement = await readEngagement(
             session.page,
@@ -603,6 +614,13 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
       drain = await awaitQuietPublications(() =>
         readPublications(session.page),
       );
+      if (run.options.pageWrites !== undefined) {
+        pageWrites = await readPageWrites(
+          session.page,
+          session.network.monotonicMinusEpochSeconds,
+        ).catch(() => null);
+        log(pageWritesLine(pageWrites));
+      }
       await monitor.stop();
       calqueCpu =
         server?.pid == null || cpuStart.seconds === null
@@ -679,6 +697,12 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
           );
       }
     }
+    if (run.options.pageWrites !== undefined)
+      finalProblems.push(
+        ...(pageWrites === null
+          ? ["the page's writes were not read"]
+          : pageWriteProblems(pageWrites)),
+      );
     const rss = session.rss.summary();
     const longTasks = longTaskSummary(facts);
     return {
@@ -725,6 +749,11 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
       shaping,
       shapingFailure,
       engagement,
+      ...(run.options.pageWrites === undefined
+        ? {}
+        : {
+            pageWrites: { everyMs: run.options.pageWrites, writes: pageWrites },
+          }),
       load,
       loadStoppedMs,
       loadSchedule: {
