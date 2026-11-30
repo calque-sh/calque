@@ -66,6 +66,7 @@ test("--network shaped: is the kernel shaper, and Chrome emulates nothing under 
         caddy: "2.11.4",
         binarySha256: CADDY.binarySha256,
         protocols: ["h1", "h2"],
+        syncEncode: false,
       },
     },
   });

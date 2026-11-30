@@ -12,6 +12,7 @@ import { checkoutPath } from "./bench-record.ts";
 import {
   type BenchCpuReading,
   DescendantCpu,
+  edgeCpuSeconds,
   type EnvironmentReading,
   parseCpuTable,
   parseCpuTime,
@@ -103,11 +104,13 @@ function readBenchCpu(postgres: BenchPostgres): BenchCpuReading {
   const usage = process.cpuUsage();
   const table = output("ps", ["-axo", "pid=,ppid=,time=,comm="]);
   const processes = table === null ? null : parseCpuTable(table);
+  const tree =
+    processes === null ? null : selectProcessTree(processes, process.pid);
   const descendants =
-    processes === null
+    tree === null
       ? null
       : descendantCpu.observe(
-          selectProcessTree(processes, process.pid).filter(
+          tree.filter(
             // The `ps` that printed the table is the runner's child too.
             (row) =>
               row.pid !== process.pid &&
@@ -121,6 +124,7 @@ function readBenchCpu(postgres: BenchPostgres): BenchCpuReading {
     descendantsSeconds: descendants?.seconds ?? null,
     descendantsAlive: descendants?.alive ?? null,
     postgresSeconds: postgres.cpuSeconds(processes),
+    edgeSeconds: tree === null ? null : edgeCpuSeconds(tree),
   };
 }
 

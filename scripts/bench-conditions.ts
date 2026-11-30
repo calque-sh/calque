@@ -141,6 +141,7 @@ export interface BenchOptions {
   readonly candidate: {
     readonly module: string;
     readonly service?: boolean;
+    readonly edgeEncode?: boolean;
   } | null;
   /**
    * `--judged <n>`: the judged cold samples and the judged probes, each in
@@ -733,7 +734,7 @@ export function withConditions(
       dataset: options.dataset,
       network: options.network,
       renderedPlan: rendersPlan(options),
-      edge: edgeRecord(options.edge),
+      edge: edgeRecord(options.edge, options.candidate?.edgeEncode === true),
     },
   };
 }

@@ -139,6 +139,7 @@ async function main(arguments_: readonly string[]): Promise<void> {
           candidate: {
             module: loaded.modulePath,
             service: !isCalqueCandidate(loaded.candidate),
+            edgeEncode: loaded.candidate.edgeEncode === true,
           },
         };
   const shaper =
@@ -263,7 +264,7 @@ async function main(arguments_: readonly string[]): Promise<void> {
       realtimeOnly: options.realtimeOnly,
       schemaChange: options.schemaChange ?? null,
       renderedPlan: rendersPlan(options),
-      edge: edgeRecord(options.edge),
+      edge: edgeRecord(options.edge, options.candidate?.edgeEncode === true),
       dataset: {
         name: options.dataset,
         id: DATASETS[options.dataset],
@@ -334,7 +335,7 @@ async function main(arguments_: readonly string[]): Promise<void> {
     // Before `start`, which can fail half way: `remove` deletes whatever it
     // made and does nothing when it made nothing.
     postgresStarted = true;
-    postgres.start(postgresPort);
+    postgres.start(postgresPort, loaded?.candidate.sourceCpuset ?? null);
     const sourceEnvironment = postgresEnvironmentFromUrl(
       databaseUrl(postgresPort, SOURCE_ROLE, SOURCE_ROLE),
     );
@@ -389,6 +390,7 @@ async function main(arguments_: readonly string[]): Promise<void> {
         pageEdge,
         calqueEdge,
         ...(tap === null ? {} : { calqueTap: tap.port }),
+        syncEncode: options.candidate?.edgeEncode === true,
       });
       log(`edge: ${caddyVersion(caddy.executablePath)}, TLS with HTTP/2`);
     }

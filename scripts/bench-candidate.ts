@@ -71,6 +71,8 @@ interface CandidateBase {
    * PostgreSQL starts. Resolves with the built page's directory.
    */
   build(): Promise<{ readonly pageRoot: string }>;
+  readonly edgeEncode?: boolean;
+  readonly sourceCpuset?: string;
 }
 
 /**

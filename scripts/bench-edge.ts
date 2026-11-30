@@ -30,15 +30,20 @@ interface EdgeRecord {
   readonly caddy: string;
   readonly binarySha256: string;
   readonly protocols: readonly string[];
+  readonly syncEncode: boolean;
 }
 
 /** The pinned edge's record, or null for a run without the edge. */
-export function edgeRecord(edge: boolean): EdgeRecord | null {
+export function edgeRecord(
+  edge: boolean,
+  syncEncode = false,
+): EdgeRecord | null {
   return edge
     ? {
         caddy: CADDY.version,
         binarySha256: CADDY.binarySha256,
         protocols: [...EDGE_PROTOCOLS],
+        syncEncode,
       }
     : null;
 }
@@ -54,6 +59,7 @@ interface EdgePorts {
   readonly calqueEdge: number;
   /** `--probe-split`'s tap in front of calque's port, which the edge reaches calque through. */
   readonly calqueTap?: number;
+  readonly syncEncode?: boolean;
 }
 
 export interface EdgePlan {
@@ -70,8 +76,9 @@ export interface EdgePlan {
 /**
  * The edge's Caddyfile. calque dev compares Host byte for byte against its
  * own loopback address, so the calque site forwards that, as the self-host
- * site forwards the public host. Neither site has an `encode` directive, so
- * the edge sends each response in the coding its upstream chose.
+ * site forwards the public host. The page's site has no `encode` directive,
+ * and the calque site has one only under `syncEncode`, so otherwise the edge
+ * sends each response in the coding its upstream chose.
  */
 export function edgeCaddyfile(
   ports: EdgePorts,
@@ -94,7 +101,7 @@ https://127.0.0.1:${String(ports.pageEdge)} {
 
 https://127.0.0.1:${String(ports.calqueEdge)} {
 \ttls ${certificate} ${key}
-\treverse_proxy 127.0.0.1:${String(ports.calqueTap ?? ports.calque)} {
+${ports.syncEncode === true ? "\tencode\n" : ""}\treverse_proxy 127.0.0.1:${String(ports.calqueTap ?? ports.calque)} {
 \t\theader_up Host 127.0.0.1:${String(ports.calque)}
 \t}
 }

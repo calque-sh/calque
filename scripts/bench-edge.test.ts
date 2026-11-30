@@ -42,6 +42,23 @@ test("under --probe-split the edge reaches calque through the tap and still forw
   assert.match(caddyfile, /^\treverse_proxy 127\.0\.0\.1:41001$/m);
 });
 
+test("syncEncode puts encode on the sync site alone", () => {
+  const caddyfile = edgeCaddyfile(
+    { ...PORTS, syncEncode: true },
+    "/c/edge.crt",
+    "/c/edge.key",
+  );
+  assert.match(
+    caddyfile,
+    /^https:\/\/127\.0\.0\.1:45602 \{\n\ttls \/c\/edge\.crt \/c\/edge\.key\n\tencode\n\treverse_proxy 127\.0\.0\.1:41002 \{$/m,
+  );
+  assert.equal(caddyfile.match(/encode/g)?.length, 1);
+  assert.doesNotMatch(
+    edgeCaddyfile(PORTS, "/c/edge.crt", "/c/edge.key"),
+    /encode/,
+  );
+});
+
 test("--probe-split needs the edge and content-v1", () => {
   assert.equal(parseBenchArguments(["--probe-split"]).probeSplit, true);
   assert.equal(parseBenchArguments([]).probeSplit, undefined);

@@ -80,9 +80,10 @@ export interface PostgresRecord {
 export interface BenchPostgres {
   /**
    * Starts an empty server on 127.0.0.1:`port`, with its database made and
-   * `docker/postgres-init` run against it.
+   * `docker/postgres-init` run against it. A container runs on `cpuset`'s
+   * CPUs when one is given; the native server refuses one.
    */
-  start(port: number): void;
+  start(port: number, cpuset?: string | null): void;
   /** Stops and deletes what `start` made, and does nothing when it made nothing. */
   remove(): void;
   /**
@@ -152,7 +153,7 @@ export class ContainerPostgres implements BenchPostgres {
     this.network = network;
   }
 
-  start(port: number): void {
+  start(port: number, cpuset: string | null = null): void {
     const label = containerLabel();
     if (label !== null) {
       if (label !== CONTAINER_LABEL_VALUE)
@@ -182,6 +183,7 @@ export class ContainerPostgres implements BenchPostgres {
       ...(this.network === null
         ? []
         : ["--network", this.network, "--network-alias", POSTGRES_ALIAS]),
+      ...(cpuset === null ? [] : ["--cpuset-cpus", cpuset]),
       "-p",
       `127.0.0.1:${String(port)}:5432`,
       "-e",
@@ -336,7 +338,9 @@ export class NativePostgres implements BenchPostgres {
     return join(this.#directory, "data");
   }
 
-  start(port: number): void {
+  start(port: number, cpuset: string | null = null): void {
+    if (cpuset !== null)
+      throw new Error("a native PostgreSQL server cannot run on a cpuset");
     const version = this.#run("postgres", ["--version"]).trim();
     if (parsePostgresMajor(version) !== 18)
       throw new Error(

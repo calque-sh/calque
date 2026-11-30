@@ -127,8 +127,9 @@ export function readPlanKey(page: Page): Promise<boolean | null> {
 
 /**
  * Waits until a page that missed its stored copy marks whether the copy it
- * stored landed, for at most `STORE_OUTCOME_TIMEOUT_MS`. A page that marked
- * no miss stores nothing, and is not waited for.
+ * stored landed, and a page counting what its store holds marks the count
+ * done, for at most `STORE_OUTCOME_TIMEOUT_MS`. A page that marked neither
+ * is not waited for.
  */
 export async function awaitStoreOutcome(page: Page): Promise<void> {
   const started = hrtimeMs();
@@ -137,9 +138,10 @@ export async function awaitStoreOutcome(page: Page): Promise<void> {
       const marked = (name: string) =>
         performance.getEntriesByName(`calque:${name}`, "mark").length > 0;
       return (
-        !marked("store:miss") ||
-        marked("store:written") ||
-        marked("store:abandoned")
+        (!marked("store:miss") ||
+          marked("store:written") ||
+          marked("store:abandoned")) &&
+        (!marked("store:counting") || marked("store:counted"))
       );
     });
     if (settled || hrtimeMs() - started >= STORE_OUTCOME_TIMEOUT_MS) return;

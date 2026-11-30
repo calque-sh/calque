@@ -133,6 +133,7 @@ import {
   DescendantCpu,
   directionalReasons,
   distribution,
+  edgeCpuSeconds,
   edgeProtocolLine,
   judgeArtifactObject,
   judgeEdgeProtocol,
@@ -1698,6 +1699,7 @@ const quiet: EnvironmentReading = {
     descendantsSeconds: null,
     descendantsAlive: null,
     postgresSeconds: null,
+    edgeSeconds: null,
   },
 };
 
@@ -2126,6 +2128,15 @@ test("the benchmark's CPU time reads ps, cgroup and a pid that exits or is reuse
       },
     ],
   );
+  const edge = parseCpuTable(
+    [
+      "  101     1   1:02.50 /usr/local/bin/node",
+      "  404   101   0:01.25 /tmp/bench/caddy-2.11.4/caddy",
+      "  505   101   0:00.50 /usr/local/bin/caddyfile-lint",
+    ].join("\n"),
+  );
+  assert.equal(edgeCpuSeconds(edge), 1.25);
+  assert.equal(edgeCpuSeconds(edge.slice(0, 1)), null);
   assert.equal(
     parseCgroupCpuSeconds("usage_usec 2500000\nuser_usec 2000000\n"),
     2.5,

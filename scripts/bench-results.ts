@@ -392,6 +392,7 @@ export interface BenchCpuReading {
    * process tree as `NativePostgres.cpuSeconds` reads it; null when unread.
    */
   readonly postgresSeconds: number | null;
+  readonly edgeSeconds: number | null;
 }
 
 /** `ps`'s `time` column: `[[dd-]hh:]mm:ss.ss`, minutes past 59 on macOS. */
@@ -432,6 +433,13 @@ export function parseCpuTable(stdout: string): CpuRow[] {
     });
   }
   return rows;
+}
+
+export function edgeCpuSeconds(rows: readonly CpuRow[]): number | null {
+  const edge = rows.filter((row) => /(?:^|\/)caddy$/u.test(row.command));
+  return edge.length === 0
+    ? null
+    : edge.reduce((total, row) => total + row.cpuSeconds, 0);
 }
 
 /** A cgroup v2 `cpu.stat`'s `usage_usec`, in seconds. */
