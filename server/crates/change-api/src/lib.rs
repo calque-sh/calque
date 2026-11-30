@@ -24,8 +24,9 @@ use sync_protocol::{
     },
     encode_sealed_change_frame, verify_revocation_barrier, BatchFramesDigest, FrameEncodeError,
     RevocationBarrierVerificationKey, SealedChangeFrame, SealedChangeFrameError,
-    FRAME_LENGTH_PREFIX_BYTES, MAX_CHANGE_AUTHORIZATION_TOKEN_BYTES, MAX_CLIENT_INSTANCE_ID_BYTES,
-    MAX_DEVICE_ID_BYTES, MAX_LONG_POLL_TIMEOUT_MS, MAX_PENDING_MUTATION_IDS, MAX_REQUEST_TABLES,
+    FRAME_LENGTH_PREFIX_BYTES, MAX_ACKNOWLEDGEABLE_MUTATION_IDS,
+    MAX_CHANGE_AUTHORIZATION_TOKEN_BYTES, MAX_CLIENT_INSTANCE_ID_BYTES, MAX_DEVICE_ID_BYTES,
+    MAX_LONG_POLL_TIMEOUT_MS, MAX_PENDING_MUTATION_IDS, MAX_REQUEST_TABLES,
     MIN_LONG_POLL_TIMEOUT_MS, PROTOCOL_VERSION,
 };
 use sync_types::{
@@ -231,7 +232,7 @@ impl ChangeAuthorization {
         if plan.table_starts.is_empty() || plan.table_starts.len() > MAX_REQUEST_TABLES {
             return Err(ChangeAuthorizationError::InvalidTableSet);
         }
-        if plan.acknowledgeable_mutation_ids.len() > MAX_PENDING_MUTATION_IDS {
+        if plan.acknowledgeable_mutation_ids.len() > MAX_ACKNOWLEDGEABLE_MUTATION_IDS {
             return Err(ChangeAuthorizationError::TooManyMutationAcknowledgements);
         }
         if let Some(table_id) = plan
@@ -577,6 +578,7 @@ pub struct ChangeBatch {
     /// True when this batch ended on the authorization-generation fence and
     /// carries the barrier frame that says so.
     pub revocation_barrier_emitted: bool,
+    pub acknowledged_mutation_ids: Vec<String>,
     pub stats: ChangeBatchStats,
 }
 
@@ -1334,7 +1336,7 @@ impl<'a, R: ChangeRecords + ?Sized> ChangeBatchBuilder<'a, R> {
             relevant_transaction_count: relevant_transactions,
             relevant_operation_count: relevant_operations,
             server_time_unix_micros,
-            acknowledged_mutation_ids: acknowledged,
+            acknowledged_mutation_ids: acknowledged.clone(),
             frame_count: 0,
             frames_sha256: Vec::new(),
         })?;
@@ -1349,6 +1351,7 @@ impl<'a, R: ChangeRecords + ?Sized> ChangeBatchBuilder<'a, R> {
             relevant_operations,
             currently_up_to_date,
             revocation_barrier_emitted: emitted_barrier.is_some(),
+            acknowledged_mutation_ids: acknowledged,
             stats: ChangeBatchStats {
                 scanned_records: u64::try_from(scan.records)
                     .map_err(|_| ChangeBatchError::CountOverflow)?,

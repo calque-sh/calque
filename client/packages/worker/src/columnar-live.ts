@@ -37,6 +37,7 @@ import type {
 import { RuntimeError } from "./runtime-error.js";
 
 const CHANGE_MEDIA_TYPE = "application/vnd.calque.change.v1+protobuf";
+const REGISTERS_WRITES_HEADER = "x-calque-registers-writes";
 const RETRY_INITIAL_MS = 100;
 const RETRY_MAX_MS = 5_000;
 /**
@@ -213,6 +214,8 @@ export class ColumnarLiveSession {
   #terms: ColumnarLiveTerms;
   /** Aborts only the request in flight; the loop's own controller stays. */
   #poll: AbortController | undefined;
+  #registering: { poll: AbortController; planId: string } | undefined;
+  #relied = false;
   /** The request sent ahead, until the first request takes or drops it. */
   #sent: SentCatchUp | undefined;
   /**
@@ -305,7 +308,9 @@ export class ColumnarLiveSession {
 
   /** Sends every request from the next one on under a renewed plan. */
   renew(terms: ColumnarLiveTerms): void {
+    const relied = this.#relied && terms.planId !== this.#terms.planId;
     this.#terms = terms;
+    if (relied) this.nudge();
   }
 
   /**
@@ -316,7 +321,23 @@ export class ColumnarLiveSession {
   nudge(): void {
     if (!this.#controller) return;
     this.#nudged = true;
+    this.#registering = undefined;
+    this.#relied = false;
     this.#poll?.abort();
+  }
+
+  nudgeForWrite(): void {
+    const registering = this.#registering;
+    if (
+      registering !== undefined &&
+      registering.poll === this.#poll &&
+      !registering.poll.signal.aborted &&
+      registering.planId === this.#terms.planId
+    ) {
+      this.#relied = true;
+      return;
+    }
+    this.nudge();
   }
 
   async #run(controller: AbortController): Promise<void> {
@@ -367,6 +388,12 @@ export class ColumnarLiveSession {
     const terms = this.#terms;
     try {
       const response = await this.#request(poll.signal, fence, terms);
+      if (
+        fence === undefined &&
+        !poll.signal.aborted &&
+        response.headers.get(REGISTERS_WRITES_HEADER) === "1"
+      )
+        this.#registering = { poll, planId: terms.planId };
       const reader = response.body?.getReader();
       const splitter = new ChangeBatchSplitter(this.#options.maxBatchBytes);
       // The reader stops while it holds more than one batch's bound, so a
@@ -434,6 +461,10 @@ export class ColumnarLiveSession {
     } finally {
       loop.signal.removeEventListener("abort", forward);
       if (this.#poll === poll) this.#poll = undefined;
+      if (this.#registering?.poll === poll) {
+        this.#registering = undefined;
+        this.#relied = false;
+      }
     }
   }
 

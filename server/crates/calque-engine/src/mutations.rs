@@ -191,9 +191,10 @@ impl MutationHttpBackend for LocalMutationBackend {
             // or for PostgreSQL leaves the write running, and the fence must
             // wait for its commit.
             let fence = backend.fence_shared().await;
-            let authorization = backend.authorize_mutation(bearer.expose(), &request)?;
+            let (authorization, writer) = backend.authorize_mutation(bearer.expose(), &request)?;
             let server_time_unix_micros = backend.server_time_unix_micros()?;
-            tokio::task::spawn_blocking(move || {
+            let registered = backend.register_writes(writer, &request)?;
+            let executed = tokio::task::spawn_blocking(move || {
                 let _fence = fence;
                 support.with_client(|client| {
                     execute_batch(
@@ -206,8 +207,9 @@ impl MutationHttpBackend for LocalMutationBackend {
                 })
             })
             .await
-            .map_err(|_| MutationHttpError::Unavailable)?
-            .map_err(map_batch_error)
+            .map_err(|_| MutationHttpError::Unavailable)?;
+            backend.settle_writes(registered, &executed);
+            executed.map_err(map_batch_error)
         }
     }
 }

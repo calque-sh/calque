@@ -230,7 +230,7 @@ impl Plans {
         device_id: &str,
         scope: &AuthorizedScope,
         now: i64,
-    ) -> Result<(), MutationHttpError> {
+    ) -> Result<String, MutationHttpError> {
         // The token is the secret; a batch from another client instance, or
         // from a device other than the one the bootstrap named, is a bad
         // request.
@@ -250,7 +250,7 @@ impl Plans {
         if claims.scope_hash() != Some(*scope.scope_hash().as_bytes()) {
             return Err(MutationHttpError::Forbidden);
         }
-        Ok(())
+        Ok(claims.plan_id)
     }
 }
 

@@ -506,6 +506,22 @@ describe("direct-columnar session", () => {
     await client.close();
   });
 
+  it("keeps a stream that registers the page's writes across a write", async () => {
+    const poll = controllableLongPoll();
+    const { client, worker } = makeClient(plan(), poll.fetcher);
+    expect(await settled(client)).toEqual({ state: "ready" });
+    await until(() => poll.open === 1, "the first poll");
+    poll.openRegistering();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await expect(
+      client.db.events.update({ id: 1n }, { level: "warn" }),
+    ).resolves.toMatchObject({ state: "awaiting_canonical_echo" });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(poll.requests).toHaveLength(1);
+    expect(worker.pendingIds).toHaveLength(1);
+    await client.close();
+  });
+
   it("drops a definitively refused mutation and refolds the survivors", async () => {
     const { client, worker } = makeClient(
       plan(),
