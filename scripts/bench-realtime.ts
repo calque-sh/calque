@@ -1039,6 +1039,7 @@ interface WalReading {
   readonly walBytes: number;
   readonly writes: number;
   readonly fsyncs: number;
+  readonly postgresCpuSeconds: number | null;
 }
 
 /** The source cluster's WAL counters: pg_stat_wal's and the wal rows of pg_stat_io. */
@@ -1057,6 +1058,7 @@ function readWal(run: Run): WalReading {
     walBytes: walBytes ?? Number.NaN,
     writes: writes ?? Number.NaN,
     fsyncs: fsyncs ?? Number.NaN,
+    postgresCpuSeconds: run.postgres.cpuSeconds(null),
   };
 }
 
