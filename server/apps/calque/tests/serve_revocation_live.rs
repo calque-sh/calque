@@ -2761,6 +2761,7 @@ fn a_re_cut_leaves_its_brotli_encode_for_later_while_writes_keep_a_re_cut_due() 
     let _exclusive = exclusive();
     let fixture = Fixture::new("brotlidefer");
     fixture.seed();
+    fixture.insert_together(100_000, &word_like_titles(1_000));
     let mut serving = serve_with(
         &fixture,
         1,
@@ -2808,6 +2809,30 @@ fn a_re_cut_leaves_its_brotli_encode_for_later_while_writes_keep_a_re_cut_due() 
     serving.stderr = Some(stderr);
     assert!(serving.shutdown(), "serve must exit cleanly on SIGTERM");
     fixture.drop_source();
+}
+
+/// Titles of words in a random order, which level 19 writes smaller than a
+/// publication's level 12. A brotli encode follows only a level-19 encode
+/// smaller than the object it replaces.
+fn word_like_titles(count: usize) -> Vec<String> {
+    const WORDS: [&str; 12] = [
+        "incident", "latency", "deploy", "rollback", "checkout", "timeout", "p95", "region",
+        "eu-west", "retry", "upstream", "degraded",
+    ];
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    (0..count)
+        .map(|_| {
+            (0..8)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    WORDS[(state % 12) as usize]
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect()
 }
 
 /// The index of the first of `logged` after `after` that holds `needle`.
