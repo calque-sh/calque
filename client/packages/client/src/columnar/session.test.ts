@@ -785,6 +785,66 @@ describe("direct-columnar session", () => {
     await client.close();
   });
 
+  it("resends a write the mutation route refused with 503, as a full write registry does", async () => {
+    let submissions = 0;
+    const { client, worker } = makeClient(
+      plan(),
+      undefined,
+      async (input, init) => {
+        submissions += 1;
+        return submissions === 1
+          ? new Response("temporarily unavailable", {
+              status: 503,
+              headers: { "retry-after": "1" },
+            })
+          : acceptedResponder(input, init);
+      },
+      undefined,
+      { automaticMutationResends: 1, mutationResendDelayMs: 1 },
+    );
+    expect(await settled(client)).toEqual({ state: "ready" });
+    const result = await client.db.events.update({ id: 1n }, { level: "warn" });
+    expect(result).toMatchObject({ state: "awaiting_canonical_echo" });
+    expect(submissions).toBe(2);
+    expect(worker.pendingIds).toEqual([result.mutationId]);
+    await client.close();
+  });
+
+  it("leaves a write the mutation route keeps refusing with 503 for retryMutation", async () => {
+    let refusing = true;
+    let submissions = 0;
+    const { client, worker } = makeClient(
+      plan(),
+      undefined,
+      async (input, init) => {
+        submissions += 1;
+        return refusing
+          ? new Response("temporarily unavailable", { status: 503 })
+          : acceptedResponder(input, init);
+      },
+      undefined,
+      { automaticMutationResends: 1, mutationResendDelayMs: 1 },
+    );
+    expect(await settled(client)).toEqual({ state: "ready" });
+    await expect(
+      client.db.events.update({ id: 1n }, { level: "warn" }),
+    ).rejects.toMatchObject({
+      code: "MUTATION_AMBIGUOUS",
+      recovery: "retry",
+      message: "mutation submission failed; retryMutation resends it",
+    });
+    expect(submissions).toBe(2);
+    const mutationId = worker.requests.find(
+      (request) => request.type === "mutate",
+    )?.mutationId as string;
+    expect(client.mutationStatus(mutationId)?.state).toBe("ambiguous");
+    refusing = false;
+    await expect(client.retryMutation(mutationId)).resolves.toMatchObject({
+      state: "awaiting_canonical_echo",
+    });
+    await client.close();
+  });
+
   it("rejects with the last lost response once the resends run out, and keeps the write for retryMutation", async () => {
     let failing = true;
     let submissions = 0;
