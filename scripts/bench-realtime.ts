@@ -48,6 +48,7 @@ import {
   loadTransactionSql,
   type OracleResult,
   pageOracle,
+  probeBenchIndex,
   probeInsertSql,
   probeSessionSql,
   readSourceState,
@@ -70,7 +71,7 @@ import {
   reportedError,
   startEngagement,
 } from "./bench-page.ts";
-import { PsqlSession } from "./bench-postgres.ts";
+import { PsqlSession, runSql } from "./bench-postgres.ts";
 import { log, writeRecord } from "./bench-record.ts";
 import {
   achievedTransactionsPerSecond,
@@ -330,6 +331,8 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
   let background: BackgroundClients | null = null;
   let backgroundReport: BackgroundReport | null = null;
   let burstOutcomes: BurstOutcome[] = [];
+  let walAtLoadStart: WalReading | null = null;
+  let walAtLoadStop: WalReading | null = null;
   let backgroundFailure: string | null = null;
   const voiding: { reason: string | null } = { reason: null };
   const voided = (reason: string) => {
@@ -439,6 +442,7 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
           server?.pid == null ? null : await processCpuSeconds(server.pid),
         ms: hrtimeMs(),
       };
+      if (run.tap !== null) walAtLoadStart = readWal(run);
       writer.start();
       const loadStartedMs = hrtimeMs();
       const clockPassed = clock.passed;
@@ -561,6 +565,7 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
           ).catch(() => null);
         load = await writer.stop();
         loadStoppedMs = hrtimeMs();
+        if (run.tap !== null) walAtLoadStop = readWal(run);
         await prober.close();
         if (bootstraps !== null)
           writeRecord(run, "bootstrap-probe", {
@@ -718,6 +723,9 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
             },
           }),
       ...(run.options.burst === undefined ? {} : { bursts: burstOutcomes }),
+      ...(run.tap === null
+        ? {}
+        : { wal: { atLoadStart: walAtLoadStart, atLoadStop: walAtLoadStop } }),
       calqueCpu,
       containerCpu,
       memory: session.rss.summary(),
@@ -868,14 +876,26 @@ async function probe(
     `BEGIN;\n${probeInsertSql(run.options.dataset, k)}`,
     `bench-probe-${String(k)}-begin`,
   );
+  if (run.tap !== null) {
+    const [hex] = await prober.query(
+      probeMarkerSql(k),
+      `bench-probe-${String(k)}-marker`,
+    );
+    if (!hex?.trim())
+      throw new Error(`probe ${String(k)}'s row has no message to mark`);
+    await run.tap.watch(k, Buffer.from(hex.trim(), "hex"));
+  }
   const tBefore = hrtimeMs();
   await prober.run("COMMIT;\n", `bench-probe-${String(k)}-commit`);
   const tAfter = hrtimeMs();
   const quietMs = STABLE_PAINT_RULE.holdWindowMilliseconds + HOLD_MARGIN_MS;
   let reference: string | null = null;
+  let publishedMs: number | null = null;
   for (;;) {
     await delay(25);
     await drift.observe(capture.prefix());
+    if (run.tap !== null && publishedMs === null)
+      publishedMs = await firstPublicationOf(session, "events", tBefore);
     const now = hrtimeMs();
     const state = settle(
       capture.prefix(),
@@ -971,7 +991,72 @@ async function probe(
     expectedGridRows: expectedRows,
     judgement: judgementRecord(judgement),
     publications,
+    split: run.tap === null ? null : { leftMs: run.tap.seen(k), publishedMs },
     frames: framesRecord(window),
+  };
+}
+
+/** Probe k's message as stored, in hex: what the tap looks for. */
+function probeMarkerSql(k: number): string {
+  return `SELECT encode(convert_to(message, 'UTF8'), 'hex') FROM incidents.events WHERE bench_index = ${String(probeBenchIndex(k))};\n`;
+}
+
+/** The page's first publication at or after `fromMs` that moved `collection`, on the frame clock. */
+async function firstPublicationOf(
+  session: Session,
+  collection: string,
+  fromMs: number,
+): Promise<number | null> {
+  const offset = session.network.monotonicMinusEpochSeconds;
+  if (offset === null) return null;
+  const read = await session.page.evaluate(
+    (name) => ({
+      timeOrigin: performance.timeOrigin,
+      at:
+        (globalThis as unknown as BenchWindow).__incidents?.publicationLog
+          ?.filter((publication) =>
+            publication.changedCollections.includes(name),
+          )
+          .map((publication) => publication.at) ?? [],
+    }),
+    collection,
+  );
+  return (
+    read.at
+      .map((at) =>
+        mapEpochSecondsToMonotonicMilliseconds(
+          (read.timeOrigin + at) / 1_000,
+          offset,
+        ),
+      )
+      .find((atMs) => atMs >= fromMs) ?? null
+  );
+}
+
+interface WalReading {
+  readonly atMs: number;
+  readonly walRecords: number;
+  readonly walBytes: number;
+  readonly writes: number;
+  readonly fsyncs: number;
+}
+
+/** The source cluster's WAL counters: pg_stat_wal's and the wal rows of pg_stat_io. */
+function readWal(run: Run): WalReading {
+  const atMs = hrtimeMs();
+  const [walRecords, walBytes, writes, fsyncs] = runSql(
+    "SELECT w.wal_records, w.wal_bytes, io.writes, io.fsyncs FROM pg_stat_wal w, (SELECT coalesce(sum(writes), 0) AS writes, coalesce(sum(fsyncs), 0) AS fsyncs FROM pg_stat_io WHERE object = 'wal') io;\n",
+    run.adminEnvironment,
+  )
+    .trim()
+    .split("\t")
+    .map(Number);
+  return {
+    atMs,
+    walRecords: walRecords ?? Number.NaN,
+    walBytes: walBytes ?? Number.NaN,
+    writes: writes ?? Number.NaN,
+    fsyncs: fsyncs ?? Number.NaN,
   };
 }
 

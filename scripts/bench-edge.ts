@@ -52,6 +52,8 @@ interface EdgePorts {
   readonly pageEdge: number;
   /** The edge's port for calque, which the shaper shapes. */
   readonly calqueEdge: number;
+  /** `--probe-split`'s tap in front of calque's port, which the edge reaches calque through. */
+  readonly calqueTap?: number;
 }
 
 export interface EdgePlan {
@@ -92,7 +94,7 @@ https://127.0.0.1:${String(ports.pageEdge)} {
 
 https://127.0.0.1:${String(ports.calqueEdge)} {
 \ttls ${certificate} ${key}
-\treverse_proxy 127.0.0.1:${String(ports.calque)} {
+\treverse_proxy 127.0.0.1:${String(ports.calqueTap ?? ports.calque)} {
 \t\theader_up Host 127.0.0.1:${String(ports.calque)}
 \t}
 }

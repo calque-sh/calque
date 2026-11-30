@@ -72,6 +72,8 @@ export interface BenchOptions {
    * samples while its writes go on (`bench-under-load.ts`).
    */
   readonly coldUnderLoad?: true;
+  /** `--probe-split`: a tap stamps each probe's row leaving calque or the candidate (`bench-tap.ts`). */
+  readonly probeSplit?: true;
   /**
    * `--burst <n>`: n first visits opened at once beside three first visits
    * under the load (`--cold-under-load`) or beside the first three cold
@@ -215,6 +217,7 @@ export function unjudgedReasons(options: BenchOptions): string[] {
       ? []
       : [`bootstrap probe with ${String(options.bootstrapProbe)} narrow sets`]),
     ...(options.coldUnderLoad ? ["cold samples under the load"] : []),
+    ...(options.probeSplit ? ["probes split by a tap"] : []),
     ...(options.burst === undefined
       ? []
       : [`bursts of ${String(options.burst)} first visits`]),
@@ -280,7 +283,7 @@ export function rendersPlan(
 }
 
 const USAGE =
-  "usage: pnpm bench [-- --smoke] [--calque <path>] [--dataset <content-v1|v1>] [--network <off|Mbit/s/latency ms|shaped:Mbit/s/RTT ms>] [--diagnostic] [--hold-until-logged <text>] [--realtime-only] [--postgres-bin <dir>] [--no-edge] [--background-clients <n>] [--background-qos utility] [--load-rate <tx/s>] [--bootstrap-probe <narrow sets>] [--cold-under-load] [--burst <first visits>] [--tail <transactions>] [--recut-tail-ratio <ratio>] [--recut-min-interval <seconds>] [--recut-keep-ratio <ratio>] [--no-stored-rows] [--no-compacted-catch-up] [--returning] [--between-visits <transactions>] [--schema-change <config-add|rewrite-whole|rename-suspend>] [--candidate <module>] [--judged <n>]";
+  "usage: pnpm bench [-- --smoke] [--calque <path>] [--dataset <content-v1|v1>] [--network <off|Mbit/s/latency ms|shaped:Mbit/s/RTT ms>] [--diagnostic] [--hold-until-logged <text>] [--realtime-only] [--postgres-bin <dir>] [--no-edge] [--background-clients <n>] [--background-qos utility] [--load-rate <tx/s>] [--bootstrap-probe <narrow sets>] [--cold-under-load] [--probe-split] [--burst <first visits>] [--tail <transactions>] [--recut-tail-ratio <ratio>] [--recut-min-interval <seconds>] [--recut-keep-ratio <ratio>] [--no-stored-rows] [--no-compacted-catch-up] [--returning] [--between-visits <transactions>] [--schema-change <config-add|rewrite-whole|rename-suspend>] [--candidate <module>] [--judged <n>]";
 
 export function parseBenchArguments(
   arguments_: readonly string[],
@@ -300,6 +303,7 @@ export function parseBenchArguments(
   let loadRate: number | null = null;
   let bootstrapProbe: number | null = null;
   let coldUnderLoad = false;
+  let probeSplit = false;
   let burst: number | null = null;
   let tail: number | null = null;
   let recutTailRatio: number | null = null;
@@ -363,6 +367,7 @@ export function parseBenchArguments(
       index += 1;
     } else if (argument === "--cold-under-load" && !coldUnderLoad)
       coldUnderLoad = true;
+    else if (argument === "--probe-split" && !probeSplit) probeSplit = true;
     else if (argument === "--burst" && burst === null) {
       burst = parseClientCount(value(index));
       index += 1;
@@ -432,6 +437,10 @@ export function parseBenchArguments(
     throw new Error(
       "--tail is caught up by the cold samples, so it takes no --realtime-only",
     );
+  if (probeSplit && (!edge || (dataset ?? DEFAULT_DATASET) !== "content-v1"))
+    throw new Error(
+      "--probe-split taps the edge's sync site and finds a probe by its content-v1 message, so it needs the edge and content-v1",
+    );
   if (returning && realtimeOnly)
     throw new Error(
       "--returning changes the cold samples, so it takes no --realtime-only",
@@ -480,6 +489,7 @@ export function parseBenchArguments(
     ...(loadRate === null ? {} : { loadRate }),
     ...(bootstrapProbe === null ? {} : { bootstrapProbe }),
     ...(coldUnderLoad ? { coldUnderLoad: true as const } : {}),
+    ...(probeSplit ? { probeSplit: true as const } : {}),
     ...(burst === null ? {} : { burst }),
     ...(tail === null ? {} : { tail }),
     ...(recutTailRatio === null ? {} : { recutTailRatio }),

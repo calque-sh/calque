@@ -29,6 +29,36 @@ test("the edge offers HTTP/1.1 and HTTP/2 and forwards calque's own Host", () =>
   );
 });
 
+test("under --probe-split the edge reaches calque through the tap and still forwards calque's own Host", () => {
+  const caddyfile = edgeCaddyfile(
+    { ...PORTS, calqueTap: 41003 },
+    "/c/edge.crt",
+    "/c/edge.key",
+  );
+  assert.match(
+    caddyfile,
+    /^https:\/\/127\.0\.0\.1:45602 \{\n\ttls \/c\/edge\.crt \/c\/edge\.key\n\treverse_proxy 127\.0\.0\.1:41003 \{\n\t\theader_up Host 127\.0\.0\.1:41002\n\t\}\n\}$/m,
+  );
+  assert.match(caddyfile, /^\treverse_proxy 127\.0\.0\.1:41001$/m);
+});
+
+test("--probe-split needs the edge and content-v1", () => {
+  assert.equal(parseBenchArguments(["--probe-split"]).probeSplit, true);
+  assert.equal(parseBenchArguments([]).probeSplit, undefined);
+  assert.throws(
+    () => parseBenchArguments(["--probe-split", "--no-edge"]),
+    /needs the edge and content-v1/,
+  );
+  assert.throws(
+    () => parseBenchArguments(["--probe-split", "--dataset", "v1"]),
+    /needs the edge and content-v1/,
+  );
+  assert.throws(
+    () => parseBenchArguments(["--probe-split", "--probe-split"]),
+    /usage: pnpm bench/,
+  );
+});
+
 test("the edge's certificate names 127.0.0.1 and Chrome trusts its key alone", (t) => {
   const directory = mkdtempSync(join(tmpdir(), "calque-edge-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));

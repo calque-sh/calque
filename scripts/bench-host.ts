@@ -59,8 +59,13 @@ let hostSleptMs: number | null = null;
  * Node's hrtime less the host's sleep time as last read.
  */
 export function hrtimeMs(): number {
+  return fromHrtimeMs(Number(process.hrtime.bigint()) / 1_000_000);
+}
+
+/** Another process's `process.hrtime` reading in milliseconds, on `hrtimeMs`'s clock. */
+export function fromHrtimeMs(hrtime: number): number {
   hostSleptMs ??= readHostSleptMs();
-  return Number(process.hrtime.bigint()) / 1_000_000 - hostSleptMs;
+  return hrtime - hostSleptMs;
 }
 
 /**

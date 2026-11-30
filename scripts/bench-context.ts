@@ -33,6 +33,7 @@ import { type BenchPostgres, CONTAINER } from "./bench-postgres.ts";
 import { redactedUrl } from "./bench-record.ts";
 import type { EnvironmentReading } from "./bench-results.ts";
 import type { ChildHandle } from "./demo.ts";
+import type { Tap } from "./bench-tap.ts";
 
 /** The server `--candidate` names, as a run holds it. */
 export interface RunCandidate {
@@ -58,6 +59,8 @@ export interface Run {
   readonly calqueMetricsPort: number;
   /** calque's browser-visible base URL behind the edge, or null without one. */
   readonly calquePublicBaseUrl: string | null;
+  /** `--probe-split`'s tap between the edge and calque, or null. */
+  readonly tap: Tap | null;
   /** The ports the kernel shaper shapes: the ones the browser connects to. */
   readonly shapedPorts: readonly number[];
   readonly hasher: FrameHasher;

@@ -89,6 +89,7 @@ import {
 } from "./demo.ts";
 import { CARGO_TARGET_ARGUMENTS } from "./lib/cargo-target.ts";
 import { reservedPort } from "./lib/ports.ts";
+import { Tap } from "./bench-tap.ts";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -200,6 +201,7 @@ async function main(arguments_: readonly string[]): Promise<void> {
   let result: unknown = null;
   let host: HostRecord | null = null;
   let browserExit: BrowserExit | null = null;
+  let tap: Tap | null = null;
   // Once, after an `up`, on every exit: a run's own path, a signal, or a
   // throw that leaves the process.
   const shaperDown = () => {
@@ -217,6 +219,8 @@ async function main(arguments_: readonly string[]): Promise<void> {
     );
     servers.clear();
     children.length = 0;
+    await tap?.close();
+    tap = null;
     // Before PostgreSQL goes: a candidate's own cleanup may drop what it
     // made there.
     if (
@@ -373,11 +377,13 @@ async function main(arguments_: readonly string[]): Promise<void> {
       const calqueEdge = await shapedPort(
         new Set([pagePort, calquePort, pageEdge]),
       );
+      if (options.probeSplit) tap = await Tap.start(calquePort);
       edgePlan = planEdge(join(directory, "edge"), {
         page: pagePort,
         calque: calquePort,
         pageEdge,
         calqueEdge,
+        ...(tap === null ? {} : { calqueTap: tap.port }),
       });
       log(`edge: ${caddyVersion(caddy.executablePath)}, TLS with HTTP/2`);
     }
@@ -468,6 +474,7 @@ async function main(arguments_: readonly string[]): Promise<void> {
       calquePort,
       calqueMetricsPort,
       calquePublicBaseUrl: edgePlan?.calqueBaseUrl ?? null,
+      tap,
       shapedPorts:
         edgePlan === null
           ? [pagePort, calquePort]
