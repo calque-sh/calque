@@ -1,5 +1,6 @@
 /// <reference lib="dom" />
 /** The realtime session: the load, the probes, the final oracle and the background clients. */
+import { randomInt } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Page } from "playwright";
@@ -114,6 +115,8 @@ import {
 import { delay } from "./demo-process.ts";
 
 const PROBE_TIMEOUT_MS = 30_000;
+
+const PROBE_START_SPREAD_MS = 1_000;
 
 const LOAD_SESSIONS = 2;
 
@@ -867,6 +870,8 @@ async function probe(
   wallDriftAtLoadMs: number,
 ) {
   const capture = session.capture;
+  const startDelayMs = randomInt(PROBE_START_SPREAD_MS);
+  await delay(startDelayMs);
   const drainDeadline = hrtimeMs() + 5_000;
   while (!capture.complete && hrtimeMs() < drainDeadline) await delay(10);
   const frames = capture.prefix();
@@ -990,6 +995,7 @@ async function probe(
     reached_ms: reachedMs(judgement, window, "grid", reference, tBefore),
     lower_bound_ms:
       judgement?.matchMs == null ? null : judgement.matchMs - tAfter,
+    startDelayMs,
     tBeforeMs: tBefore,
     tAfterMs: tAfter,
     wallShiftMs,
