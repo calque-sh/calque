@@ -1,8 +1,14 @@
 use std::{
     collections::BTreeSet,
+    future::Future as _,
+    io,
     pin::Pin,
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, RwLock,
+    },
     task::{Context, Poll},
+    time::Duration,
 };
 
 use axum::{
@@ -16,12 +22,15 @@ use axum::{
 };
 use http_body::{Body as _, Frame, SizeHint};
 use pin_project_lite::pin_project;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::Sleep,
+};
 use tower::ServiceExt as _;
 
 use crate::{
-    AllowedOrigin, ArtifactService, HttpBinding, LocalBackend, LocalMutationBackend,
-    LocalSourceHealth, MovingBackend, OperationErrorClass, OperationsMetrics,
+    limits::REQUEST_BODY_BOUND, AllowedOrigin, ArtifactService, HttpBinding, LocalBackend,
+    LocalMutationBackend, LocalSourceHealth, MovingBackend, OperationErrorClass, OperationsMetrics,
 };
 
 type DependencyProbe = Arc<dyn Fn() -> Result<(), OperationErrorClass> + Send + Sync>;
@@ -141,6 +150,7 @@ struct LocalHttpPolicy {
     origins: Arc<BTreeSet<String>>,
     refused: RefusedRequests,
     request_permits: Arc<Semaphore>,
+    body_bound: Duration,
 }
 
 #[derive(Clone)]
@@ -183,6 +193,51 @@ impl http_body::Body for RequestPermitBody {
     }
 }
 
+pin_project! {
+    /// A request body whose read fails once it has waited out `bound`,
+    /// counted from its first read, and that sets `expired` when it does.
+    struct BoundedRequestBody {
+        #[pin]
+        inner: Body,
+        bound: Duration,
+        deadline: Option<Pin<Box<Sleep>>>,
+        expired: Arc<AtomicBool>,
+    }
+}
+
+impl http_body::Body for BoundedRequestBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.project();
+        let bound = *this.bound;
+        let deadline = this
+            .deadline
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(bound)));
+        let polled = this.inner.poll_frame(context);
+        if polled.is_ready() || deadline.as_mut().poll(context).is_pending() {
+            return polled;
+        }
+        this.expired.store(true, Ordering::Relaxed);
+        Poll::Ready(Some(Err(axum::Error::new(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the request body did not arrive within its bound",
+        )))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 /// Every application route, the mutation route included, inside one protection
 /// layer. `/metrics` is not among them: it is served only by
 /// [`metrics_router`], on a listener of its own.
@@ -202,6 +257,7 @@ pub fn local_router(
         binding,
         origins,
         max_inflight_requests,
+        REQUEST_BODY_BOUND,
     )
 }
 
@@ -327,7 +383,13 @@ pub fn switched_local_router(
             response
         }
     });
-    protect_local_router(dispatch, binding, origins, max_inflight_requests)
+    protect_local_router(
+        dispatch,
+        binding,
+        origins,
+        max_inflight_requests,
+        REQUEST_BODY_BOUND,
+    )
 }
 
 fn application_router(
@@ -434,6 +496,7 @@ fn protect_local_router(
     binding: HttpBinding,
     origins: impl IntoIterator<Item = AllowedOrigin>,
     max_inflight_requests: usize,
+    body_bound: Duration,
 ) -> Router {
     let policy = LocalHttpPolicy {
         binding,
@@ -445,6 +508,7 @@ fn protect_local_router(
         ),
         refused: RefusedRequests::default(),
         request_permits: Arc::new(Semaphore::new(max_inflight_requests)),
+        body_bound,
     };
     router.layer(middleware::from_fn_with_state(
         policy,
@@ -493,7 +557,7 @@ async fn enforce_local_request(
             cors_response(empty_response(StatusCode::NO_CONTENT), origin, true)
         }
     } else {
-        next.run(request).await
+        run_with_bounded_body(request, next, policy.body_bound).await
     };
     let response = match (origin, preflight) {
         (Some(_), true) => response,
@@ -501,6 +565,31 @@ async fn enforce_local_request(
         (None, _) => response,
     };
     hold_request_permit(response, request_permit)
+}
+
+/// Runs `request` with its body read under `bound`. A request whose body did
+/// not arrive within it is answered `408`, whatever its route made of the
+/// failed read, and its connection is closed, as the rest of its body is never
+/// read.
+async fn run_with_bounded_body(request: Request, next: Next, bound: Duration) -> Response {
+    let expired = Arc::new(AtomicBool::new(false));
+    let request = request.map(|inner| {
+        Body::new(BoundedRequestBody {
+            inner,
+            bound,
+            deadline: None,
+            expired: expired.clone(),
+        })
+    });
+    let response = next.run(request).await;
+    if !expired.load(Ordering::Relaxed) {
+        return response;
+    }
+    let mut response = empty_response(StatusCode::REQUEST_TIMEOUT);
+    response
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    response
 }
 
 /// Holds `permit` until the body ends. An open change stream holds one of the
@@ -690,6 +779,7 @@ mod tests {
             binding,
             origins,
             max_inflight_requests,
+            REQUEST_BODY_BOUND,
         )
     }
 
@@ -809,6 +899,300 @@ mod tests {
         assert!(answered_early, "waited for a body past the bound");
         assert!(response.starts_with("HTTP/1.1 503 "), "{response}");
         assert!(response.contains("connection: close"), "{response}");
+    }
+
+    /// Admits every bearer and plans or writes nothing: a body that does not
+    /// arrive is refused before either is asked.
+    #[derive(Clone)]
+    struct NeverAsked;
+
+    impl mutation_http::MutationHttpBackend for NeverAsked {
+        async fn admit(
+            &self,
+            _: &mutation_http::BearerToken,
+        ) -> Result<(), mutation_http::MutationHttpError> {
+            Ok(())
+        }
+
+        async fn execute(
+            &self,
+            _: mutation_http::BearerToken,
+            _: sync_protocol::mutation::MutationBatchRequest,
+        ) -> Result<sync_protocol::mutation::MutationBatchResponse, mutation_http::MutationHttpError>
+        {
+            Err(mutation_http::MutationHttpError::Unavailable)
+        }
+    }
+
+    impl bootstrap_http::BootstrapHttpBackend for NeverAsked {
+        async fn execute(
+            &self,
+            _: bootstrap_http::BearerToken,
+            _: bootstrap_http::BootstrapHttpRequest,
+        ) -> Result<bootstrap_api::BootstrapPlan, bootstrap_http::BootstrapHttpError> {
+            Err(bootstrap_http::BootstrapHttpError::Unavailable)
+        }
+    }
+
+    /// The protection layer over the control routes and `routes`, refused
+    /// while unhealthy as [`generation_routes`] refuses them, with one request
+    /// in flight at a time and request bodies read under `bound`.
+    fn with_body_bound(routes: Router, healthy: bool, bound: Duration) -> Router {
+        let health = LocalSourceHealth::for_test(healthy);
+        super::protect_local_router(
+            control_router(
+                health.clone(),
+                OperationsMetrics::new(),
+                Arc::new(|| Ok(())),
+            )
+            .merge(routes)
+            .layer(middleware::from_fn_with_state(health, refuse_unconnected)),
+            HttpBinding::loopback(8787).unwrap(),
+            std::iter::empty(),
+            1,
+            bound,
+        )
+    }
+
+    async fn served_over_tcp(router: Router) -> u16 {
+        use std::future::IntoFuture as _;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(axum::serve(listener, router).into_future());
+        port
+    }
+
+    async fn status_of(port: u16, path: &str) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        stream
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nhost: 127.0.0.1:8787\r\nconnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        answer.lines().next().unwrap_or_default().to_owned()
+    }
+
+    /// Sends `head`, then one byte of the body it declares every `pace`, and
+    /// returns what the server answered once it closed or reset the
+    /// connection, and when, or `None` if it has done neither after `wait`.
+    async fn trickled_body(
+        port: u16,
+        head: String,
+        pace: Duration,
+        wait: Duration,
+    ) -> Option<(String, std::time::Instant)> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (mut reader, mut writer) = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap()
+            .into_split();
+        writer.write_all(head.as_bytes()).await.unwrap();
+        let trickle = async {
+            loop {
+                tokio::time::sleep(pace).await;
+                if writer.write_all(b"x").await.is_err() {
+                    break;
+                }
+            }
+            std::future::pending::<()>().await;
+        };
+        let mut answer = Vec::new();
+        let read = async {
+            match reader.read_to_end(&mut answer).await {
+                Ok(_) => {}
+                // A peer that closes with bytes it never read resets instead.
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::ConnectionReset),
+            }
+        };
+        // Read first, so no byte is written after the answer is in.
+        let answered = tokio::time::timeout(wait, async {
+            tokio::select! {
+                biased;
+                () = read => {}
+                () = trickle => unreachable!(),
+            }
+        })
+        .await;
+        answered.ok().map(|()| {
+            (
+                String::from_utf8_lossy(&answer).into_owned(),
+                std::time::Instant::now(),
+            )
+        })
+    }
+
+    /// A body that has not arrived whole within the bound is answered 408 and
+    /// its connection closed, however steadily its bytes trickle in, on the
+    /// mutation and bootstrap routes and on the refusal a source that is not
+    /// connected answers with; until then it holds its request's permit, and
+    /// then gives it back.
+    #[tokio::test]
+    async fn a_body_that_does_not_arrive_within_the_bound_is_answered_408_and_gives_back_its_permit(
+    ) {
+        let bound = Duration::from_millis(1500);
+        let routes = || mutation_http::router(NeverAsked).merge(bootstrap_http::router(NeverAsked));
+        let mut cases = Vec::new();
+        for (connected, path) in [
+            (true, "/v1/mutations"),
+            (true, bootstrap_http::BOOTSTRAP_PATH),
+            (false, "/v1/mutations"),
+            (false, bootstrap_http::BOOTSTRAP_PATH),
+        ] {
+            let port = served_over_tcp(with_body_bound(routes(), connected, bound)).await;
+            cases.push(tokio::spawn(async move {
+                let head = format!(
+                    "POST {path} HTTP/1.1\r\nhost: 127.0.0.1:8787\r\n\
+                     authorization: Bearer token\r\ncontent-length: 4096\r\n\r\n"
+                );
+                let started = std::time::Instant::now();
+                let slow = tokio::spawn(trickled_body(port, head, bound / 8, 10 * bound));
+                tokio::time::timeout(10 * bound, async {
+                    while !status_of(port, "/healthz")
+                        .await
+                        .starts_with("HTTP/1.1 503 ")
+                    {
+                        assert!(
+                            !slow.is_finished(),
+                            "{path} does not hold its permit while its body arrives"
+                        );
+                        tokio::time::sleep(bound / 100).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{path} never took its permit"));
+                let (answer, closed) = slow
+                    .await
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{path} still reads its body"));
+                assert!(answer.starts_with("HTTP/1.1 408 "), "{path}: {answer}");
+                assert!(answer.contains("connection: close"), "{path}: {answer}");
+                assert!(closed - started >= bound, "{path}");
+                assert!(
+                    status_of(port, "/healthz")
+                        .await
+                        .starts_with("HTTP/1.1 204 "),
+                    "{path} did not give back its permit"
+                );
+            }));
+        }
+        for case in cases {
+            case.await.unwrap();
+        }
+    }
+
+    /// Opens every stream with no batch and sends it the batches the test
+    /// gives it.
+    #[derive(Clone)]
+    struct HeldStream(Arc<Mutex<Option<tokio::sync::mpsc::Receiver<Vec<Bytes>>>>>);
+
+    impl change_http::ChangeHttpBackend for HeldStream {
+        async fn execute(
+            &self,
+            _: change_api::IncomingChangeRequest,
+        ) -> Result<change_api::ChangeBatch, change_api::ChangeBatchError> {
+            Err(change_api::ChangeBatchError::InvalidLimits)
+        }
+
+        async fn execute_stream(
+            &self,
+            _: change_api::IncomingChangeRequest,
+        ) -> Result<change_http::ChangeStream, change_api::ChangeBatchError> {
+            Ok(change_http::ChangeStream {
+                first: None,
+                rest: self.0.lock().unwrap().take(),
+            })
+        }
+    }
+
+    /// The body bound ends with the request's body: a change stream sends its
+    /// batches for as long as it stays open.
+    #[tokio::test]
+    async fn an_open_change_stream_outlasts_the_body_bound() {
+        use prost::Message as _;
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+
+        let bound = Duration::from_millis(500);
+        let (send, batches) = tokio::sync::mpsc::channel(1);
+        let port = served_over_tcp(with_body_bound(
+            change_http::router(HeldStream(Arc::new(Mutex::new(Some(batches))))),
+            true,
+            bound,
+        ))
+        .await;
+        let request = sync_protocol::change::ChangeRequest {
+            protocol_version: 1,
+            from_cursor_exclusive: Some(sync_protocol::change::Cursor {
+                token: b"cursor".to_vec(),
+            }),
+            tables: vec![sync_protocol::change::TableSubscription {
+                table_id: "table-1".to_owned(),
+                shard_snapshot_cursor: None,
+            }],
+            authorization_scope_token: b"scope".to_vec(),
+            max_batch_bytes: 1024 * 1024,
+            max_transactions: 100,
+            long_poll_timeout_ms: 30_000,
+            client_instance_id: "client-1".to_owned(),
+            device_id: "device-1".to_owned(),
+            plan_id: "plan-1".to_owned(),
+            stream: true,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        stream
+            .write_all(
+                format!(
+                    "POST /v1/changes HTTP/1.1\r\nhost: 127.0.0.1:8787\r\n\
+                     connection: close\r\n\
+                     content-type: application/vnd.calque.change.v1+protobuf\r\n\
+                     content-length: {}\r\n\r\n",
+                    request.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        stream.write_all(&request).await.unwrap();
+        let mut stream = tokio::io::BufReader::new(stream);
+        let mut head = String::new();
+        tokio::time::timeout(10 * bound, async {
+            while !head.ends_with("\r\n\r\n") {
+                let read = stream.read_line(&mut head).await.unwrap();
+                assert_ne!(read, 0, "closed after {head}");
+            }
+        })
+        .await
+        .expect("no head");
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+
+        tokio::time::sleep(3 * bound).await;
+        send.send(vec![Bytes::from_static(b"later-batch")])
+            .await
+            .unwrap();
+        drop(send);
+        let mut rest = Vec::new();
+        tokio::time::timeout(10 * bound, stream.read_to_end(&mut rest))
+            .await
+            .expect("the stream ends once its batches do")
+            .unwrap();
+        let rest = String::from_utf8_lossy(&rest);
+        assert!(rest.contains("later-batch"), "{rest}");
+        assert!(rest.ends_with("0\r\n\r\n"), "{rest}");
     }
 
     /// A source whose last CDC cycle did not catch up is behind: not ready,

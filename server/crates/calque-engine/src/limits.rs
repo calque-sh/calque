@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 pub(crate) const MIB: u64 = 1024 * 1024;
 
 /// The largest object one build may publish or the object store may hold: a
@@ -27,6 +29,10 @@ pub const LOCAL_LONG_POLL_TIMEOUT_MS: u32 = 30_000;
 /// holding its permit, and a refused bootstrap is not retried, so the default
 /// admits as many requests as browsers it keeps streams open for.
 pub const DEFAULT_MAX_INFLIGHT_REQUESTS: usize = DEFAULT_MAX_OPEN_STREAMS;
+/// How long a route may wait for a request's body to arrive whole, counted
+/// from its first read of it. A body still arriving then is answered `408`
+/// and its connection closed, which gives back the request's permit.
+pub(crate) const REQUEST_BODY_BOUND: Duration = Duration::from_secs(30);
 /// Change streams held open at once unless the deployment sets another bound.
 /// Every connected browser holds one; a stream beyond it is refused with 503
 /// and retried.

@@ -13,7 +13,11 @@ This file walks a coding agent through adding Calque to a web application, from 
 - A grant gives a page whole tables, or one tenant's rows of them by a tenant column that leads the table's key, the primary key or a unique replica identity index. Visibility per user or per team needs a projection table the application maintains.
 - `int8` columns are `bigint` in TypeScript, so a key is `1n`, not `1`, and `sum()` over any integer column is a `bigint`.
 - `query().run()` returns the whole result or rejects with `RESULT_TOO_LARGE`: by default over 1,000 rows or 4 MiB, and at most 10,000 rows and 16 MiB with `run({ maxRows, maxBytes })`. For more, read a window with `window(offset, count)` or subscribe to one.
+- Text search runs locally too: `contains("title", text)`, `startsWith("title", text)` and `ilike("title", pattern)` match as PostgreSQL's `strpos(title, text) > 0`, `starts_with(title, text)` and `title ILIKE pattern` do, and `{ ignoreCase: true }` makes the first two compare in lower case. A search box passes its value to `contains` with nothing to escape.
+- `query().subscribe()` returns a live resource. Its `keep()` keeps the query's rows current while no component listens, until the function it returns is called, so a component that subscribes later draws them on its first render once they match the rest of the page.
 - A write shows at once and stays optimistic until its change comes back from PostgreSQL.
+- An insert carries every column, except one with a PostgreSQL default or identity, which `calque init` lists under the command's `databaseDefaults`: pass `databaseDefault(value)`, from `@calque/client`, for it, and the page shows `value` until the stored row arrives with the one PostgreSQL chose.
+- A write that checks more than a grant can, or changes several tables, runs in the application's backend as a command. Declare it in `calque.config.json` as `{ "id": "close-issue", "kind": "backend" }`, start the server with `--command-role <the backend's PostgreSQL role>`, give `createSyncClient` a `commandExecutor` that sends the command to the backend, and call `client.execute(id, input, { optimistic })`. The backend runs it through `executeCommand` from `@calque/grant/commands` ([docs/backend-commands.md](docs/backend-commands.md)).
 - The page must be bundled, because the client starts module workers. With Vite, use the `calque()` plugin from `@calque/client/vite`.
 - A browser missing an API the client calls gets `UNSUPPORTED_BROWSER`, naming it. The client's browser suites pass in Chromium and Firefox.
 
@@ -48,7 +52,7 @@ npm install @calque/client @calque/react
 npm install -D @calque/config
 ```
 
-`@calque/react` is only for React pages. The Vite plugin needs Vite 8.1.4 or newer, and `@calque/react` React 19 or newer. `@calque/config` renders the typed schema, for the Vite plugin and as `calque-bindings`.
+`@calque/react` is only for React pages. The Vite plugin needs Vite 8, from 8.1.4, and `@calque/react` React 19 or newer. `@calque/config` renders the typed schema, for the Vite plugin and as `calque-bindings`.
 
 ## 4. The typed schema
 
@@ -121,7 +125,8 @@ In React, put the client in `SyncProvider` and read with `useLiveQuery`; see [cl
 ## Docs
 
 - [README.md](README.md): what Calque does, what it commits to, and what is missing.
-- [client/packages/client/README.md](client/packages/client/README.md): the grant verification key, starting the load early, and bundling.
+- [client/packages/client/README.md](client/packages/client/README.md): what a query returns, text search, keeping a live query current, writes and their errors, backend commands, the grant verification key, starting the load early, and bundling.
+- [docs/backend-commands.md](docs/backend-commands.md): declaring a command, executing it in a Node backend or in another language, and calling it from the page.
 - [client/packages/react/README.md](client/packages/react/README.md): the React hooks.
 - [docs/cli.md](docs/cli.md): every `calque` subcommand, `inspect` and `init` in detail, and the container image.
 - [docs/postgresql.md](docs/postgresql.md): the settings, the role, the tables and the column types Calque needs.

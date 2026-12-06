@@ -63,6 +63,36 @@ a quick one is painted only once the slowest is ready. Under sustained writes,
 a long query that has restarted three times runs to completion in one step,
 and every change batch waits for it.
 
+## Keeping a live query current
+
+`subscribe()` returns a `LiveQueryResource`, the shape React's
+`useSyncExternalStore` reads. On a query already live with the same options,
+it returns that query's resource. While a listener is subscribed,
+each change that moves the query's collections re-reads it; once the last
+listener leaves, changes skip it until a listener returns.
+
+`keep()` keeps the rows current while nobody listens, until the function it
+returns is called, so a view the user opens later draws them on its first
+render:
+
+```ts
+const counts = client.db.tasks.query().groupBy("done").count();
+const release = counts.subscribe().keep();
+
+// Once no view can show the counts any more:
+release();
+```
+
+A kept query is read after the page has painted the changes that moved it, so
+no paint of a change waits for it. Until its rows are those of the state the
+rest of the page shows, `getSnapshot` answers `loading`, and a component that
+subscribes then reads them in the page's next frame. A keep taken while a
+component listens starts when the last listener leaves, and `keep()` on a
+resource of a client that has closed does nothing. Each call to `keep()` takes
+its own keep, and the query stays kept until every function it returned has
+been called. A kept query is read again after every change that moves its
+collections, so keep only the queries a view is likely to show next.
+
 ## Writes and errors
 
 `insert`, `update` and `delete` show the change on the page at once and send

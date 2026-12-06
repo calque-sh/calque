@@ -7,12 +7,25 @@ use std::{
     future::Future,
     io,
     net::SocketAddr,
-    pin::Pin,
+    pin::{pin, Pin},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{serve::Listener, Router};
+use hyper::{
+    rt::{self, Timer},
+    server::conn::http1,
+};
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    server::graceful::GracefulShutdown,
+    service::TowerToHyperService,
+};
 use thiserror::Error;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -29,6 +42,13 @@ const BACKLOG: u32 = 128;
 /// A client that stops reading holds what its unwritten response holds, the
 /// room of a change batch among it, until its connection is closed.
 pub const WRITE_STALL_BOUND: Duration = Duration::from_secs(30);
+
+/// How long a request's head may take to arrive whole, counted on a new
+/// connection from its accept and on a kept-alive one from the head's first
+/// byte. A connection that overruns it is closed. An idle kept-alive
+/// connection is left for its peer to close, so a proxy may pool connections
+/// for as long as it chooses.
+pub const REQUEST_HEAD_BOUND: Duration = Duration::from_secs(10);
 
 /// A listener's address could not be bound or listened on.
 #[derive(Debug, Error)]
@@ -101,6 +121,7 @@ impl ReservedListener {
         Ok(HttpListener {
             listener,
             stall_bound: WRITE_STALL_BOUND,
+            head_bound: REQUEST_HEAD_BOUND,
         })
     }
 }
@@ -111,47 +132,231 @@ pub fn spawn_metrics_server(
     listener: HttpListener,
     router: Router,
     stop: CancellationToken,
-) -> JoinHandle<io::Result<()>> {
-    tokio::spawn(async move {
-        axum::serve(listener, router)
-            .with_graceful_shutdown(stop.cancelled_owned())
-            .await
-    })
+) -> JoinHandle<()> {
+    tokio::spawn(serve(listener, router, stop.cancelled_owned()))
 }
 
 /// Stops the metrics listener's server, if there is one, and returns how it
 /// ended.
 pub async fn stop_metrics_server(
-    server: Option<JoinHandle<io::Result<()>>>,
+    server: Option<JoinHandle<()>>,
     stop: &CancellationToken,
 ) -> io::Result<()> {
     stop.cancel();
     match server {
-        Some(server) => server.await.map_err(io::Error::other)?,
+        Some(server) => server.await.map_err(io::Error::other),
         None => Ok(()),
     }
 }
 
-/// The listener `axum::serve` takes from [`ReservedListener::listen`]: every
-/// connection it accepts sends each write at once, and fails a write that
-/// waits longer than its stall bound.
+/// Serves `router` on `listener` until `stop`, then waits for every open
+/// connection to finish the response it is sending.
+///
+/// `axum::serve` gives hyper no timer, so it bounds no request head. Each
+/// connection is driven here instead, with its heads bounded by a
+/// [`HeadTimer`], and over HTTP/1.1 alone: `axum::serve` also answered
+/// HTTP/2 without TLS, which neither the client nor a documented proxy
+/// speaks, and took upgrades, which no route asks for.
+pub async fn serve(
+    mut listener: HttpListener,
+    router: Router,
+    stop: impl Future<Output = ()> + Send,
+) {
+    let connections = GracefulShutdown::new();
+    let mut stop = pin!(stop);
+    loop {
+        let stream = tokio::select! {
+            (stream, _) = listener.accept() => stream,
+            () = &mut stop => break,
+        };
+        let clock = Arc::new(HeadClock::new());
+        let mut http = http1::Builder::new();
+        http.timer(HeadTimer {
+            clock: Arc::clone(&clock),
+            bound: listener.head_bound,
+            armed: AtomicBool::new(false),
+        })
+        .header_read_timeout(listener.head_bound);
+        let connection = connections.watch(http.serve_connection(
+            TokioIo::new(HeadClocked { io: stream, clock }),
+            TowerToHyperService::new(router.clone()),
+        ));
+        tokio::spawn(async move {
+            // A connection ends in an error when its peer leaves mid-request
+            // or overruns a bound, which ends that connection alone.
+            let _ = connection.await;
+        });
+    }
+    drop(listener);
+    connections.shutdown().await;
+}
+
+/// The listener [`serve`] takes from [`ReservedListener::listen`]: every
+/// connection it accepts sends each write at once, fails a write that waits
+/// longer than its stall bound, and is closed once a request head takes longer
+/// than its head bound.
 pub struct HttpListener {
     listener: TcpListener,
     stall_bound: Duration,
+    head_bound: Duration,
 }
 
-impl Listener for HttpListener {
-    type Io = StallBounded<TcpStream>;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+impl HttpListener {
+    async fn accept(&mut self) -> (StallBounded<TcpStream>, SocketAddr) {
         let (stream, address) = Listener::accept(&mut self.listener).await;
         send_at_once(&stream);
         (StallBounded::new(stream, self.stall_bound), address)
     }
+}
 
-    fn local_addr(&self) -> io::Result<Self::Addr> {
-        self.listener.local_addr()
+/// When the head a kept-alive connection is reading began.
+struct HeadClock {
+    opened: Instant,
+    /// Nanoseconds from `opened` to the first byte read since the connection
+    /// last began to wait for a head, or [`HeadClock::WAITING`] before it.
+    began: AtomicU64,
+}
+
+impl HeadClock {
+    const WAITING: u64 = u64::MAX;
+
+    fn new() -> Self {
+        Self {
+            opened: Instant::now(),
+            began: AtomicU64::new(Self::WAITING),
+        }
+    }
+
+    fn wait_for_head(&self) {
+        self.began.store(Self::WAITING, Ordering::Relaxed);
+    }
+
+    fn read_some(&self) {
+        if self.began.load(Ordering::Relaxed) == Self::WAITING {
+            let since = u64::try_from(self.opened.elapsed().as_nanos()).unwrap_or(u64::MAX - 1);
+            let _ = self.began.compare_exchange(
+                Self::WAITING,
+                since,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    fn began(&self) -> Option<Instant> {
+        match self.began.load(Ordering::Relaxed) {
+            Self::WAITING => None,
+            since => Some(self.opened + Duration::from_nanos(since)),
+        }
+    }
+}
+
+/// The timer hyper arms on one connection each time it starts to read a
+/// request head, which is the only sleep its HTTP/1 server asks for. The
+/// connection's first head is bounded from that moment, as hyper bounds it.
+/// A later head is bounded from its first byte, so the wait for it, however
+/// long, closes nothing.
+struct HeadTimer {
+    clock: Arc<HeadClock>,
+    bound: Duration,
+    armed: AtomicBool,
+}
+
+impl Timer for HeadTimer {
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn rt::Sleep>> {
+        TokioTimer::new().sleep(duration)
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn rt::Sleep>> {
+        if !self.armed.swap(true, Ordering::Relaxed) {
+            return TokioTimer::new().sleep_until(deadline);
+        }
+        self.clock.wait_for_head();
+        Box::pin(HeadSleep {
+            clock: Arc::clone(&self.clock),
+            bound: self.bound,
+            sleep: None,
+        })
+    }
+}
+
+/// Ends `bound` after the first byte of a kept-alive connection's next head.
+struct HeadSleep {
+    clock: Arc<HeadClock>,
+    bound: Duration,
+    sleep: Option<Pin<Box<Sleep>>>,
+}
+
+impl Future for HeadSleep {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.sleep.is_none() {
+            // Before the first byte there is no deadline to wake for: hyper
+            // polls this only once a read of the head is pending, and the
+            // byte that ends that read wakes the connection to poll it again.
+            let Some(began) = self.clock.began() else {
+                return Poll::Pending;
+            };
+            let deadline = began + self.bound;
+            self.sleep = Some(Box::pin(tokio::time::sleep_until(deadline.into())));
+        }
+        self.sleep
+            .as_mut()
+            .map_or(Poll::Pending, |sleep| sleep.as_mut().poll(cx))
+    }
+}
+
+impl rt::Sleep for HeadSleep {}
+
+/// A connection that tells its [`HeadClock`] when a read returns bytes.
+struct HeadClocked<S> {
+    io: S,
+    clock: Arc<HeadClock>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for HeadClocked<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.io).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            self.clock.read_some();
+        }
+        read
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for HeadClocked<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
 
@@ -263,8 +468,6 @@ mod tests {
         time::Duration,
     };
 
-    use axum::serve::Listener;
-
     use super::*;
 
     #[tokio::test]
@@ -281,7 +484,7 @@ mod tests {
 
         let mut listener = reserved.listen().unwrap();
         let connected = TcpStream::connect(address).unwrap();
-        let (_, peer) = Listener::accept(&mut listener).await;
+        let (_, peer) = listener.accept().await;
         assert_eq!(peer, connected.local_addr().unwrap());
     }
 
@@ -291,7 +494,7 @@ mod tests {
         let address = reserved.socket.local_addr().unwrap();
         let mut listener = reserved.listen().unwrap();
         let _connected = TcpStream::connect(address).unwrap();
-        let (accepted, _) = Listener::accept(&mut listener).await;
+        let (accepted, _) = listener.accept().await;
         assert!(
             accepted.get_ref().nodelay().unwrap(),
             "Nagle's algorithm is on"
@@ -384,7 +587,7 @@ mod tests {
                 }
             }),
         );
-        tokio::spawn(async move { axum::serve(listener, router).await });
+        tokio::spawn(serve(listener, router, std::future::pending()));
         let request = format!("GET /body HTTP/1.1\r\nhost: {address}\r\nconnection: close\r\n\r\n");
 
         let started = std::time::Instant::now();
@@ -421,6 +624,235 @@ mod tests {
         .expect("the stalled response is given back");
         assert!(waited >= bound, "given back after {waited:?}");
         drop(stopped);
+    }
+
+    /// Serves `router` with `head_bound` and returns its address.
+    async fn served_with_head_bound(head_bound: Duration, router: Router) -> SocketAddr {
+        let reserved = ReservedListener::bind((Ipv4Addr::LOCALHOST, 0).into(), "--port").unwrap();
+        let address = reserved.socket.local_addr().unwrap();
+        let mut listener = reserved.listen().unwrap();
+        assert_eq!(listener.head_bound, REQUEST_HEAD_BOUND);
+        listener.head_bound = head_bound;
+        tokio::spawn(serve(listener, router, std::future::pending()));
+        address
+    }
+
+    /// What `stream` reads until its peer closes or resets it, and when that
+    /// was, or `None` if the peer has done neither after `wait`.
+    async fn read_until_closed(
+        stream: &mut (impl tokio::io::AsyncRead + Unpin),
+        wait: Duration,
+    ) -> Option<(String, std::time::Instant)> {
+        use tokio::io::AsyncReadExt as _;
+
+        let mut received = Vec::new();
+        match tokio::time::timeout(wait, stream.read_to_end(&mut received)).await {
+            Err(_) => return None,
+            Ok(Ok(_)) => {}
+            // A peer that closes with bytes it never read resets instead.
+            Ok(Err(error)) => assert_eq!(error.kind(), io::ErrorKind::ConnectionReset),
+        }
+        Some((
+            String::from_utf8_lossy(&received).into_owned(),
+            std::time::Instant::now(),
+        ))
+    }
+
+    /// A new connection whose head has not arrived whole within the bound is
+    /// closed, however steadily its bytes trickle in, and so is one that sends
+    /// nothing.
+    #[tokio::test]
+    async fn a_connection_that_sends_no_whole_head_within_the_bound_is_closed() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let bound = Duration::from_millis(300);
+        let wait = 10 * bound;
+        let router = Router::new().route("/", axum::routing::get(|| async { "served" }));
+        let address = served_with_head_bound(bound, router).await;
+
+        let started = std::time::Instant::now();
+        let (mut answered, mut trickling) = tokio::net::TcpStream::connect(address)
+            .await
+            .unwrap()
+            .into_split();
+        let mut silent = tokio::net::TcpStream::connect(address).await.unwrap();
+        let trickled = async {
+            let trickle = async {
+                for byte in b"GET / HTTP/1.1\r\nhost: localhost\r\nx-padding: " {
+                    if trickling.write_all(&[*byte]).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(bound / 8).await;
+                }
+                std::future::pending::<()>().await;
+            };
+            // Read first, so no byte is written after the answer is in.
+            tokio::select! {
+                biased;
+                read = read_until_closed(&mut answered, wait) => read,
+                () = trickle => unreachable!(),
+            }
+        };
+        let (trickled, silent) = tokio::join!(trickled, read_until_closed(&mut silent, wait));
+        for (closed, kind) in [(trickled, "trickling"), (silent, "silent")] {
+            let (answer, closed) = closed.unwrap_or_else(|| panic!("a {kind} head is still read"));
+            assert_eq!(answer, "", "{kind}");
+            assert!(closed - started >= bound, "{kind}");
+        }
+    }
+
+    /// Reads one answer to `GET /` from `stream`.
+    async fn served(stream: &mut tokio::net::TcpStream, wait: Duration) -> String {
+        use tokio::io::AsyncReadExt as _;
+
+        let mut answer = Vec::new();
+        let mut buffer = [0; 1024];
+        tokio::time::timeout(wait, async {
+            while !answer.ends_with(b"served") {
+                let read = stream.read(&mut buffer).await.unwrap();
+                assert_ne!(read, 0, "closed after {answer:?}");
+                answer.extend_from_slice(&buffer[..read]);
+            }
+        })
+        .await
+        .expect("no answer");
+        String::from_utf8(answer).unwrap()
+    }
+
+    /// A kept-alive connection may wait for its next request longer than the
+    /// head bound, and that request's head is then bounded from its first
+    /// byte.
+    #[tokio::test]
+    async fn a_kept_alive_connection_bounds_its_next_head_from_its_first_byte() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let bound = Duration::from_millis(500);
+        let wait = 10 * bound;
+        let router = Router::new().route("/", axum::routing::get(|| async { "served" }));
+        let address = served_with_head_bound(bound, router).await;
+        let mut connection = tokio::net::TcpStream::connect(address).await.unwrap();
+        for _ in 0..2 {
+            connection
+                .write_all(b"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let answer = served(&mut connection, wait).await;
+            assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+            tokio::time::sleep(3 * bound).await;
+        }
+
+        let (mut answered, mut trickling) = connection.into_split();
+        let first_byte = std::time::Instant::now();
+        let trickle = async {
+            for byte in b"GET / HTTP/1.1\r\nhost: localhost\r\nx-padding: " {
+                if trickling.write_all(&[*byte]).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(bound / 8).await;
+            }
+            std::future::pending::<()>().await;
+        };
+        let (answer, closed) = tokio::select! {
+            biased;
+            read = read_until_closed(&mut answered, wait) => read,
+            () = trickle => unreachable!(),
+        }
+        .expect("a trickled head on a kept-alive connection is still read");
+        assert_eq!(answer, "");
+        assert!(closed - first_byte >= bound);
+    }
+
+    /// Sends one chunk each `interval`, `left` times.
+    struct Paced {
+        left: usize,
+        interval: Duration,
+        next: Pin<Box<Sleep>>,
+    }
+
+    impl hyper::body::Body for Paced {
+        type Data = axum::body::Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+            if self.left == 0 {
+                return Poll::Ready(None);
+            }
+            if self.next.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            self.left -= 1;
+            let next = tokio::time::Instant::now() + self.interval;
+            self.next.as_mut().reset(next);
+            Poll::Ready(Some(Ok(hyper::body::Frame::data(
+                axum::body::Bytes::from_static(b"chunk\n"),
+            ))))
+        }
+    }
+
+    /// A response the server sends for longer than the head bound, as a
+    /// change stream is sent, arrives whole, and its connection then serves
+    /// the next request.
+    #[tokio::test]
+    async fn a_response_that_outlasts_the_head_bound_arrives_whole() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+
+        const CHUNKS: usize = 4;
+        let bound = Duration::from_millis(500);
+        let router = Router::new().route(
+            "/stream",
+            axum::routing::get(move || async move {
+                axum::body::Body::new(Paced {
+                    left: CHUNKS,
+                    interval: bound / 2,
+                    next: Box::pin(tokio::time::sleep(bound / 2)),
+                })
+            }),
+        );
+        let address = served_with_head_bound(bound, router).await;
+        let request = b"GET /stream HTTP/1.1\r\nhost: localhost\r\n\r\n";
+        let mut connection =
+            tokio::io::BufReader::new(tokio::net::TcpStream::connect(address).await.unwrap());
+
+        for _ in 0..2 {
+            let started = std::time::Instant::now();
+            let exchange = async {
+                connection.get_mut().write_all(request).await.unwrap();
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    let read = connection.read_line(&mut line).await.unwrap();
+                    assert_ne!(read, 0, "closed after {head}");
+                    head.push_str(&line);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+                assert!(head.contains("transfer-encoding: chunked"), "{head}");
+                let mut chunks = 0;
+                loop {
+                    let mut size = String::new();
+                    connection.read_line(&mut size).await.unwrap();
+                    let size = usize::from_str_radix(size.trim_end(), 16).unwrap();
+                    let mut data = vec![0; size + 2];
+                    connection.read_exact(&mut data).await.unwrap();
+                    if size == 0 {
+                        break;
+                    }
+                    assert_eq!(&data[..size], b"chunk\n");
+                    chunks += 1;
+                }
+                chunks
+            };
+            let chunks = tokio::time::timeout(4 * CHUNKS as u32 * bound, exchange)
+                .await
+                .expect("the response stalled");
+            assert_eq!(chunks, CHUNKS);
+            assert!(started.elapsed() > bound, "sent in {:?}", started.elapsed());
+        }
     }
 
     #[test]

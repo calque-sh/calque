@@ -1307,6 +1307,20 @@ stream stops waiting for room, or for a build in progress, as soon as its
 client leaves. A write that waits 30 s without the client taking any of it
 closes the connection, which gives back what its response held.
 
+A request's head must arrive whole within 10 s, counted on a new connection
+from its opening, so one that sends nothing is closed then too, and on a
+kept-alive one from the head's first byte; a connection that overruns it is
+closed. A kept-alive connection waits for its next request for as long as its
+peer keeps it, as does a partial head sent along with the request before it,
+so a proxy in front may pool its connections to calque for as long as it
+chooses. A route that reads a request's body answers `408` and closes the
+connection if the body has not arrived whole 30 s after it began reading,
+which gives back the request's place under `--max-inflight-requests`. Neither
+bound applies to a response: a change stream stays open for its 30 s, and an
+artifact downloads for as long as its client keeps taking it. calque does not
+speak HTTP/2: a proxy that offers browsers HTTP/2, as the composition's Caddy
+does, speaks HTTP/1.1 to it.
+
 On these defaults one `calque dev` process kept 3,000 clients live at 10
 transactions a second, with no request refused, and 100 at 220 a second
 (directional). With 100 the page's commit to stable paint did not move, a median of

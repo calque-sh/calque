@@ -74,6 +74,8 @@ brotli = { workspace = true }
 canonical-log = { path = "../canonical-log", features = ["test-support"] }
 dataset-grant-issuer = { path = "../dataset-grant-issuer" }
 postgres-connect = { path = "../postgres-connect", features = ["test-relay"] }
+# The slow-request tests open a real change stream over TCP.
+prost = "0.14.4"
 rcgen = { version = "0.14.10", default-features = false, features = ["pem", "ring"] }
 snapshot-pipeline = { path = "../snapshot-pipeline", features = ["test-support"] }
 # The change tail's tests read the frames a build writes, as a client would.

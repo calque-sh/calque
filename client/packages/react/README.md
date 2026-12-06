@@ -38,3 +38,32 @@ the latest write to one row: `submitting` until the server answers, then
 `awaiting_canonical_echo`, then `undefined` once PostgreSQL's change reaches
 the client. A write the server refused stays `rejected` or `conflict` until
 the next write to that row.
+
+A component that stays mounted can keep a query current, so a view opened
+later draws its rows on its first render. `keep()` returns its own release, so
+an effect can return it:
+
+```tsx
+function Dashboard() {
+  const { db } = useSyncClient();
+  const [showing, setShowing] = useState(false);
+  useEffect(
+    () => db.tasks.query().groupBy("done").count().subscribe().keep(),
+    [db],
+  );
+  return (
+    <>
+      <button onClick={() => setShowing(true)}>Counts</button>
+      {/* Counts reads the same query with useLiveQuery. */}
+      {showing ? <Counts /> : <Titles />}
+    </>
+  );
+}
+```
+
+`useLiveQuery(db.tasks.query().groupBy("done").count())` in `Counts` shares
+the kept resource, since the same query with the same options is one resource,
+so it draws the kept rows on its first render when they match the rest of the
+page.
+[Keeping a live query current](../client/README.md#keeping-a-live-query-current)
+says when kept rows are read.

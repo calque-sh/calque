@@ -3,7 +3,7 @@
 //! generations, retires the current generation, prepares the source again and
 //! swaps the next generation's routes in once it serves.
 
-use std::{future::Future, future::IntoFuture as _, path::Path, time::Duration};
+use std::{future::Future, path::Path, time::Duration};
 
 use axum::Router;
 use calque_engine::{
@@ -64,7 +64,7 @@ pub(crate) async fn stop_serving<S: GenerationSource>(
 
 /// A source served across its schema generations.
 pub(crate) trait GenerationSource {
-    type Error: CommandError + From<std::io::Error> + From<StateError> + std::error::Error;
+    type Error: CommandError + From<StateError> + std::error::Error;
 
     /// Prepares the source and starts serving it. The source moves to its
     /// next schema generation when what it is asked to serve differs from
@@ -206,11 +206,11 @@ pub(crate) async fn serve_generations<S: GenerationSource>(
         }
     });
     let server_stop = CancellationToken::new();
-    let mut server = tokio::spawn(
-        axum::serve(listener, router)
-            .with_graceful_shutdown(server_stop.clone().cancelled_owned())
-            .into_future(),
-    );
+    let mut server = tokio::spawn(crate::listen::serve(
+        listener,
+        router,
+        server_stop.clone().cancelled_owned(),
+    ));
     let (serving, served, left_behind) =
         supervise(source, first, routes, &stop_requested, &mut server).await;
     // The graceful shutdown waits for every open response.
@@ -221,18 +221,15 @@ pub(crate) async fn serve_generations<S: GenerationSource>(
     let result = match served {
         Some(joined) => joined,
         None => server.await,
-    };
-    let result = match result {
-        Ok(result) => result.map_err(S::Error::from),
-        Err(error) => Err(S::Error::blocking_task(error.to_string())),
-    };
+    }
+    .map_err(|error| S::Error::blocking_task(error.to_string()));
     (
         result.and_then(|()| left_behind.map_or(Ok(()), Err)),
         serving,
     )
 }
 
-type Served = Result<std::io::Result<()>, tokio::task::JoinError>;
+type Served = Result<(), tokio::task::JoinError>;
 
 type Supervised<E> = (Option<Generation>, Option<Served>, Option<E>);
 
@@ -241,7 +238,7 @@ async fn supervise<S: GenerationSource>(
     first: FirstGeneration,
     routes: &GenerationRoutes,
     stop: &CancellationToken,
-    server: &mut tokio::task::JoinHandle<std::io::Result<()>>,
+    server: &mut tokio::task::JoinHandle<()>,
 ) -> Supervised<S::Error> {
     // `moving` is `Some(force)` while the source is to move; `force` moves it
     // even when its catalog shows nothing to move for.
