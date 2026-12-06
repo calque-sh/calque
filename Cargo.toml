@@ -79,3 +79,10 @@ opt-level = 2
 
 [profile.dev.package.zstd-sys]
 opt-level = 2
+
+# Release builds optimize across crates with thin LTO and one codegen unit per
+# crate: the brotli encode a preparation spends most of its time in is pure
+# Rust, generic, and instantiated in the crates that call it.
+[profile.release]
+lto = "thin"
+codegen-units = 1
