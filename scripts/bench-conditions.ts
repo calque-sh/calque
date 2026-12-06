@@ -153,6 +153,12 @@ export interface BenchOptions {
    * its warm-up probes until the load stops.
    */
   readonly pageWrites?: number;
+  /**
+   * `--early-visits <n>`: after the reference pass, n times, calque prepared
+   * again on empty storage, held as the run's preparations are, then at once
+   * one cold visit, while any encode it starts after the hold still runs.
+   */
+  readonly earlyVisits?: number;
 }
 
 /** The schema changes `--schema-change` takes. */
@@ -227,6 +233,11 @@ export function unjudgedReasons(options: BenchOptions): string[] {
       ? []
       : [`page writing every ${String(options.pageWrites)} ms`]),
     ...(options.probeSplit ? ["probes split by a tap"] : []),
+    ...(options.earlyVisits === undefined
+      ? []
+      : [
+          `${String(options.earlyVisits)} early visits, each on a preparation of its own`,
+        ]),
     ...(options.burst === undefined
       ? []
       : [`bursts of ${String(options.burst)} first visits`]),
@@ -292,7 +303,7 @@ export function rendersPlan(
 }
 
 const USAGE =
-  "usage: pnpm bench [-- --smoke] [--calque <path>] [--dataset <content-v1|v1>] [--network <off|Mbit/s/latency ms|shaped:Mbit/s/RTT ms>] [--diagnostic] [--hold-until-logged <text>] [--realtime-only] [--postgres-bin <dir>] [--no-edge] [--background-clients <n>] [--background-qos utility] [--load-rate <tx/s>] [--bootstrap-probe <narrow sets>] [--cold-under-load] [--probe-split] [--burst <first visits>] [--tail <transactions>] [--recut-tail-ratio <ratio>] [--recut-min-interval <seconds>] [--recut-keep-ratio <ratio>] [--no-stored-rows] [--no-compacted-catch-up] [--returning] [--between-visits <transactions>] [--schema-change <config-add|rewrite-whole|rename-suspend>] [--candidate <module>] [--judged <n>] [--page-writes <ms>]";
+  "usage: pnpm bench [-- --smoke] [--calque <path>] [--dataset <content-v1|v1>] [--network <off|Mbit/s/latency ms|shaped:Mbit/s/RTT ms>] [--diagnostic] [--hold-until-logged <text>] [--realtime-only] [--postgres-bin <dir>] [--no-edge] [--background-clients <n>] [--background-qos utility] [--load-rate <tx/s>] [--bootstrap-probe <narrow sets>] [--cold-under-load] [--probe-split] [--burst <first visits>] [--tail <transactions>] [--recut-tail-ratio <ratio>] [--recut-min-interval <seconds>] [--recut-keep-ratio <ratio>] [--no-stored-rows] [--no-compacted-catch-up] [--returning] [--between-visits <transactions>] [--schema-change <config-add|rewrite-whole|rename-suspend>] [--candidate <module>] [--judged <n>] [--page-writes <ms>] [--early-visits <n>]";
 
 export function parseBenchArguments(
   arguments_: readonly string[],
@@ -326,6 +337,7 @@ export function parseBenchArguments(
   let candidate: BenchOptions["candidate"] = null;
   let judged: number | null = null;
   let pageWrites: number | null = null;
+  let earlyVisits: number | null = null;
   const value = (index: number) => {
     const next = rest[index + 1];
     if (next === undefined || next.startsWith("--")) throw new Error(USAGE);
@@ -419,6 +431,9 @@ export function parseBenchArguments(
     } else if (argument === "--page-writes" && pageWrites === null) {
       pageWrites = parsePageWrites(value(index));
       index += 1;
+    } else if (argument === "--early-visits" && earlyVisits === null) {
+      earlyVisits = parseEarlyVisits(value(index));
+      index += 1;
     } else throw new Error(USAGE);
   }
   // The clients follow the realtime session, and would load every cold sample.
@@ -469,6 +484,13 @@ export function parseBenchArguments(
   if (schemaChange !== null && (realtimeOnly || returning || tail !== null))
     throw new Error(
       "--schema-change makes every cold sample a schema sample, so it takes no --realtime-only, --returning or --tail",
+    );
+  if (
+    earlyVisits !== null &&
+    (realtimeOnly || returning || tail !== null || schemaChange !== null)
+  )
+    throw new Error(
+      "--early-visits takes first visits of its own, so it takes no --realtime-only, --returning, --tail or --schema-change",
     );
   if (judged !== null && smoke)
     throw new Error(
@@ -521,7 +543,18 @@ export function parseBenchArguments(
     candidate,
     ...(judged === null ? {} : { judged }),
     ...(pageWrites === null ? {} : { pageWrites }),
+    ...(earlyVisits === null ? {} : { earlyVisits }),
   };
+}
+
+/** `--early-visits`'s value: a whole number of visits from 1 to 30. */
+export function parseEarlyVisits(text: string): number {
+  const count = /^[0-9]+$/u.test(text) ? Number(text) : Number.NaN;
+  if (!Number.isSafeInteger(count) || count < 1 || count > 30)
+    throw new Error(
+      "--early-visits takes a whole number of visits from 1 to 30",
+    );
+  return count;
 }
 
 /** `--page-writes`'s value: a whole number of milliseconds from 100 to 60,000. */

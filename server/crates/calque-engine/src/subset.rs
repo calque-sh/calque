@@ -654,10 +654,13 @@ mod tests {
             panic!("{outcomes:?}");
         };
         let encodes = outcomes.encodes.as_ref().unwrap();
-        assert!(matches!(encodes.zstd, ReencodeOutcome::Published { .. }));
+        assert!(matches!(
+            encodes.zstd,
+            Ok(ReencodeOutcome::Published { .. })
+        ));
         assert!(matches!(
             encodes.brotli,
-            Some(Ok(ReencodeOutcome::Published { .. }))
+            Ok(ReencodeOutcome::Published { .. })
         ));
         assert_eq!(
             stages[..2],
@@ -719,10 +722,10 @@ mod tests {
         let (again, replaced) = fixture.derive(&projects, || true, |_| {}).await.unwrap();
         assert_eq!(again.subset, ReencodeOutcome::AlreadyPublished);
         let encodes = again.encodes.unwrap();
-        assert_eq!(encodes.zstd, ReencodeOutcome::AlreadyPublished);
+        assert_eq!(encodes.zstd.unwrap(), ReencodeOutcome::AlreadyPublished);
         assert!(matches!(
             encodes.brotli,
-            Some(Ok(ReencodeOutcome::AlreadyPublished))
+            Ok(ReencodeOutcome::AlreadyPublished)
         ));
         assert!(replaced.is_empty());
     }

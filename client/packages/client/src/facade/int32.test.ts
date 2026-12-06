@@ -108,6 +108,7 @@ function facades() {
     getServerSnapshot: () => ({ status: "loading" }),
     subscribe: () => () => undefined,
     promise: Promise.resolve(),
+    keep: () => () => undefined,
   }));
   const port: FacadePort = {
     columnsOf: (collection) => kinds.get(collection),

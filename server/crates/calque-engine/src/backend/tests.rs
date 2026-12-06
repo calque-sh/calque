@@ -298,40 +298,37 @@ async fn a_fence_during_a_reencode_refuses_its_publication() {
             .iter()
             .map(|manifest| manifest.manifest().artifact_id.clone())
             .collect();
+        let packed = fixture.packed_id();
         match fenced_at {
             None => {
+                let served = crate::reencode::tests::Fixture::level_19_of(&packed);
                 assert_eq!(
-                    outcomes.zstd,
+                    outcomes.zstd.unwrap(),
                     ReencodeOutcome::Published {
-                        artifact: fixture.reencoded_id()
+                        artifact: served.clone()
                     }
                 );
                 assert!(matches!(
                     outcomes.brotli,
-                    Some(Ok(ReencodeOutcome::Published { .. }))
+                    Ok(ReencodeOutcome::Published { artifact }) if artifact == packed
                 ));
-                assert_eq!(published, [fixture.packed_id()]);
+                assert_eq!(published, [served]);
             }
             Some(ReencodeStage::Admitting) => {
-                assert_eq!(outcomes.zstd, ReencodeOutcome::Refused);
-                assert!(outcomes.brotli.is_none());
+                assert_eq!(outcomes.zstd.unwrap(), ReencodeOutcome::Refused);
+                assert!(matches!(
+                    outcomes.brotli,
+                    Ok(ReencodeOutcome::Published { artifact }) if artifact == packed
+                ));
+                assert_eq!(published, [packed]);
+            }
+            Some(_) => {
+                assert_eq!(outcomes.zstd.unwrap(), ReencodeOutcome::Refused);
+                assert!(matches!(outcomes.brotli, Ok(ReencodeOutcome::Refused)));
                 assert_eq!(
                     published,
                     [fixture.published.manifest().artifact_id.clone()]
                 );
-            }
-            Some(_) => {
-                assert_eq!(
-                    outcomes.zstd,
-                    ReencodeOutcome::Published {
-                        artifact: fixture.reencoded_id()
-                    }
-                );
-                assert!(matches!(
-                    outcomes.brotli,
-                    Some(Ok(ReencodeOutcome::Refused))
-                ));
-                assert_eq!(published, [fixture.reencoded_id()]);
             }
         }
     }

@@ -51,7 +51,9 @@ tokio-postgres = "0.7.18"
 # `calque::preparation`.
 tracing = "0.1.44"
 # `zstdmt` builds libzstd with its worker threads, which encode the zstd
-# representation (`ZSTD_WORKERS` in representations.rs).
+# representation (`ZSTD_WORKERS` in representations.rs). Level 1 also
+# estimates what each block of a packed body costs to encode in brotli, so its
+# parts take each about as long (representations/brotli_parts.rs).
 zstd = { version = "0.13.3", default-features = false, features = ["zstdmt"] }
 
 [dev-dependencies]

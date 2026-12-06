@@ -905,4 +905,103 @@ describe("the fixtures the server reads too", () => {
     expect(unpacked.failure()).toBeUndefined();
     expect(joined(unpacked.chunks()).byteLength).toBe(manifest.bodyBytes);
   });
+
+  test("the server's checked-in packed object encoded in parts decodes and unpacks to its artifact", async () => {
+    const SPEC = new URL("../../../../spec/fixtures/", import.meta.url);
+    const manifest = JSON.parse(
+      readFileSync(
+        new URL("packed-brotli-large-window/parts.json", SPEC),
+        "utf8",
+      ),
+    ) as {
+      artifact: string;
+      parts: number[];
+      decodedBytes: number;
+      decodedSha256: string;
+      encodedBytes: number;
+      encodedSha256: string;
+      windowBits: number;
+      partWindowBits: number;
+    };
+    const object = new Uint8Array(
+      readFileSync(new URL("packed-brotli-large-window/parts.br", SPEC)),
+    );
+    const artifact = readFileSync(new URL(manifest.artifact, SPEC));
+    expect(manifest.parts.length).toBe(3);
+    // The later parts encode at a smaller window than the first, as a body
+    // of 4 MiB or more does.
+    expect(manifest.partWindowBits).toBeLessThan(manifest.windowBits);
+    expect(object.byteLength).toBe(manifest.encodedBytes);
+    expect(createHash("sha256").update(object).digest("hex")).toBe(
+      manifest.encodedSha256,
+    );
+    expect([object[0], (object[1] ?? 0) & 0x3f]).toEqual([
+      0x11,
+      manifest.windowBits,
+    ]);
+    for (const pieceBytes of [1, 4096, object.byteLength]) {
+      const served = await decodeAll(
+        object,
+        manifest.decodedBytes,
+        pieceBytes,
+        0,
+        true,
+      );
+      expect(served.failure(), String(pieceBytes)).toBeUndefined();
+      const decoded = joined(served.chunks());
+      expect(Buffer.compare(decoded, artifact), String(pieceBytes)).toBe(0);
+      expect(createHash("sha256").update(decoded).digest("hex")).toBe(
+        manifest.decodedSha256,
+      );
+    }
+  });
+
+  test("the server's checked-in parts whose dictionaries hold only the end of the body before them decode with the pinned module", async () => {
+    const SPEC = new URL("../../../../spec/fixtures/", import.meta.url);
+    const manifest = JSON.parse(
+      readFileSync(
+        new URL(
+          "packed-brotli-large-window/parts-short-dictionaries.json",
+          SPEC,
+        ),
+        "utf8",
+      ),
+    ) as {
+      bodyBytes: number;
+      bodySha256: string;
+      encodedBytes: number;
+      encodedSha256: string;
+      parts: number[];
+      partWindowBits: number;
+      windowBits: number;
+    };
+    const object = new Uint8Array(
+      readFileSync(
+        new URL("packed-brotli-large-window/parts-short-dictionaries.br", SPEC),
+      ),
+    );
+    expect(object.byteLength).toBe(manifest.encodedBytes);
+    expect(createHash("sha256").update(object).digest("hex")).toBe(
+      manifest.encodedSha256,
+    );
+    expect([object[0], (object[1] ?? 0) & 0x3f]).toEqual([
+      0x11,
+      manifest.windowBits,
+    ]);
+    // Each later part starts past what its window holds, so its dictionary
+    // is the end of the body before it, as in a body over 4 MiB.
+    expect(manifest.parts.length).toBe(3);
+    for (const start of manifest.parts.slice(1))
+      expect(start).toBeGreaterThan(2 ** manifest.partWindowBits - 16);
+    for (const pieceBytes of [1, 4096, object.byteLength]) {
+      const served = await decodeAll(object, manifest.bodyBytes, pieceBytes);
+      expect(served.failure(), String(pieceBytes)).toBeUndefined();
+      const decoded = joined(served.chunks());
+      expect(decoded.byteLength, String(pieceBytes)).toBe(manifest.bodyBytes);
+      expect(
+        createHash("sha256").update(decoded).digest("hex"),
+        String(pieceBytes),
+      ).toBe(manifest.bodySha256);
+    }
+  });
 });

@@ -226,6 +226,21 @@ export class ColumnarSession {
   /** Whether `#frames` is running, and whether it should read once more. */
   #framing = false;
   #frameAgain = false;
+  /**
+   * A state every read the page listens to holds at, the newest known, or
+   * `undefined` while they hold at none.
+   */
+  #shown: Readonly<Record<string, number>> | undefined;
+  /** The state a read of the kept resources last failed at. */
+  #keptFailed: ColumnarMountState | undefined;
+  /**
+   * Whether a read of the kept resources waits for the next paint, whether
+   * one waits for the frames running now, and whether `#frames` should run
+   * one.
+   */
+  #keeping = false;
+  #keepAgain = false;
+  #keepNow = false;
   /** The frame in the worker, withdrawn once none of its members is wanted. */
   #frame:
     | {
@@ -1225,17 +1240,133 @@ export class ColumnarSession {
    * Reads every stale subscription somebody wants in one frame, which the
    * worker answers at one state, and publishes them all on one turn: no
    * frame of the page holds two source states. Frames repeat until no read
-   * is left behind the newest published state.
+   * is left behind the newest published state. Kept resources nobody listens
+   * to are read between frames, never in one.
    */
   async #frames(): Promise<void> {
     try {
-      while (this.#frameAgain) {
-        this.#frameAgain = false;
-        await this.#readFrame();
-      }
+      while (this.#frameAgain || this.#keepNow)
+        if (this.#frameAgain) {
+          this.#frameAgain = false;
+          await this.#readFrame();
+        } else {
+          this.#keepNow = false;
+          await this.#readKept();
+        }
     } finally {
       this.#framing = false;
     }
+    // A change that came while the frames ran may have moved kept rows that
+    // no read the page listens to depends on.
+    const activation = this.#activation;
+    if (activation) this.#show(activation.state.collectionGenerations);
+    if (this.#keepAgain) {
+      this.#keepAgain = false;
+      this.#keepUp();
+    }
+  }
+
+  /** Starts keeping `subscription` current between the page's frames. */
+  keep(subscription: QuerySubscription): void {
+    if (this.#closed || !subscription.kept) return;
+    this.retain(subscription);
+    subscription.show(this.#shown);
+    this.#keepUp();
+  }
+
+  /**
+   * Records the newer of `generations` and the state recorded before that
+   * every read the page listens to still holds at, shows each kept resource
+   * only where its rows are that state's, and reads again the ones behind.
+   */
+  #show(generations: Readonly<Record<string, number>>): void {
+    const before = this.#shown;
+    const still = before !== undefined && this.#pageAt(before);
+    const shown =
+      this.#pageAt(generations) && !(still && ahead(before, generations))
+        ? generations
+        : still
+          ? before
+          : undefined;
+    this.#shown = shown;
+    let behind = false;
+    for (const subscription of this.#subscriptions.values())
+      if (subscription.kept) {
+        subscription.show(shown);
+        behind ||=
+          subscription.isStale(generations) ||
+          (shown !== undefined && subscription.isStale(shown));
+      }
+    if (behind) this.#keepUp();
+  }
+
+  /** Whether every read the page listens to or awaits holds at `generations`. */
+  #pageAt(generations: Readonly<Record<string, number>>): boolean {
+    for (const subscription of this.#subscriptions.values())
+      if (subscription.listenerCount > 0 && !subscription.holdsAt(generations))
+        return false;
+    for (const subscription of this.#reading)
+      if (subscription.wanted && !subscription.holdsAt(generations))
+        return false;
+    return true;
+  }
+
+  /**
+   * Reads the kept resources once the browser has painted and no frame is
+   * running, so the read delays no frame that paints a change, including one
+   * the paint's own render asks for.
+   */
+  #keepUp(): void {
+    if (this.#keeping || this.#closed) return;
+    // A read that failed is tried again once the state moves.
+    const failed = this.#keptFailed;
+    if (failed !== undefined && this.#activation?.state === failed) return;
+    this.#keeping = true;
+    const read = (): void => {
+      this.#keeping = false;
+      if (this.#framing) {
+        this.#keepAgain = true;
+        return;
+      }
+      this.#keepNow = true;
+      this.#framing = true;
+      void this.#frames();
+    };
+    if (!afterNextPaint(read)) setTimeout(read, 0);
+  }
+
+  async #readKept(): Promise<void> {
+    const activation = this.#activation;
+    if (!activation) return;
+    const shown = this.#shown;
+    const kept = [...this.#subscriptions.values()].filter(
+      (subscription) =>
+        subscription.kept &&
+        (subscription.isStale(activation.state.collectionGenerations) ||
+          (shown !== undefined && subscription.isStale(shown))),
+    );
+    if (kept.length === 0) return;
+    const state = activation.state;
+    let answer: FrameCompletion;
+    try {
+      answer = await this.#execute(activation, (engine) =>
+        engine.frame(kept.map((subscription) => subscription.member(true))),
+      );
+    } catch {
+      // A component that subscribes one of them reads it in a frame, which
+      // reports the failure.
+      this.#keptFailed = state;
+      return;
+    }
+    kept.forEach((subscription, index) => {
+      // One that gained a listener meanwhile waits for the page's frame.
+      if (subscription.kept)
+        subscription.adoptKept(
+          answer.generations,
+          answer.results[index] ?? null,
+          this.#shown,
+        );
+    });
   }
 
   async #readFrame(): Promise<void> {
@@ -1257,10 +1388,16 @@ export class ColumnarSession {
         this.#reading.delete(subscription);
       } else if (!members.includes(subscription)) members.push(subscription);
     const published = activation.state.collectionGenerations;
+    // A kept resource that gained a listener while its rows were not those
+    // of the page's state is read again with the rest.
     const stale = new Set(
-      members.filter((subscription) => subscription.isStale(published)),
+      members.filter(
+        (subscription) =>
+          subscription.isStale(published) || subscription.hidden,
+      ),
     );
     if (stale.size === 0) {
+      this.#show(published);
       this.#settleReads(published);
       return;
     }
@@ -1301,6 +1438,7 @@ export class ColumnarSession {
     });
     if (changed.length > 0) this.#holdForPaint();
     this.#unshown.clear();
+    this.#show(answer.generations);
     this.#settleReads(activation.state.collectionGenerations);
     for (const subscription of changed) subscription.notify();
   }
@@ -1599,6 +1737,7 @@ export class ColumnarSession {
       for (const subscription of [...this.#resident(), ...this.#reading])
         subscription.forget();
       this.#released.clear();
+      this.#shown = undefined;
     }
     for (const subscription of this.#subscriptions.values())
       if (
@@ -1606,6 +1745,9 @@ export class ColumnarSession {
         subscription.isStale(activation.state.collectionGenerations)
       )
         void subscription.run();
+    // Where no read the page listens to moved, no frame follows, and the
+    // page shows this state already.
+    if (!this.#framing) this.#show(activation.state.collectionGenerations);
   }
 
   /**
@@ -2359,4 +2501,14 @@ export class ColumnarSession {
       copy?.release();
     }
   }
+}
+
+/** Whether `state` is past `than` in some collection. */
+function ahead(
+  state: Readonly<Record<string, number>>,
+  than: Readonly<Record<string, number>>,
+): boolean {
+  return Object.entries(state).some(
+    ([collection, generation]) => generation > (than[collection] ?? -1),
+  );
 }

@@ -2,7 +2,6 @@
 //! set aside, and one test for each body [`unpack`] refuses.
 
 use std::{
-    cell::Cell,
     sync::OnceLock,
     time::{Duration, Instant},
 };
@@ -610,7 +609,7 @@ fn a_foreign_key_is_coded_at_99_percent_found_and_not_below() {
     let frozen = pack(&artifact).unwrap();
     let one = choice(&frozen, "claims", "one_of_100");
     assert_eq!(one.transform, Some(Transform::Fk));
-    assert_eq!((one.stored_q9_bytes, one.stream_q9_bytes), (None, None));
+    assert_eq!((one.stored_test_bytes, one.stream_test_bytes), (None, None));
 }
 
 #[test]
@@ -3057,15 +3056,15 @@ fn a_cancel_at_any_ask_ends_the_pack_and_one_never_given_changes_nothing() {
         (referring(0, 100), Some(8)),
         (referring(0, 3), Some(7)),
     ] {
-        let asked = Cell::new(0_usize);
+        let asked = AtomicUsize::new(0);
         let never = pack_unless(&artifact, &|| {
-            asked.set(asked.get() + 1);
+            asked.fetch_add(1, Ordering::SeqCst);
             false
         })
         .unwrap();
         assert!(never == pack(&artifact).unwrap());
         assert_eq!(never.stored, counted == Some(7));
-        let asks = asked.get();
+        let asks = asked.load(Ordering::SeqCst);
         match counted {
             Some(counted) => assert_eq!(asks, counted),
             // A size test asks at every read of its input, so there are more
@@ -3086,13 +3085,10 @@ fn a_cancel_at_any_ask_ends_the_pack_and_one_never_given_changes_nothing() {
         // at lets a body through: not the one inside a foreign key's search,
         // where a table not tried reads as a table that does not qualify.
         for at in 0..asks {
-            let asked = Cell::new(0_usize);
-            let cancelled = pack_unless(&artifact, &|| {
-                asked.set(asked.get() + 1);
-                asked.get() == at + 1
-            });
+            let asked = AtomicUsize::new(0);
+            let cancelled = pack_unless(&artifact, &|| asked.fetch_add(1, Ordering::SeqCst) == at);
             assert!(matches!(cancelled, Err(PackError::Cancelled)), "ask {at}");
-            assert_eq!(asked.get(), at + 1, "ask {at}");
+            assert_eq!(asked.load(Ordering::SeqCst), at + 1, "ask {at}");
         }
     }
 }
@@ -3214,4 +3210,58 @@ fn a_preamble_of_any_numbers_is_refused_or_restores_decoded_bytes() {
     let mut none = taken.clone();
     none.preamble.hoisted.clear();
     attempt(&none);
+}
+
+#[test]
+fn a_size_test_longer_than_a_run_is_the_sum_of_its_runs_and_a_shorter_one_is_whole() {
+    let run = SIZE_TEST_CHUNK_BYTES;
+    let mut random = Random(7);
+    let bytes: Vec<u8> = (0..run * 2 + 100)
+        .map(|_| b"abcdefgh"[random.below(8)])
+        .collect();
+    let pieces: Vec<&[u8]> = vec![&bytes[..10], &[], &bytes[10..run + 5], &bytes[run + 5..]];
+    let runs = runs_of(&pieces);
+    let lengths: Vec<usize> = runs
+        .iter()
+        .map(|run| run.iter().map(|piece| piece.len()).sum())
+        .collect();
+    assert_eq!(lengths, [run, run, 100]);
+    assert_eq!(runs.concat().concat(), bytes);
+    let short: Vec<&[u8]> = vec![&bytes[..10], &bytes[10..20]];
+    assert_eq!(runs_of(&short), std::slice::from_ref(&short));
+    assert_eq!(runs_of(&[]), [Vec::<&[u8]>::new()]);
+
+    let cancel = Cancel::new(&|| false);
+    let summed = |quality| -> u64 {
+        runs.iter()
+            .map(|run| size_test_bytes(run.iter().copied(), quality, &cancel).unwrap())
+            .sum()
+    };
+    let whole = |quality| size_test_bytes(short.iter().copied(), quality, &cancel).unwrap();
+    assert_ne!(summed(SIZE_TEST_RUN_QUALITY), summed(SIZE_TEST_QUALITY));
+    assert_eq!(
+        size_tests(
+            vec![
+                (&pieces, SIZE_TEST_RUN_QUALITY),
+                (&short, SIZE_TEST_QUALITY)
+            ],
+            &cancel
+        )
+        .unwrap(),
+        [summed(SIZE_TEST_RUN_QUALITY), whole(SIZE_TEST_QUALITY)]
+    );
+
+    // A column with a form longer than a run has both measured at the run
+    // quality, and a column of two shorter forms both at the whole quality.
+    let long: Vec<&[u8]> = vec![&bytes[..run + 1]];
+    let at_most: Vec<&[u8]> = vec![&bytes[..run]];
+    assert_eq!(
+        size_test_quality(&[long.clone(), short.clone()]),
+        SIZE_TEST_RUN_QUALITY
+    );
+    assert_eq!(
+        size_test_quality(&[short.clone(), long]),
+        SIZE_TEST_RUN_QUALITY
+    );
+    assert_eq!(size_test_quality(&[at_most, short]), SIZE_TEST_QUALITY);
 }

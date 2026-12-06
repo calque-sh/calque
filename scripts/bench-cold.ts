@@ -473,7 +473,7 @@ function saveMissedFrames(
   };
 }
 
-type ColdKind = "warmup" | "cold" | "traced";
+type ColdKind = "early" | "warmup" | "cold" | "traced";
 
 export interface ColdResult extends TakenSample {
   readonly kind: ColdKind;

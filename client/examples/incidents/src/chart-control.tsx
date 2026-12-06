@@ -1,11 +1,12 @@
 import { useLiveQuery } from "@calque/react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { db } from "./client.js";
 import { StatusChart as IssueChart } from "./status-chart.js";
 
 // The chart of `vite build --mode chart-control`: a Chart control above the
 // page's chart that swaps it for the events' counts by level and project,
-// grouped when it is chosen. Every other build draws `status-chart.tsx` alone.
+// which it keeps current from the first visit on, so choosing them draws them
+// at once. Every other build draws `status-chart.tsx` alone.
 
 type Grouping = "issues" | "events";
 
@@ -17,8 +18,11 @@ const GAP = 14;
 const LABEL_WIDTH = 108;
 const PLOT_WIDTH = WIDTH - LABEL_WIDTH - 64;
 
+const eventCounts = db.events.query().groupBy("level", "project_id").count();
+
 export function StatusChart() {
   const [grouping, setGrouping] = useState<Grouping>("issues");
+  useEffect(() => eventCounts.subscribe().keep(), []);
   return (
     <div className="chart-control">
       <label>
@@ -38,9 +42,7 @@ export function StatusChart() {
 }
 
 function EventChart() {
-  const counts = useLiveQuery(
-    db.events.query().groupBy("level", "project_id").count(),
-  );
+  const counts = useLiveQuery(eventCounts);
 
   return (
     <section className="panel chart-panel" aria-label="Events by level">

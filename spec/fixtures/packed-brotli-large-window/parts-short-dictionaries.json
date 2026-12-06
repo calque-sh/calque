@@ -1,0 +1,13 @@
+{
+  "bodyBytes": 202000,
+  "bodySha256": "e6ea14d342fe1312e92408c2596b6841df164f071562483550d6595f530f033f",
+  "encodedBytes": 19380,
+  "encodedSha256": "d206eac8b3fdc49ea6b1bbbeb55d1619ad2783e299ba9f2cc5948e1b9bd3ee71",
+  "partWindowBits": 16,
+  "parts": [
+    0,
+    70000,
+    136000
+  ],
+  "windowBits": 18
+}

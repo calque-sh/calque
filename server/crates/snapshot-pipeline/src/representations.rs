@@ -28,6 +28,8 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use zstd::stream::raw::CParameter;
 
+mod brotli_parts;
+
 /// The level preparation encodes a published zstd object at. Higher levels
 /// cut more bytes but multiply the encode time every preparation waits for.
 pub(crate) const ZSTD_LEVEL: i32 = 12;
@@ -340,7 +342,7 @@ pub fn pack_artifact_controlled(
 fn pack_artifact(
     decoded_path: &Path,
     decoded_bytes: u64,
-    cancelled: &dyn Fn() -> bool,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<PackedArtifact>, RepresentationError> {
     let started = Instant::now();
     let parent = decoded_path
@@ -383,8 +385,10 @@ fn pack_artifact(
 
 /// Encodes `packed` as one brotli stream with the large-window extension, at
 /// [`BROTLI_QUALITY`] and the smallest window that covers the body, flushed
-/// at a section's end once 64 KiB have been encoded since the last flush, on
-/// the calling thread, into a file beside the body. Its verifier decodes the
+/// at a section's end once 64 KiB have been encoded since the last flush,
+/// into a file beside the body. A body of at least 4 MiB is encoded as parts
+/// on up to eight threads in the class of the calling one, which joins them
+/// into one stream; a smaller one on the calling thread. Its verifier decodes the
 /// stream again, restores the artifact from the body it decoded, and checks
 /// that artifact's length, SHA-256 and every chunk against `decoded_bytes` and
 /// `decoded_sha256`. Returns the representation and the digest of each chunk
@@ -400,6 +404,8 @@ pub fn encode_packed_brotli_large_window_controlled(
     encode_packed_brotli(
         packed,
         PACKED_FLUSH_BYTES,
+        brotli_parts::part_count(packed.body_bytes),
+        brotli_parts::PART_WINDOW_BITS,
         decoded_bytes,
         decoded_sha256,
         max_encoded_bytes,
@@ -408,10 +414,14 @@ pub fn encode_packed_brotli_large_window_controlled(
 }
 
 /// [`encode_packed_brotli_large_window_controlled`], flushed at a section's
-/// end once `flush_gap` bytes have been encoded since the last flush.
+/// end once `flush_gap` bytes have been encoded since the last flush, as
+/// `parts` parts, each after the first at a window of `part_bits`.
+#[allow(clippy::too_many_arguments)]
 fn encode_packed_brotli(
     packed: &PackedArtifact,
     flush_gap: u64,
+    parts: usize,
+    part_bits: u8,
     decoded_bytes: u64,
     decoded_sha256: &str,
     max_encoded_bytes: u64,
@@ -432,8 +442,8 @@ fn encode_packed_brotli(
         max_encoded_bytes,
         ["packed_brotli_encode", "packed_brotli_verify"],
         cancellation,
-        |output| {
-            encode_brotli(
+        |output| match parts {
+            1 => encode_brotli(
                 body_path,
                 body_bytes,
                 output,
@@ -441,7 +451,17 @@ fn encode_packed_brotli(
                 window_bits,
                 &flush_at,
                 cancellation,
-            )
+            ),
+            parts => encode_brotli_parts(
+                body_path,
+                body_bytes,
+                output,
+                parts,
+                window_bits,
+                part_bits,
+                &flush_at,
+                cancellation,
+            ),
         },
         |input| {
             verify_packed_brotli_stream(
@@ -1063,6 +1083,40 @@ fn encode_brotli(
             actual: File::open(decoded_path)?.metadata()?.len(),
         });
     }
+    close_encoded(output)
+}
+
+/// [`encode_brotli`] at [`BROTLI_QUALITY`], as `parts` parts of the body at
+/// `body_path` that encode at once and join into one stream.
+#[allow(clippy::too_many_arguments)]
+fn encode_brotli_parts(
+    body_path: &Path,
+    body_bytes: u64,
+    mut output: TeeWriter<BoundedWriter<File>>,
+    parts: usize,
+    window_bits: u8,
+    part_bits: u8,
+    flush_at: &[u64],
+    cancellation: &CancellationToken,
+) -> Result<u64, RepresentationError> {
+    let body = read_decoded(body_path, body_bytes)?;
+    let ranges = brotli_parts::split(&body, parts);
+    brotli_parts::encode(
+        &body,
+        &ranges,
+        BROTLI_QUALITY,
+        window_bits,
+        part_bits,
+        flush_at,
+        &mut output,
+        cancellation,
+    )?;
+    close_encoded(output)
+}
+
+/// Closes the verifier's queue, then ends and syncs the file, and returns its
+/// length.
+fn close_encoded(output: TeeWriter<BoundedWriter<File>>) -> Result<u64, RepresentationError> {
     let TeeWriter { output, chunks, .. } = output;
     // The verifier reads to the end of the queue, so close it before the
     // file's fsync rather than after.
@@ -1827,7 +1881,7 @@ pub enum RepresentationError {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::{cell::Cell, sync::atomic::AtomicUsize};
 
     use super::*;
 
@@ -2961,6 +3015,8 @@ mod tests {
             let (object, chunks) = encode_packed_brotli(
                 &packed,
                 gap,
+                1,
+                brotli_parts::PART_WINDOW_BITS,
                 length,
                 &digest,
                 length,
@@ -2981,6 +3037,121 @@ mod tests {
             chunks,
             chunk_digests(&artifact, DIRECT_COLUMNAR_CHUNK_BYTES as usize)
         );
+    }
+
+    /// An encode in parts is the parts' joined stream at the covering
+    /// window, flushed at the same sections, under the same bound, and it
+    /// restores the artifact.
+    #[test]
+    fn a_packed_encode_in_parts_restores_the_artifact_at_the_covering_window() {
+        let (directory, path, artifact, digest, body) = packed_fixture("every-kind");
+        let length = artifact.len() as u64;
+        let packed = pack_artifact_controlled(&path, length, &CancellationToken::new())
+            .unwrap()
+            .unwrap();
+        let offsets = flush_offsets(&packed.part_ends, packed.body_bytes, PACKED_FLUSH_BYTES);
+        let whole = flushed_brotli_of(&body, &offsets, 17);
+        for parts in [2, 3] {
+            let mut joined = Vec::new();
+            brotli_parts::encode(
+                &body,
+                &brotli_parts::split(&body, parts),
+                BROTLI_QUALITY,
+                17,
+                brotli_parts::PART_WINDOW_BITS,
+                &offsets,
+                &mut joined,
+                &CancellationToken::new(),
+            )
+            .unwrap();
+            assert_ne!(joined, whole);
+            let encode = |limit| {
+                encode_packed_brotli(
+                    &packed,
+                    PACKED_FLUSH_BYTES,
+                    parts,
+                    brotli_parts::PART_WINDOW_BITS,
+                    length,
+                    &digest,
+                    limit,
+                    &CancellationToken::new(),
+                )
+            };
+            assert!(encode(joined.len() as u64 - 1).is_err());
+            assert_eq!(files_in(&directory).len(), 2);
+            let (object, chunks) = encode(joined.len() as u64).unwrap();
+            let manifest = object.manifest();
+            assert_eq!(
+                manifest.brotli,
+                Some(BrotliParameters {
+                    quality: BROTLI_QUALITY,
+                    window_bits: 17
+                })
+            );
+            assert_eq!(std::fs::read(object.path()).unwrap(), joined);
+            assert_eq!(unpack(&brotli_decoded(&joined), length).unwrap(), artifact);
+            assert_eq!(
+                chunks,
+                chunk_digests(&artifact, DIRECT_COLUMNAR_CHUNK_BYTES as usize)
+            );
+        }
+    }
+
+    /// The checked-in object in three parts, which the client's decoder
+    /// worker decodes and unpacks in `columnar-decoder-worker.test.ts`. As in
+    /// a body of 4 MiB or more, the later parts encode at a window under the
+    /// first one's, here 16 bits under 17.
+    /// Regenerate after an intended packer or encoder change with
+    /// `CALQUE_WRITE_PACKED_BROTLI_FIXTURE=1 cargo test -p snapshot-pipeline
+    /// checked_in_parts`.
+    #[test]
+    fn the_checked_in_parts_object_is_this_encode_s() {
+        const PARTS: usize = 3;
+        const PART_BITS: u8 = 16;
+        let (_directory, path, artifact, digest, body) = packed_fixture("every-kind");
+        let length = artifact.len() as u64;
+        let packed = pack_artifact_controlled(&path, length, &CancellationToken::new())
+            .unwrap()
+            .unwrap();
+        let (object, _chunks) = encode_packed_brotli(
+            &packed,
+            PACKED_FLUSH_BYTES,
+            PARTS,
+            PART_BITS,
+            length,
+            &digest,
+            length,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let encoded = std::fs::read(object.path()).unwrap();
+        let target = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../spec/fixtures/packed-brotli-large-window");
+        let record = serde_json::json!({
+            "artifact": "packed-artifact/every-kind/artifact.bin",
+            "parts": brotli_parts::split(&body, PARTS)
+                .iter()
+                .map(|part| part.start)
+                .collect::<Vec<_>>(),
+            "decodedBytes": length,
+            "decodedSha256": digest,
+            "bodyBytes": body.len(),
+            "encodedBytes": encoded.len(),
+            "encodedSha256": hex::encode(Sha256::digest(&encoded)),
+            "windowBits": 17,
+            "partWindowBits": PART_BITS,
+        });
+        let record = format!("{}\n", serde_json::to_string_pretty(&record).unwrap());
+        if std::env::var_os("CALQUE_WRITE_PACKED_BROTLI_FIXTURE").is_some() {
+            std::fs::write(target.join("parts.br"), &encoded).unwrap();
+            std::fs::write(target.join("parts.json"), &record).unwrap();
+        }
+        assert_eq!(std::fs::read(target.join("parts.br")).unwrap(), encoded);
+        assert_eq!(
+            std::fs::read_to_string(target.join("parts.json")).unwrap(),
+            record
+        );
+        assert_eq!(unpack(&brotli_decoded(&encoded), length).unwrap(), artifact);
     }
 
     #[test]
@@ -3250,30 +3421,32 @@ mod tests {
             Err(RepresentationError::Io(_))
         ));
 
-        let asks = Cell::new(0_usize);
+        let asks = AtomicUsize::new(0);
         let packed = pack_artifact(&path, length, &|| {
-            asks.set(asks.get() + 1);
+            asks.fetch_add(1, Ordering::SeqCst);
             false
         })
         .unwrap()
         .unwrap();
         assert_eq!(std::fs::read(packed.body.path()).unwrap(), body);
         drop(packed);
-        let total = asks.get();
+        let total = asks.load(Ordering::SeqCst);
         assert!(total > 30, "{total} asks");
         let at = (0..30).chain((30..total).step_by(17)).chain([total - 1]);
         for cancel_at in at {
-            let asked = Cell::new(0_usize);
+            let asked = AtomicUsize::new(0);
             let result = pack_artifact(&path, length, &|| {
-                let ask = asked.get();
-                asked.set(ask + 1);
-                ask == cancel_at
+                asked.fetch_add(1, Ordering::SeqCst) == cancel_at
             });
             assert!(
                 matches!(result, Err(RepresentationError::Cancelled)),
                 "ask {cancel_at}"
             );
-            assert_eq!(asked.get(), cancel_at + 1, "ask {cancel_at}");
+            assert_eq!(
+                asked.load(Ordering::SeqCst),
+                cancel_at + 1,
+                "ask {cancel_at}"
+            );
             assert_eq!(files_in(&directory), ["artifact.calque"]);
         }
     }

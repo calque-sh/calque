@@ -235,7 +235,7 @@ fn every_kind_takes_each_transform_and_hoists_the_keys_that_follow() {
         (jitter.considered, jitter.transform),
         (Some(Transform::Int), None)
     );
-    assert!(jitter.stream_q9_bytes >= jitter.stored_q9_bytes);
+    assert!(jitter.stream_test_bytes >= jitter.stored_test_bytes);
     assert_eq!(choice(&packed, "pair", "big").considered, None);
 
     // Text with empty values, with null rows, all null, and of an empty table.
@@ -256,7 +256,7 @@ fn every_kind_takes_each_transform_and_hoists_the_keys_that_follow() {
         if matches!(column.considered, Some(Transform::Int | Transform::Sep)) {
             assert_eq!(
                 column.transform.is_some(),
-                column.stream_q9_bytes < column.stored_q9_bytes,
+                column.stream_test_bytes < column.stored_test_bytes,
                 "{}.{}",
                 column.table,
                 column.column

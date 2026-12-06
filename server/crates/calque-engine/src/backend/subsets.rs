@@ -349,10 +349,8 @@ impl LocalBackend {
                         target: "calque::preparation",
                         generation,
                         tables = tables.len(),
-                        ?zstd,
-                        brotli = ?brotli.as_ref().map(|outcome| outcome
-                            .as_ref()
-                            .map_err(ToString::to_string)),
+                        zstd = ?zstd.as_ref().map_err(ToString::to_string),
+                        brotli = ?brotli.as_ref().map_err(ToString::to_string),
                         "subset derivation finished"
                     );
                     replaced.extend(ids);

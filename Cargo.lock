@@ -1348,6 +1348,7 @@ dependencies = [
 name = "direct-columnar"
 version = "0.1.0"
 dependencies = [
+ "background-thread",
  "bigdecimal",
  "brotli",
  "chrono",

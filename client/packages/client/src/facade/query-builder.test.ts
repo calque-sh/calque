@@ -85,12 +85,14 @@ function fakePort(
     getServerSnapshot: () => ({ status: "loading" }),
     subscribe: () => () => undefined,
     promise: Promise.resolve(),
+    keep: () => () => undefined,
   }));
   const subscribeWindow = vi.fn<FacadePort["subscribeWindow"]>(() => ({
     getSnapshot: () => ({ status: "loading" }),
     getServerSnapshot: () => ({ status: "loading" }),
     subscribe: () => () => undefined,
     promise: Promise.resolve(),
+    keep: () => () => undefined,
   }));
   const runWindow = vi.fn<FacadePort["runWindow"]>(async (_spec, window) => ({
     columns: ["id", "level"],

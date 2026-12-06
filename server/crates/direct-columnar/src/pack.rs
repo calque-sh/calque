@@ -1,10 +1,14 @@
 //! The packed artifact body of `spec/packed-artifact-v1.md`: [`pack`] and its inverse [`unpack`].
 
 use std::{
-    cell::Cell,
     collections::HashMap,
     io::{Read, Write},
+    num::NonZeroUsize,
     ops::Range,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Mutex, PoisonError,
+    },
 };
 
 use brotli::enc::BrotliEncoderParams;
@@ -21,9 +25,20 @@ const SEPARATOR: u8 = 0xff;
 const INT_LIMIT: i64 = 1 << 51;
 /// The most bytes a zigzag delta of two such values takes.
 const MAX_INT_WIDTH: u8 = 7;
-/// The size test's brotli parameters.
+/// The size test's brotli parameters. A column whose two forms are each no
+/// longer than [`SIZE_TEST_CHUNK_BYTES`] has both measured whole at
+/// [`SIZE_TEST_QUALITY`]. A column with a longer form has both measured in
+/// runs at [`SIZE_TEST_RUN_QUALITY`]: those runs are most of a pack's time.
 const SIZE_TEST_QUALITY: i32 = 9;
+const SIZE_TEST_RUN_QUALITY: i32 = 5;
 const SIZE_TEST_LGWIN: i32 = 24;
+/// The most size tests that run at once, each on a thread of its own. They
+/// are most of a pack's time, and each holds about 50 MiB of encoder state.
+const SIZE_TEST_THREADS: usize = 8;
+/// The longest run of a size test's input that one brotli stream measures,
+/// so that one long column does not hold the pack for a whole stream of it.
+/// A shorter input is measured whole, as before.
+const SIZE_TEST_CHUNK_BYTES: usize = 4 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -78,9 +93,9 @@ pub struct ColumnChoice {
     /// The stream of the transform considered.
     pub stream_bytes: Option<u64>,
     /// The two sizes the `int` and `sep` rule compared: the parts the stream
-    /// would replace, and the stream.
-    pub stored_q9_bytes: Option<u64>,
-    pub stream_q9_bytes: Option<u64>,
+    /// would replace, and the stream, each as the size test's brotli stream.
+    pub stored_test_bytes: Option<u64>,
+    pub stream_test_bytes: Option<u64>,
     /// `fk`: bytes per row index. `int`: bytes per delta.
     pub width: Option<u8>,
     /// `fk`: values not found in the referenced table.
@@ -175,7 +190,10 @@ pub fn pack(artifact: &[u8]) -> Result<Packed, PackError> {
 /// part is indexed, before each column, before each table a foreign key is
 /// tried against, at every read of a size test's input, and before the body
 /// is checked against the artifact.
-pub fn pack_unless(artifact: &[u8], cancelled: &dyn Fn() -> bool) -> Result<Packed, PackError> {
+pub fn pack_unless(
+    artifact: &[u8],
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Packed, PackError> {
     pack_with(artifact, Rule::Frozen, &Cancel::new(cancelled))
 }
 
@@ -267,24 +285,27 @@ enum Rule {
 /// A caller's cancel, latched: once it has answered true the pack is over,
 /// whatever it answers afterwards.
 struct Cancel<'a> {
-    asked: &'a dyn Fn() -> bool,
-    hit: Cell<bool>,
+    asked: &'a (dyn Fn() -> bool + Sync),
+    /// Held while the caller is asked, so the size tests' threads ask one at
+    /// a time and none asks after the answer that was true.
+    hit: Mutex<bool>,
 }
 
 impl<'a> Cancel<'a> {
-    fn new(asked: &'a dyn Fn() -> bool) -> Self {
+    fn new(asked: &'a (dyn Fn() -> bool + Sync)) -> Self {
         Self {
             asked,
-            hit: Cell::new(false),
+            hit: Mutex::new(false),
         }
     }
 
     /// Asks the caller, unless it has already answered true.
     fn hit(&self) -> bool {
-        if !self.hit.get() && (self.asked)() {
-            self.hit.set(true);
+        let mut hit = self.hit.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*hit && (self.asked)() {
+            *hit = true;
         }
-        self.hit.get()
+        *hit
     }
 
     fn check(&self) -> Result<(), PackError> {
@@ -297,7 +318,7 @@ impl<'a> Cancel<'a> {
 
     /// What the caller has answered so far, without asking again.
     fn latched(&self) -> Result<(), PackError> {
-        if self.hit.get() {
+        if *self.hit.lock().unwrap_or_else(PoisonError::into_inner) {
             Err(PackError::Cancelled)
         } else {
             Ok(())
@@ -337,10 +358,7 @@ fn pack_with(artifact: &[u8], rule: Rule, cancel: &Cancel) -> Result<Packed, Pac
         }));
     }
 
-    let mut choices = Vec::new();
-    let mut entries = Vec::new();
-    let mut streams = Vec::new();
-    let mut hoisted = Vec::new();
+    let mut considered = Vec::new();
     for (table_index, table) in layout.tables.iter().enumerate() {
         for (column_index, column) in table.columns.iter().enumerate() {
             cancel.check()?;
@@ -349,75 +367,109 @@ fn pack_with(artifact: &[u8], rule: Rule, cancel: &Cancel) -> Result<Packed, Pac
             // A search for a foreign key's table that a cancel cut short found
             // none, and nothing is made of that.
             cancel.latched()?;
-            let mut choice = ColumnChoice {
-                table: table.name.clone(),
-                column: column.name.clone(),
-                kind: column.kind.clone(),
-                transform: None,
-                considered: None,
-                stored_bytes: layout
-                    .parts_of(table_index, column_index)
-                    .map(|part| layout.parts[part].length as u64)
-                    .sum(),
-                stream_bytes: None,
-                stored_q9_bytes: None,
-                stream_q9_bytes: None,
-                width: None,
-                escapes: None,
-                referenced_table: None,
-            };
-            let Some(candidate) = candidate else {
-                choices.push(choice);
-                continue;
-            };
-            choice.considered = Some(candidate.transform);
-            choice.stream_bytes = Some(candidate.stream.len() as u64);
-            match candidate.transform {
-                Transform::Fk => {
-                    choice.width = Some(candidate.width);
-                    choice.escapes = Some(candidate.escapes);
-                    choice.referenced_table = candidate
-                        .references
-                        .map(|table| layout.tables[table].name.clone());
-                }
-                Transform::Int => choice.width = Some(candidate.width),
-                Transform::Sep => {}
-            }
-            let applied = match (rule, candidate.transform) {
-                (Rule::Frozen, Transform::Int | Transform::Sep) => {
-                    let replaced = candidate.replaced.clone().map(bytes_of);
-                    let stored = quality_9_bytes(replaced, cancel)?;
-                    let stream = quality_9_bytes([candidate.stream.as_slice()], cancel)?;
-                    choice.stored_q9_bytes = Some(stored);
-                    choice.stream_q9_bytes = Some(stream);
-                    stream < stored
-                }
-                _ => true,
-            };
-            if applied {
-                choice.transform = Some(candidate.transform);
-                if let Some(key) = candidate
-                    .references
-                    .and_then(|table| keys[table].as_ref())
-                    .filter(|key| {
-                        layout.position[key.part] > layout.position[candidate.replaced.start]
-                    })
-                {
-                    hoisted.push(key.part);
-                }
-                entries.push(ColumnEntry {
-                    table: table_index as u32,
-                    column: column_index as u32,
-                    transform: candidate.transform,
-                    references: candidate.references.map(|table| table as u32),
-                    width: candidate.width,
-                    escapes: candidate.escapes,
-                    stream_bytes: candidate.stream.len() as u64,
-                });
-                streams.push(candidate.stream);
-            }
-            choices.push(choice);
+            considered.push((table_index, column_index, column, candidate));
         }
+    }
+    // Each `int` and `sep` candidate's two size tests, which the rule
+    // compares, all at once, both of a column's at one quality.
+    let tested: Vec<[Vec<&[u8]>; 2]> = considered
+        .iter()
+        .filter_map(|(_, _, _, candidate)| {
+            let candidate = candidate.as_ref()?;
+            match (rule, candidate.transform) {
+                (Rule::Frozen, Transform::Int | Transform::Sep) => Some([
+                    candidate.replaced.clone().map(bytes_of).collect(),
+                    vec![candidate.stream.as_slice()],
+                ]),
+                _ => None,
+            }
+        })
+        .collect();
+    let mut sizes = size_tests(
+        tested
+            .iter()
+            .flat_map(|forms| {
+                let quality = size_test_quality(forms);
+                forms.iter().map(move |form| (form, quality))
+            })
+            .collect(),
+        cancel,
+    )?
+    .into_iter();
+    drop(tested);
+
+    let mut choices = Vec::new();
+    let mut entries = Vec::new();
+    let mut streams = Vec::new();
+    let mut hoisted = Vec::new();
+    for (table_index, column_index, column, candidate) in considered {
+        let table = &layout.tables[table_index];
+        let mut choice = ColumnChoice {
+            table: table.name.clone(),
+            column: column.name.clone(),
+            kind: column.kind.clone(),
+            transform: None,
+            considered: None,
+            stored_bytes: layout
+                .parts_of(table_index, column_index)
+                .map(|part| layout.parts[part].length as u64)
+                .sum(),
+            stream_bytes: None,
+            stored_test_bytes: None,
+            stream_test_bytes: None,
+            width: None,
+            escapes: None,
+            referenced_table: None,
+        };
+        let Some(candidate) = candidate else {
+            choices.push(choice);
+            continue;
+        };
+        choice.considered = Some(candidate.transform);
+        choice.stream_bytes = Some(candidate.stream.len() as u64);
+        match candidate.transform {
+            Transform::Fk => {
+                choice.width = Some(candidate.width);
+                choice.escapes = Some(candidate.escapes);
+                choice.referenced_table = candidate
+                    .references
+                    .map(|table| layout.tables[table].name.clone());
+            }
+            Transform::Int => choice.width = Some(candidate.width),
+            Transform::Sep => {}
+        }
+        let applied = match (rule, candidate.transform) {
+            (Rule::Frozen, Transform::Int | Transform::Sep) => {
+                let (Some(stored), Some(stream)) = (sizes.next(), sizes.next()) else {
+                    unreachable!("every such candidate was size-tested")
+                };
+                choice.stored_test_bytes = Some(stored);
+                choice.stream_test_bytes = Some(stream);
+                stream < stored
+            }
+            _ => true,
+        };
+        if applied {
+            choice.transform = Some(candidate.transform);
+            if let Some(key) = candidate
+                .references
+                .and_then(|table| keys[table].as_ref())
+                .filter(|key| layout.position[key.part] > layout.position[candidate.replaced.start])
+            {
+                hoisted.push(key.part);
+            }
+            entries.push(ColumnEntry {
+                table: table_index as u32,
+                column: column_index as u32,
+                transform: candidate.transform,
+                references: candidate.references.map(|table| table as u32),
+                width: candidate.width,
+                escapes: candidate.escapes,
+                stream_bytes: candidate.stream.len() as u64,
+            });
+            streams.push(candidate.stream);
+        }
+        choices.push(choice);
     }
     // The key maps are read by the search above alone.
     drop(keys);
@@ -1644,9 +1696,122 @@ fn int_stream(values: &[i64]) -> (Vec<u8>, u8) {
     (stream, width as u8)
 }
 
-/// The length of `pieces`, end to end, as the size test's brotli stream.
-fn quality_9_bytes<'a>(
+/// The quality both of a column's `forms` are measured at:
+/// [`SIZE_TEST_QUALITY`], or the run quality when either is longer than
+/// [`SIZE_TEST_CHUNK_BYTES`].
+fn size_test_quality(forms: &[Vec<&[u8]>]) -> i32 {
+    let longest = forms
+        .iter()
+        .map(|form| form.iter().map(|piece| piece.len()).sum::<usize>())
+        .max()
+        .unwrap_or(0);
+    if longest > SIZE_TEST_CHUNK_BYTES {
+        SIZE_TEST_RUN_QUALITY
+    } else {
+        SIZE_TEST_QUALITY
+    }
+}
+
+/// The size test of each of `inputs`, each the pieces of one stream end to
+/// end and the quality to measure them at, in their order. An input longer
+/// than [`SIZE_TEST_CHUNK_BYTES`] is measured as consecutive runs of that
+/// length, each a stream of its own, and its size is their sum. Up to
+/// [`SIZE_TEST_THREADS`] runs are measured at once, the longest first, so the
+/// pack waits about as long as its longest run.
+fn size_tests(inputs: Vec<(&Vec<&[u8]>, i32)>, cancel: &Cancel) -> Result<Vec<u64>, PackError> {
+    let runs: Vec<(usize, i32, Vec<&[u8]>)> = inputs
+        .iter()
+        .enumerate()
+        .flat_map(|(input, (pieces, quality))| {
+            runs_of(pieces)
+                .into_iter()
+                .map(move |run| (input, *quality, run))
+        })
+        .collect();
+    let length = |run: &Vec<&[u8]>| run.iter().map(|piece| piece.len()).sum::<usize>();
+    let mut order: Vec<usize> = (0..runs.len()).collect();
+    order.sort_by_key(|&index| std::cmp::Reverse(length(&runs[index].2)));
+    let threads = std::thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min(SIZE_TEST_THREADS)
+        .min(runs.len());
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let sizes: Vec<Mutex<Option<Result<u64, PackError>>>> =
+        runs.iter().map(|_| Mutex::new(None)).collect();
+    let test = || loop {
+        if failed.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(&index) = order.get(next.fetch_add(1, Ordering::Relaxed)) else {
+            return;
+        };
+        let (_, quality, run) = &runs[index];
+        let size = size_test_bytes(run.iter().copied(), *quality, cancel);
+        let error = size.is_err();
+        *sizes[index].lock().unwrap_or_else(PoisonError::into_inner) = Some(size);
+        if error {
+            failed.store(true, Ordering::Relaxed);
+            return;
+        }
+    };
+    if threads <= 1 {
+        test();
+    } else {
+        let test = &test;
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                background_thread::spawn_scoped(scope, test);
+            }
+        });
+    }
+    // A test that fails stops every thread before its next test, and a cancel
+    // that has latched stops every other test at its next read. The tests no
+    // thread reached count as cancelled, unless a test failed.
+    let mut tested = vec![0; inputs.len()];
+    let mut cancelled = false;
+    for ((input, _, _), size) in runs.iter().zip(sizes) {
+        match size.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            Some(Ok(size)) => tested[*input] += size,
+            Some(Err(PackError::Cancelled)) | None => cancelled = true,
+            Some(Err(error)) => return Err(error),
+        }
+    }
+    if cancelled {
+        return Err(PackError::Cancelled);
+    }
+    Ok(tested)
+}
+
+/// `pieces`, end to end, cut into runs of [`SIZE_TEST_CHUNK_BYTES`] and a
+/// shorter last one: one run, the pieces themselves, when they are no longer.
+fn runs_of<'a>(pieces: &[&'a [u8]]) -> Vec<Vec<&'a [u8]>> {
+    let mut runs = vec![Vec::new()];
+    let mut room = SIZE_TEST_CHUNK_BYTES;
+    for &piece in pieces.iter().filter(|piece| !piece.is_empty()) {
+        let mut rest = piece;
+        loop {
+            if room == 0 {
+                runs.push(Vec::new());
+                room = SIZE_TEST_CHUNK_BYTES;
+            }
+            let (head, tail) = rest.split_at(rest.len().min(room));
+            runs.last_mut().expect("there is always a run").push(head);
+            room -= head.len();
+            rest = tail;
+            if rest.is_empty() {
+                break;
+            }
+        }
+    }
+    runs
+}
+
+/// The length of `pieces`, end to end, as the size test's brotli stream at
+/// `quality`.
+fn size_test_bytes<'a>(
     pieces: impl IntoIterator<Item = &'a [u8]>,
+    quality: i32,
     cancel: &Cancel,
 ) -> Result<u64, PackError> {
     struct Count(u64);
@@ -1680,7 +1845,7 @@ fn quality_9_bytes<'a>(
     }
     let pieces: Vec<&[u8]> = pieces.into_iter().collect();
     let params = BrotliEncoderParams {
-        quality: SIZE_TEST_QUALITY,
+        quality,
         lgwin: SIZE_TEST_LGWIN,
         size_hint: pieces.iter().map(|piece| piece.len()).sum(),
         ..BrotliEncoderParams::default()

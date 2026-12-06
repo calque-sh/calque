@@ -257,19 +257,26 @@ impl LocalBackend {
         let mut brotli_published = false;
         let mut replaced = match outcome {
             Ok((ReencodeOutcomes { zstd, brotli }, replaced)) => {
-                tracing::info!(
-                    target: "calque::preparation",
-                    generation,
-                    outcome = ?zstd,
-                    "re-encode finished"
-                );
+                match zstd {
+                    Ok(outcome) => tracing::info!(
+                        target: "calque::preparation",
+                        generation,
+                        ?outcome,
+                        "re-encode finished"
+                    ),
+                    Err(error) => tracing::warn!(
+                        generation,
+                        %error,
+                        "the published artifact was not re-encoded"
+                    ),
+                }
                 match brotli {
-                    Some(Ok(ReencodeOutcome::Deferred)) => tracing::info!(
+                    Ok(ReencodeOutcome::Deferred) => tracing::info!(
                         target: "calque::preparation",
                         generation,
                         "brotli encode deferred"
                     ),
-                    Some(Ok(outcome)) => {
+                    Ok(outcome) => {
                         brotli_published = matches!(outcome, ReencodeOutcome::Published { .. });
                         tracing::info!(
                             target: "calque::preparation",
@@ -278,12 +285,11 @@ impl LocalBackend {
                             "brotli encode finished"
                         );
                     }
-                    Some(Err(error)) => tracing::warn!(
+                    Err(error) => tracing::warn!(
                         generation,
                         %error,
                         "the brotli artifact was not published"
                     ),
-                    None => {}
                 }
                 replaced
             }

@@ -28,6 +28,7 @@ import {
   parseClientCount,
   parseJudged,
   parseLoadRate,
+  parseEarlyVisits,
   parsePageWrites,
   parseTail,
   parseRecutMinInterval,
@@ -373,6 +374,37 @@ test("--page-writes writes from a realtime-only run's page and leaves the run un
   assert.equal(parsePageWrites("60000"), 60_000);
   for (const bad of ["99", "60001", "-5", "2.5", "1e3", "ten", ""])
     assert.throws(() => parsePageWrites(bad), /from 100 to 60000/u, bad);
+});
+
+test("--early-visits takes first visits of a calque prepared again for each, and leaves the run unjudged", () => {
+  const options = parseBenchArguments([
+    "--candidate",
+    "candidate.ts",
+    "--early-visits",
+    "6",
+  ]);
+  assert.equal(options.earlyVisits, 6);
+  assert.ok(
+    unjudgedReasons(options).includes(
+      "6 early visits, each on a preparation of its own",
+    ),
+  );
+  assert.equal(parseBenchArguments([]).earlyVisits, undefined);
+  for (const other of [
+    ["--realtime-only"],
+    ["--returning"],
+    ["--tail", "1000"],
+    ["--schema-change", "config-add"],
+  ])
+    assert.throws(
+      () => parseBenchArguments([...other, "--early-visits", "2"]),
+      /--early-visits takes first visits of its own/u,
+      other.join(" "),
+    );
+  assert.equal(parseEarlyVisits("1"), 1);
+  assert.equal(parseEarlyVisits("30"), 30);
+  for (const bad of ["0", "31", "-5", "2.5", "1e1", "ten", ""])
+    assert.throws(() => parseEarlyVisits(bad), /from 1 to 30/u, bad);
 });
 
 test("the page's writes go on the frame clock, and each one not canonical is a problem", async () => {

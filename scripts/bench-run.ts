@@ -4,6 +4,7 @@ import { dirname, join, relative } from "node:path";
 import { brotliSummary, plannedArtifact } from "./bench-brotli.ts";
 import { BURST_VISITS_COLD, Bursts } from "./bench-burst.ts";
 import {
+  type CalqueServer,
   destroyState,
   holdFailure,
   holdText,
@@ -146,6 +147,199 @@ function serviceOf(
     : null;
 }
 
+type Hold = Awaited<ReturnType<typeof holdUntilLogged>>;
+
+/** What one preparation of the run's calque on empty storage left. */
+interface CalquePreparation {
+  readonly server: CalqueServer;
+  /** Readiness, or null where calque never became ready. */
+  readonly ms: number | null;
+  readonly set: CompleteSet | null;
+  readonly hold: Hold | null;
+  /** The complete set, or readiness without a candidate; null where neither came. */
+  readonly done: number | null;
+}
+
+/**
+ * Starts the run's calque on empty storage, waits until it is ready, and
+ * writes the record `name` and its log line. A candidate's preparation holds
+ * and reads its complete set, as each other candidate's reader does.
+ */
+async function prepareCalque(
+  run: Run,
+  name: string,
+  label: string,
+  n: number,
+  counted: ReadonlyMap<string, number>,
+  holdFor: string,
+): Promise<CalquePreparation> {
+  const logPath = join(run.directory, "logs", `${name}.log`);
+  destroyState(
+    run.calque,
+    run.stateDirectory,
+    run.serviceEnvironment,
+    run.calqueContainer,
+  );
+  mkdirSync(dirname(run.stateDirectory), { recursive: true });
+  const before = readEnvironment(run.postgres);
+  const started = hrtimeMs();
+  const server = startCalque(
+    run.calque,
+    run.stateDirectory,
+    run.calquePort,
+    run.calqueMetricsPort,
+    run.pageOrigin,
+    run.calquePublicBaseUrl,
+    run.serviceEnvironment,
+    logPath,
+    [...devArguments(run.options), ...schemaDevArguments(run)],
+    run.calqueContainer,
+  );
+  run.server = server;
+  run.servers.add(server.handle);
+  const ready = await waitForReady(server, started);
+  const ms = "ms" in ready ? ready.ms : null;
+  let hold: Hold | null = null;
+  let set: CompleteSet | null = null;
+  if (run.candidate !== null) {
+    if (ms === null)
+      set = await unreadySet(
+        run,
+        run.candidate,
+        started,
+        "failure" in ready ? ready.failure : "not ready",
+      );
+    else {
+      hold = await holdUntilLogged(server.log, server.handle.exited, holdFor);
+      const failure = holdFailure(run.options, hold);
+      set =
+        failure === null
+          ? await readCalqueSet(
+              run,
+              run.candidate,
+              server,
+              counted,
+              started,
+              ms,
+            )
+          : await unreadySet(run, run.candidate, started, failure);
+      set = { ...set, readyMs: ms };
+    }
+  }
+  const after = readEnvironment(run.postgres);
+  run.readings.push(before, after);
+  const done = set === null ? ms : set.completeSetMs;
+  writeRecord(run, name, {
+    kind: "prepare",
+    n,
+    verdict: done === null ? "DNC" : "PASS",
+    failure: set?.failure ?? ("failure" in ready ? ready.failure : null),
+    server_preparation_ms: ms,
+    ...(set === null
+      ? {}
+      : {
+          arm: run.candidate?.candidate.arm ?? null,
+          ready_ms: set.readyMs,
+          complete_set_ms: set.completeSetMs,
+          rows: set.rows,
+          hold,
+          containers: set.containers,
+          images: set.images,
+          storage: set.storage,
+        }),
+    log: relative(run.directory, logPath),
+    environment: { before, after },
+  });
+  log(
+    `${label}: ${done === null ? `DNC (${set?.failure ?? ("failure" in ready ? ready.failure : "")})` : `${(ms ?? 0).toFixed(0)} ms${set === null ? "" : `, complete set in ${done.toFixed(0)} ms`}`}`,
+  );
+  return { server, ms, set, hold, done };
+}
+
+async function stopServer(run: Run, server: CalqueServer): Promise<void> {
+  await stopChild(server.handle);
+  run.servers.delete(server.handle);
+  run.server = null;
+}
+
+/** Holds until `server` logs `holdFor`, and throws where the run cannot go on. */
+async function holdServer(
+  run: Run,
+  server: CalqueServer,
+  holdFor: string,
+): Promise<Hold> {
+  log(`holding until calque logs "${holdFor}"`);
+  const hold = await holdUntilLogged(server.log, server.handle.exited, holdFor);
+  log(
+    `held ${hold.heldMs.toFixed(0)} ms: ${hold.logged ? "logged" : "not logged"}`,
+  );
+  const failure = holdFailure(run.options, hold);
+  if (failure !== null) throw new Error(failure);
+  return hold;
+}
+
+/** Points the run's pages at `server` and reads what it plans for them. */
+async function connect(run: Run, server: CalqueServer): Promise<void> {
+  const settings = parsePrivateClientEnvironment(
+    readClientEnv(server, run.stateDirectory),
+  );
+  if (settings.endpoint !== server.endpoint)
+    throw new Error(
+      "client.env names another endpoint than the running calque dev",
+    );
+  run.connection = {
+    // client.env names calque's loopback address; the page reaches it
+    // through the edge when there is one.
+    endpoint: `${server.publicEndpoint}/`,
+    bearerToken: settings.bearerToken,
+  };
+  // Outside the `try`: an answer that is no plan ends the run.
+  const plan = await requestPlan(run.connection, `${server.endpoint}/`);
+  try {
+    run.calqueArtifact = plannedArtifact(plan);
+    log(
+      `calque plans its ${run.calqueArtifact.encoding} object of ${String(run.calqueArtifact.encodedBytes)} bytes`,
+    );
+  } catch (error) {
+    log(
+      `the run's own plan names no single compressed artifact: ${String(error)}`,
+    );
+  }
+}
+
+/**
+ * `--early-visits`: each a preparation of the run's calque on empty storage,
+ * held as the run's own preparations are, then at once one cold visit,
+ * `early-<n>`, while any encode calque starts after the hold still runs. The
+ * last one's calque serves the rest of the run.
+ */
+async function earlyVisits(
+  run: Run,
+  counted: ReadonlyMap<string, number>,
+  holdFor: string,
+): Promise<ColdResult[]> {
+  const visits: ColdResult[] = [];
+  for (let n = 0; n < (run.options.earlyVisits ?? 0); n += 1) {
+    if (run.server) await stopServer(run, run.server);
+    const prepared = await prepareCalque(
+      run,
+      `prepare-early-${String(n)}`,
+      `early preparation ${String(n)}`,
+      n,
+      counted,
+      holdFor,
+    );
+    if (prepared.done === null)
+      throw new Error(`early preparation ${String(n)} did not complete`);
+    if (prepared.hold === null) await holdServer(run, prepared.server, holdFor);
+    await connect(run, prepared.server);
+    const sample = await coldSample(run, "early", n);
+    settleCold(run, sample, null);
+    visits.push(sample);
+  }
+  return visits;
+}
+
 /**
  * The 100k rows from `--dataset`, the sentinels and the load table, refused
  * unless v1's checks at the cut (`benchValidationChecks`) pass. A content-v1
@@ -222,12 +416,16 @@ async function measure(run: Run) {
   // M1 for a candidate: each preparation's readiness and complete set.
   const completeSets: CompleteSet[] = [];
   const service = serviceOf(run);
-  let hold: Awaited<ReturnType<typeof holdUntilLogged>> | null = null;
+  if (service !== null && run.options.earlyVisits !== undefined)
+    throw new Error(
+      "--early-visits prepares calque again for each visit, so it takes no other sync server's candidate",
+    );
+  let hold: Hold | null = null;
   const holdFor = holdText(run.options);
   for (let n = 0; n < run.plan.preparations; n += 1) {
     const last = n === run.plan.preparations - 1;
-    const logPath = join(run.directory, "logs", `prepare-${String(n)}.log`);
     if (service !== null) {
+      const logPath = join(run.directory, "logs", `prepare-${String(n)}.log`);
       const before = readEnvironment(run.postgres);
       const set = await prepareService(run, service, counted, n);
       const after = readEnvironment(run.postgres);
@@ -259,93 +457,19 @@ async function measure(run: Run) {
         throw new Error("the last preparation did not complete");
       continue;
     }
-    destroyState(
-      run.calque,
-      run.stateDirectory,
-      run.serviceEnvironment,
-      run.calqueContainer,
-    );
-    mkdirSync(dirname(run.stateDirectory), { recursive: true });
-    const before = readEnvironment(run.postgres);
-    const started = hrtimeMs();
-    const server = startCalque(
-      run.calque,
-      run.stateDirectory,
-      run.calquePort,
-      run.calqueMetricsPort,
-      run.pageOrigin,
-      run.calquePublicBaseUrl,
-      run.serviceEnvironment,
-      logPath,
-      [...devArguments(run.options), ...schemaDevArguments(run)],
-      run.calqueContainer,
-    );
-    run.server = server;
-    run.servers.add(server.handle);
-    const ready = await waitForReady(server, started);
-    const ms = "ms" in ready ? ready.ms : null;
-    // A candidate's preparation holds and reads its complete set, as each
-    // other candidate's reader does.
-    let set: CompleteSet | null = null;
-    if (run.candidate !== null) {
-      if (ms === null)
-        set = await unreadySet(
-          run,
-          run.candidate,
-          started,
-          "failure" in ready ? ready.failure : "not ready",
-        );
-      else {
-        hold = await holdUntilLogged(server.log, server.handle.exited, holdFor);
-        const failure = holdFailure(run.options, hold);
-        set =
-          failure === null
-            ? await readCalqueSet(
-                run,
-                run.candidate,
-                server,
-                counted,
-                started,
-                ms,
-              )
-            : await unreadySet(run, run.candidate, started, failure);
-        set = { ...set, readyMs: ms };
-      }
-      completeSets.push(set);
-    }
-    const after = readEnvironment(run.postgres);
-    run.readings.push(before, after);
-    preparations.push(ms);
-    const done = set === null ? ms : set.completeSetMs;
-    writeRecord(run, `prepare-${String(n)}`, {
-      kind: "prepare",
+    const prepared = await prepareCalque(
+      run,
+      `prepare-${String(n)}`,
+      `preparation ${String(n)}`,
       n,
-      verdict: done === null ? "DNC" : "PASS",
-      failure: set?.failure ?? ("failure" in ready ? ready.failure : null),
-      server_preparation_ms: ms,
-      ...(set === null
-        ? {}
-        : {
-            arm: run.candidate?.candidate.arm ?? null,
-            ready_ms: set.readyMs,
-            complete_set_ms: set.completeSetMs,
-            rows: set.rows,
-            hold,
-            containers: set.containers,
-            images: set.images,
-            storage: set.storage,
-          }),
-      log: relative(run.directory, logPath),
-      environment: { before, after },
-    });
-    log(
-      `preparation ${String(n)}: ${done === null ? `DNC (${set?.failure ?? ("failure" in ready ? ready.failure : "")})` : `${(ms ?? 0).toFixed(0)} ms${set === null ? "" : `, complete set in ${done.toFixed(0)} ms`}`}`,
+      counted,
+      holdFor,
     );
-    if (!last || done === null) {
-      await stopChild(server.handle);
-      run.servers.delete(server.handle);
-      run.server = null;
-    }
+    if (prepared.hold !== null) hold = prepared.hold;
+    if (prepared.set !== null) completeSets.push(prepared.set);
+    preparations.push(prepared.ms);
+    const done = prepared.done;
+    if (!last || done === null) await stopServer(run, prepared.server);
     if (last && done === null)
       throw new Error("the last preparation did not complete");
   }
@@ -354,15 +478,7 @@ async function measure(run: Run) {
   let tail: TailRecord | null = null;
   if (run.server !== null) {
     const server = run.server;
-    if (hold === null) {
-      log(`holding until calque logs "${holdFor}"`);
-      hold = await holdUntilLogged(server.log, server.handle.exited, holdFor);
-      log(
-        `held ${hold.heldMs.toFixed(0)} ms: ${hold.logged ? "logged" : "not logged"}`,
-      );
-      const failure = holdFailure(run.options, hold);
-      if (failure !== null) throw new Error(failure);
-    }
+    hold ??= await holdServer(run, server, holdFor);
     // The artifacts every cold sample fetches, before teardown destroys them.
     if (run.options.diagnostic && server.container === null)
       cpSync(
@@ -370,31 +486,7 @@ async function measure(run: Run) {
         join(run.directory, "objects"),
         { recursive: true },
       );
-    const settings = parsePrivateClientEnvironment(
-      readClientEnv(server, run.stateDirectory),
-    );
-    if (settings.endpoint !== server.endpoint)
-      throw new Error(
-        "client.env names another endpoint than the running calque dev",
-      );
-    run.connection = {
-      // client.env names calque's loopback address; the page reaches it
-      // through the edge when there is one.
-      endpoint: `${server.publicEndpoint}/`,
-      bearerToken: settings.bearerToken,
-    };
-    // Outside the `try`: an answer that is no plan ends the run.
-    const plan = await requestPlan(run.connection, `${server.endpoint}/`);
-    try {
-      run.calqueArtifact = plannedArtifact(plan);
-      log(
-        `calque plans its ${run.calqueArtifact.encoding} object of ${String(run.calqueArtifact.encodedBytes)} bytes`,
-      );
-    } catch (error) {
-      log(
-        `the run's own plan names no single compressed artifact: ${String(error)}`,
-      );
-    }
+    await connect(run, server);
   }
 
   let recut: RecutRecord | null = null;
@@ -442,6 +534,7 @@ async function measure(run: Run) {
   }
   log("reference pass");
   await referencePass(run);
+  const early = await earlyVisits(run, counted, holdFor);
 
   const warmups: ColdResult[] = [];
   const traced: ColdResult[] = [];
@@ -573,6 +666,7 @@ async function measure(run: Run) {
       .join("; ") || null;
 
   const incorrect =
+    early.some((sample) => sample.verdict === "INCORRECT") ||
     cold.some((sample) => sample.verdict === "INCORRECT") ||
     cold.some((sample) => sample.query?.verdict === "INCORRECT") ||
     cold.some((sample) => sample.group?.verdict === "INCORRECT") ||
@@ -671,6 +765,9 @@ async function measure(run: Run) {
         ? {}
         : { group: cold.map((sample) => sample.group?.verdict ?? "DNC") }),
       traced: traced.map((sample) => sample.verdict),
+      ...(run.options.earlyVisits === undefined
+        ? {}
+        : { early: early.map((sample) => sample.verdict) }),
       probes: realtime.probes.map((sample) => sample.verdict),
       schema: schema.map((sample) => sample.verdict),
       underLoad: realtime.underLoad.map((sample) => sample.verdict),
@@ -683,6 +780,9 @@ async function measure(run: Run) {
         : { schema: schemaRetaken }),
     },
     artifactRetries: {
+      ...(run.options.earlyVisits === undefined
+        ? {}
+        : { early: withRetryMarks(early) }),
       warmup: withRetryMarks(warmups),
       cold: withRetryMarks(taken.samples),
       traced: withRetryMarks(traced),

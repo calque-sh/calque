@@ -1,17 +1,16 @@
-//! The background re-encode of a published artifact's zstd object.
+//! The background re-encodes of a published artifact.
 //!
 //! A publication encodes its zstd object at level 12, which keeps preparation
-//! short. Once the artifact is published, one thread encodes the same decoded
-//! object again at level 19 and publishes a second artifact for the same cut,
-//! whose manifest differs from the first only in its id and its zstd
-//! representation. Bootstrap's cost order then hands every later plan the
-//! smaller object. A plan made before keeps its grant on the level-12 object,
-//! and the level-12 artifact is retired once no plan pins it.
-//!
-//! The same thread then publishes a third artifact, which adds one
-//! large-window brotli stream to the level-19 manifest: of the packer's body
-//! where [`packs`] says to pack and the packer shortens it, and of the decoded
-//! object otherwise. Both older artifacts are retired once no plan pins them.
+//! short. Once the artifact is published, one thread publishes a second
+//! artifact for the same cut, which adds one large-window brotli stream to the
+//! published manifest: of the packer's body where [`packs`] says to pack and
+//! the packer shortens it, and of the decoded object otherwise. Bootstrap's
+//! cost order then hands every later plan that smaller object, so it is
+//! encoded first. The same thread then encodes the decoded object again at
+//! level 19, for a client that takes no brotli, and publishes a third artifact
+//! whose manifest differs from the second only in its id and its zstd
+//! representation. A plan made before keeps its grant on the object it was
+//! given, and both older artifacts are retired once no plan pins them.
 
 use std::{
     fs::File,
@@ -80,14 +79,13 @@ pub(crate) struct Reencoder {
     pub(crate) brotli: BrotliSchedule,
 }
 
-/// Whether a re-cut's brotli encodes start once its level-19 ones end, or are
-/// left for later because the next re-cut would cancel them first.
-/// Maintenance projects that each pass, from what the last of them took.
+/// Whether a re-cut's brotli encodes start now, or are left for later
+/// because the next re-cut would cancel them first. Maintenance projects that
+/// each pass, from what the last of them took.
 pub(crate) struct BrotliSchedule {
     fits: AtomicBool,
     /// How long a re-cut's brotli encodes last took, from the first's start
-    /// to the end of the re-encode; after a cancel, at least as long as they
-    /// had run.
+    /// to the last's end; after a cancel, at least as long as they had run.
     estimate: StdMutex<Option<Duration>>,
     /// The cut whose brotli encodes were left for later.
     deferred: StdMutex<Option<OpaqueCursor>>,
@@ -129,6 +127,8 @@ impl BrotliSchedule {
 pub(crate) struct BrotliGate<'a> {
     schedule: &'a BrotliSchedule,
     starts: OnceLock<Option<Instant>>,
+    /// When the last brotli encode to end ended, and whether one runs.
+    last: StdMutex<(Option<Instant>, bool)>,
 }
 
 impl<'a> BrotliGate<'a> {
@@ -136,13 +136,15 @@ impl<'a> BrotliGate<'a> {
         Self {
             schedule,
             starts: OnceLock::new(),
+            last: StdMutex::default(),
         }
     }
 
     /// Whether the brotli encodes of `cut` start now. The first call decides,
     /// and a cut left for later is recorded for maintenance to start again.
     fn admits(&self, cut: &OpaqueCursor) -> bool {
-        self.starts
+        let admitted = self
+            .starts
             .get_or_init(|| {
                 if self.schedule.fits.load(Ordering::Acquire) {
                     Some(Instant::now())
@@ -155,16 +157,30 @@ impl<'a> BrotliGate<'a> {
                     None
                 }
             })
-            .is_some()
+            .is_some();
+        if admitted {
+            self.last.lock().unwrap_or_else(PoisonError::into_inner).1 = true;
+        }
+        admitted
+    }
+
+    /// Marks the end of one brotli encode, whatever its outcome.
+    fn brotli_ended(&self) {
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = (Some(Instant::now()), false);
     }
 
     /// Records how long the brotli encodes took, once the re-encode ends: in
     /// full when they published, and as a floor when they were cancelled.
+    /// The span ends with the last brotli encode, so the level-19 encodes
+    /// that follow it do not count, unless one was still running.
     pub(crate) fn ended(&self, published: bool, cancelled: bool) {
         let Some(Some(started)) = self.starts.get() else {
             return;
         };
-        let took = started.elapsed();
+        let took = match *self.last.lock().unwrap_or_else(PoisonError::into_inner) {
+            (Some(last), false) => last.saturating_duration_since(*started),
+            _ => started.elapsed(),
+        };
         let mut estimate = self
             .schedule
             .estimate
@@ -366,8 +382,9 @@ impl Staged {
     }
 }
 
-/// Re-encodes the artifact published for `request.query` at
-/// [`REENCODED_ZSTD_LEVEL`] and publishes the result if `admit` holds when the
+/// Re-encodes the zstd object of the artifact published for `request.query`
+/// at [`REENCODED_ZSTD_LEVEL`], in the artifact that carries a brotli object
+/// where one is published, and publishes the result if `admit` holds when the
 /// catalog asks.
 async fn zstd_stage(
     request: ReencodeRequest<'_>,
@@ -396,9 +413,14 @@ async fn zstd_stage(
     }
     // A signed manifest cannot be rewritten without its key, and local
     // publications are unsigned.
-    let Some(source) = replaced
-        .iter()
-        .find(|manifest| manifest.manifest().signature.is_none())
+    let unsigned = || {
+        replaced
+            .iter()
+            .filter(|manifest| manifest.manifest().signature.is_none())
+    };
+    let Some(source) = unsigned()
+        .find(|manifest| carries_brotli(manifest))
+        .or_else(|| unsigned().next())
     else {
         return Ok(Staged::nothing(ReencodeOutcome::NothingToReencode));
     };
@@ -437,10 +459,14 @@ async fn zstd_stage(
         "{}.zstd-{REENCODED_ZSTD_LEVEL}",
         manifest.artifact_id.as_str()
     ))?;
-    for representation in &mut manifest.representations {
-        if representation.encoding == RepresentationEncoding::Zstd {
-            *representation = encoded.manifest().clone();
-        }
+    let dropped = with_level_19(&mut manifest.representations, encoded.manifest());
+    if dropped {
+        tracing::info!(
+            target: "calque::preparation",
+            artifact = %manifest.artifact_id,
+            encoded_bytes = encoded.manifest().encoded_bytes,
+            "the brotli object is no smaller than the level-19 one, which replaces it"
+        );
     }
     let manifest = ValidatedArtifactManifest::parse(&serde_json::to_vec(&manifest)?)?;
     if cancellation.is_cancelled() {
@@ -491,24 +517,61 @@ async fn zstd_stage(
 }
 
 /// The published artifact a brotli representation is added to: the level-19
-/// one, unless it is signed, which only its key could rewrite.
+/// one where a deferred brotli encode follows it, and otherwise the one the
+/// publication made. A signed one only its key could rewrite.
 fn brotli_source(published: &[ValidatedArtifactManifest]) -> Option<&ValidatedArtifactManifest> {
-    published.iter().find(|manifest| {
-        manifest.manifest().signature.is_none()
-            && zstd_level(manifest) == Some(REENCODED_ZSTD_LEVEL)
-    })
+    let unsigned = || {
+        published
+            .iter()
+            .filter(|manifest| manifest.manifest().signature.is_none())
+    };
+    unsigned()
+        .find(|manifest| zstd_level(manifest) == Some(REENCODED_ZSTD_LEVEL))
+        .or_else(|| unsigned().next())
 }
 
-/// An artifact is packed where its level-19 object is at least a tenth of its
-/// decoded bytes. Below that the transfer is over before the client has
+fn is_brotli(representation: &ArtifactRepresentation) -> bool {
+    matches!(
+        representation.encoding,
+        RepresentationEncoding::BrotliLargeWindow | RepresentationEncoding::PackedBrotliLargeWindow
+    )
+}
+
+fn carries_brotli(manifest: &ValidatedArtifactManifest) -> bool {
+    manifest.manifest().representations.iter().any(is_brotli)
+}
+
+/// Puts `level_19` in place of the zstd object among `representations`, and
+/// drops a brotli object that is no smaller than it, which it returns
+/// whether it did. Bootstrap hands a client that names brotli the brotli
+/// object before any zstd one, so a brotli object is only ever published
+/// beside a larger zstd object.
+fn with_level_19(
+    representations: &mut Vec<ArtifactRepresentation>,
+    level_19: &ArtifactRepresentation,
+) -> bool {
+    let before = representations.len();
+    representations.retain(|representation| {
+        !is_brotli(representation) || representation.encoded_bytes < level_19.encoded_bytes
+    });
+    for representation in representations.iter_mut() {
+        if representation.encoding == RepresentationEncoding::Zstd {
+            *representation = level_19.clone();
+        }
+    }
+    representations.len() != before
+}
+
+/// An artifact is packed where its published zstd object is at least a tenth
+/// of its decoded bytes. Below that the transfer is over before the client has
 /// unpacked, and the plain brotli object is published.
-fn packs(level_19_bytes: u64, decoded_bytes: u64) -> bool {
-    level_19_bytes.saturating_mul(10) >= decoded_bytes
+fn packs(zstd_bytes: u64, decoded_bytes: u64) -> bool {
+    zstd_bytes.saturating_mul(10) >= decoded_bytes
 }
 
 /// Publishes a further artifact that carries one large-window brotli object
-/// beside the level-19 artifact's representations, admitted as the re-encode
-/// is. A pack or an encode that fails publishes nothing.
+/// beside the published artifact's representations, admitted as the
+/// re-encode is. A pack or an encode that fails publishes nothing.
 async fn brotli_stage(
     request: ReencodeRequest<'_>,
     admit: &impl Fn() -> bool,
@@ -527,19 +590,7 @@ async fn brotli_stage(
     let mut catalog = SqliteArtifactCatalog::open(catalog_path)?;
     let (encoded_already, replaced): (Vec<_>, Vec<_>) = published_at(&catalog, query, cut)?
         .into_iter()
-        .partition(|manifest| {
-            manifest
-                .manifest()
-                .representations
-                .iter()
-                .any(|representation| {
-                    matches!(
-                        representation.encoding,
-                        RepresentationEncoding::BrotliLargeWindow
-                            | RepresentationEncoding::PackedBrotliLargeWindow
-                    )
-                })
-        });
+        .partition(carries_brotli);
     if !encoded_already.is_empty() {
         return Ok(Staged {
             outcome: ReencodeOutcome::AlreadyPublished,
@@ -575,18 +626,18 @@ async fn brotli_stage(
         tracing::info!(
             target: "calque::preparation",
             artifact = %source.manifest().artifact_id,
-            level_19_bytes = zstd.encoded_bytes,
+            zstd_bytes = zstd.encoded_bytes,
             decoded_bytes = decoded.bytes,
-            "the level-19 object is under a tenth of the artifact, which is encoded unpacked"
+            "the zstd object is under a tenth of the artifact, which is encoded unpacked"
         );
         None
     };
     let pack_ms = started.elapsed().as_millis();
     on_stage(ReencodeStage::BrotliEncoding);
     let started = Instant::now();
-    // One byte under the level-19 object: an encode that is not smaller fails,
-    // so bootstrap's choice of this representation, for a client that names
-    // it, stays the fewest-bytes choice.
+    // One byte under the zstd object it is published beside: an encode that
+    // is not smaller fails, as a client that names brotli would be given it
+    // over the smaller zstd one. The level-19 encode applies the same rule.
     let limit = zstd.encoded_bytes.saturating_sub(1);
     let (encoded, chunks) = match &packed {
         Some(packed) => encode_packed_brotli_large_window_controlled(
@@ -692,10 +743,12 @@ async fn brotli_stage(
 /// What one run of the background encodes did.
 #[derive(Debug)]
 pub(crate) struct ReencodeOutcomes {
-    pub(crate) zstd: ReencodeOutcome,
-    /// `None` when no level-19 artifact is published to add brotli to. An
-    /// error here leaves the level-19 artifact served.
-    pub(crate) brotli: Option<Result<ReencodeOutcome, ReencodeError>>,
+    /// An error here leaves the brotli artifact served where one was
+    /// published, and what it replaced is still retired.
+    pub(crate) zstd: Result<ReencodeOutcome, ReencodeError>,
+    /// An error here leaves the level-19 re-encode to run from the published
+    /// artifact.
+    pub(crate) brotli: Result<ReencodeOutcome, ReencodeError>,
 }
 
 /// [`reencode_leaving_replaced`], then the retirement of what it replaced.
@@ -711,9 +764,9 @@ pub(crate) async fn reencode_and_publish_brotli(
     Ok(outcomes)
 }
 
-/// Re-encodes the artifact published for `request.query` at
-/// [`REENCODED_ZSTD_LEVEL`], then publishes its brotli artifact, packed or
-/// plain, each only if `admit` holds when the catalog asks, which it does while
+/// Publishes the brotli artifact, packed or plain, of the artifact published
+/// for `request.query`, then re-encodes it at [`REENCODED_ZSTD_LEVEL`], each
+/// only if `admit` holds when the catalog asks, which it does while
 /// `request.fence` is held shared. A fence holds that lock exclusively while
 /// it retires a generation, so an `admit` that answers whether the generation
 /// is still served never lets either artifact into a retired one. It returns
@@ -739,44 +792,47 @@ async fn encode_stages(
     admit: impl Fn() -> bool,
     mut on_stage: impl FnMut(ReencodeStage),
 ) -> Result<(ReencodeOutcomes, Vec<ValidatedArtifactManifest>), ReencodeError> {
-    let zstd = zstd_stage(request, &admit, &mut on_stage).await?;
-    let mut replaced = zstd.replaced;
-    let level_19_is_published = matches!(
-        zstd.outcome,
-        ReencodeOutcome::Published { .. } | ReencodeOutcome::AlreadyPublished
-    );
-    let brotli =
-        if level_19_is_published && request.brotli.is_some_and(|gate| !gate.admits(request.cut)) {
-            Some(Ok(ReencodeOutcome::Deferred))
-        } else if level_19_is_published {
-            match brotli_stage(request, &admit, &mut on_stage).await {
-                Err(ReencodeError::Cancelled) => return Err(ReencodeError::Cancelled),
-                Err(error) => Some(Err(error)),
-                Ok(staged) => {
-                    for manifest in staged.replaced {
-                        let known = replaced.iter().any(|known| {
-                            known.manifest().artifact_id == manifest.manifest().artifact_id
-                        });
-                        if !known {
-                            replaced.push(manifest);
-                        }
-                    }
-                    Some(Ok(staged.outcome))
-                }
+    let mut replaced = Vec::new();
+    let brotli = if request.brotli.is_some_and(|gate| !gate.admits(request.cut)) {
+        Ok(ReencodeOutcome::Deferred)
+    } else {
+        let staged = brotli_stage(request, &admit, &mut on_stage).await;
+        if let Some(gate) = request.brotli {
+            gate.brotli_ended();
+        }
+        match staged {
+            Err(ReencodeError::Cancelled) => return Err(ReencodeError::Cancelled),
+            Err(error) => Err(error),
+            Ok(staged) => {
+                replaced = staged.replaced;
+                Ok(staged.outcome)
             }
-        } else {
-            None
-        };
-    Ok((
-        ReencodeOutcomes {
-            zstd: zstd.outcome,
-            brotli,
-        },
-        replaced,
-    ))
+        }
+    };
+    // A generation that refused one artifact refuses the next.
+    let zstd = if matches!(brotli, Ok(ReencodeOutcome::Refused)) {
+        Ok(ReencodeOutcome::Refused)
+    } else {
+        match zstd_stage(request, &admit, &mut on_stage).await {
+            Err(ReencodeError::Cancelled) => return Err(ReencodeError::Cancelled),
+            Err(error) => Err(error),
+            Ok(staged) => {
+                for manifest in staged.replaced {
+                    let known = replaced.iter().any(|known| {
+                        known.manifest().artifact_id == manifest.manifest().artifact_id
+                    });
+                    if !known {
+                        replaced.push(manifest);
+                    }
+                }
+                Ok(staged.outcome)
+            }
+        }
+    };
+    Ok((ReencodeOutcomes { zstd, brotli }, replaced))
 }
 
-/// The level-19 re-encode alone, without the brotli artifact that follows it.
+/// The level-19 re-encode alone, without the brotli artifact.
 #[cfg(test)]
 pub(crate) async fn reencode_published(
     request: ReencodeRequest<'_>,
@@ -1044,7 +1100,7 @@ pub(crate) mod tests {
         fn brotli_id(&self) -> ArtifactId {
             ArtifactId::new(format!(
                 "{}.brotli-{BROTLI_QUALITY}",
-                self.reencoded_id().as_str()
+                self.published.manifest().artifact_id.as_str()
             ))
             .unwrap()
         }
@@ -1052,9 +1108,15 @@ pub(crate) mod tests {
         pub(crate) fn packed_id(&self) -> ArtifactId {
             ArtifactId::new(format!(
                 "{}.packed-brotli-{BROTLI_QUALITY}",
-                self.reencoded_id().as_str()
+                self.published.manifest().artifact_id.as_str()
             ))
             .unwrap()
+        }
+
+        /// The artifact both encodes leave served, from the brotli artifact
+        /// `brotli`.
+        pub(crate) fn level_19_of(brotli: &ArtifactId) -> ArtifactId {
+            ArtifactId::new(format!("{}.zstd-{REENCODED_ZSTD_LEVEL}", brotli.as_str())).unwrap()
         }
     }
 
@@ -1603,20 +1665,24 @@ pub(crate) mod tests {
     struct Encoded {
         fixture: Fixture,
         stages: Vec<ReencodeStage>,
+        /// The brotli artifact, retired once the level-19 one replaced it.
+        brotli: ValidatedArtifactManifest,
         /// The one artifact still published.
         served: ValidatedArtifactManifest,
-        /// The representation it adds to the level-19 artifact's, and that
-        /// object's bytes.
+        /// The representation the brotli artifact adds to the published
+        /// one's, and that object's bytes.
         added: ArtifactRepresentation,
         object: Vec<u8>,
-        level_19_bytes: u64,
+        /// The published artifact's zstd object's.
+        zstd_bytes: u64,
     }
 
     /// Runs both encodes over one artifact of `data` and checks what every
-    /// brotli artifact has in common: it is the only one left published, its
-    /// manifest is the level-19 one under another id with one representation
-    /// more, that object is smaller than the level-19 one and is in the store,
-    /// and a second run finds nothing to do.
+    /// brotli artifact has in common: its manifest is the published one under
+    /// another id with one representation more, that object is smaller than
+    /// the published zstd one and is in the store, the level-19 artifact is
+    /// the brotli one with its zstd object re-encoded and is the only one left
+    /// published, and a second run finds nothing to do.
     async fn encode_both(data: Data) -> Encoded {
         let fixture = published_of(data).await;
         let catalog_path = fixture.directory.path().join("catalog.sqlite3");
@@ -1630,47 +1696,66 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
+        let Ok(ReencodeOutcome::Published {
+            artifact: brotli_id,
+        }) = &outcomes.brotli
+        else {
+            panic!("{:?}", outcomes.brotli);
+        };
+        let served_id = Fixture::level_19_of(brotli_id);
         assert_eq!(
-            outcomes.zstd,
+            outcomes.zstd.unwrap(),
             ReencodeOutcome::Published {
-                artifact: fixture.reencoded_id()
+                artifact: served_id.clone()
             }
         );
 
         let catalog = fixture.catalog();
         let [served] = <[_; 1]>::try_from(catalog.published(&fixture.query).unwrap()).unwrap();
-        assert!(matches!(
-            &outcomes.brotli,
-            Some(Ok(ReencodeOutcome::Published { artifact }))
-                if *artifact == served.manifest().artifact_id
-        ));
+        assert_eq!(served.manifest().artifact_id, served_id);
         for retired in [
             fixture.published.manifest().artifact_id.clone(),
-            fixture.reencoded_id(),
+            brotli_id.clone(),
         ] {
             assert_eq!(
                 catalog.state(&retired).unwrap(),
                 Some(artifact_catalog::ArtifactState::Retired)
             );
         }
-        // The level-19 manifest with another id and one more representation.
-        let level_19 = catalog.manifest(&fixture.reencoded_id()).unwrap().unwrap();
-        let mut joined = serde_json::to_value(served.manifest()).unwrap();
+        let without_id = |manifest: &ValidatedArtifactManifest| {
+            let mut value = serde_json::to_value(manifest.manifest()).unwrap();
+            value.as_object_mut().unwrap().remove("artifactId");
+            value
+        };
+        // The published manifest with another id and one more representation.
+        let brotli = catalog.manifest(brotli_id).unwrap().unwrap();
+        let mut joined = without_id(&brotli);
         joined["representations"]
             .as_array_mut()
             .unwrap()
             .pop()
             .unwrap();
-        let mut expected = serde_json::to_value(level_19.manifest()).unwrap();
-        joined.as_object_mut().unwrap().remove("artifactId");
-        expected.as_object_mut().unwrap().remove("artifactId");
-        assert_eq!(joined, expected);
+        assert_eq!(joined, without_id(&fixture.published));
+        // The brotli manifest with its zstd object re-encoded at level 19.
+        let mut level_19 = brotli.manifest().clone();
+        let level_19_zstd = representation(&served, RepresentationEncoding::Zstd)
+            .unwrap()
+            .clone();
+        for entry in &mut level_19.representations {
+            if entry.encoding == RepresentationEncoding::Zstd {
+                *entry = level_19_zstd.clone();
+            }
+        }
+        let level_19 =
+            ValidatedArtifactManifest::parse(&serde_json::to_vec(&level_19).unwrap()).unwrap();
+        assert_eq!(without_id(&served), without_id(&level_19));
+        assert_eq!(zstd_level(&served), Some(REENCODED_ZSTD_LEVEL));
 
-        let added = served.manifest().representations.last().unwrap().clone();
-        let level_19_bytes = representation(&served, RepresentationEncoding::Zstd)
+        let added = brotli.manifest().representations.last().unwrap().clone();
+        let zstd_bytes = representation(&fixture.published, RepresentationEncoding::Zstd)
             .unwrap()
             .encoded_bytes;
-        assert!(added.encoded_bytes < level_19_bytes);
+        assert!(added.encoded_bytes < zstd_bytes);
         let object = object_bytes(&fixture.store, &added.object_id).await;
         assert_eq!(object.len() as u64, added.encoded_bytes);
         assert_eq!(
@@ -1694,54 +1779,50 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(again.zstd, ReencodeOutcome::AlreadyPublished);
+        assert_eq!(again.zstd.unwrap(), ReencodeOutcome::AlreadyPublished);
         assert!(matches!(
             again.brotli,
-            Some(Ok(ReencodeOutcome::AlreadyPublished))
+            Ok(ReencodeOutcome::AlreadyPublished)
         ));
-        assert_eq!(
-            published_ids(&fixture),
-            [served.manifest().artifact_id.clone()]
-        );
+        assert_eq!(published_ids(&fixture), [served_id]);
         Encoded {
             fixture,
             stages,
+            brotli,
             served,
             added,
             object,
-            level_19_bytes,
+            zstd_bytes,
         }
     }
 
-    /// An ordinary artifact's third artifact carries the packer's body as one
+    /// An ordinary artifact's brotli artifact carries the packer's body as one
     /// brotli stream, and that body restores the artifact.
     #[tokio::test]
-    async fn the_packed_artifact_joins_the_level_19_one_and_replaces_both() {
+    async fn the_packed_artifact_joins_the_published_one_and_level_19_replaces_both() {
         let Encoded {
             fixture,
             stages,
+            brotli,
             served,
             added,
             object,
-            level_19_bytes,
+            zstd_bytes,
         } = encode_both(Data::Ordinary).await;
         assert_eq!(fixture.decoded.len(), 99_518);
-        assert!(
-            level_19_bytes * 10 >= 99_518,
-            "the rule packs this artifact"
-        );
+        assert!(zstd_bytes * 10 >= 99_518, "the rule packs this artifact");
         assert_eq!(
             stages,
             [
-                ReencodeStage::Encoding,
-                ReencodeStage::Admitting,
                 ReencodeStage::Packing,
                 ReencodeStage::BrotliEncoding,
                 ReencodeStage::BrotliAdmitting,
+                ReencodeStage::Encoding,
+                ReencodeStage::Admitting,
                 ReencodeStage::Retiring,
             ]
         );
-        assert_eq!(served.manifest().artifact_id, fixture.packed_id());
+        assert_eq!(brotli.manifest().artifact_id, fixture.packed_id());
         assert_eq!(fixture.catalog().state(&fixture.brotli_id()).unwrap(), None);
         assert_eq!(
             added.encoding,
@@ -1775,21 +1856,22 @@ pub(crate) mod tests {
         served.verify_decoded_bytes(&restored).unwrap();
     }
 
-    /// An artifact whose level-19 object is under a tenth of it is not packed,
-    /// though the packer would shorten it, and its third artifact carries the
+    /// An artifact whose zstd object is under a tenth of it is not packed,
+    /// though the packer would shorten it, and its brotli artifact carries the
     /// plain brotli object.
     #[tokio::test]
     async fn an_artifact_that_compresses_under_a_tenth_is_published_unpacked() {
         let Encoded {
             fixture,
             stages,
+            brotli,
             served,
             added,
             object,
-            level_19_bytes,
+            zstd_bytes,
         } = encode_both(Data::Compressible).await;
         assert!(
-            level_19_bytes * 10 < fixture.decoded.len() as u64,
+            zstd_bytes * 10 < fixture.decoded.len() as u64,
             "the rule leaves this artifact unpacked"
         );
         assert!(
@@ -1799,14 +1881,14 @@ pub(crate) mod tests {
         assert_eq!(
             stages,
             [
-                ReencodeStage::Encoding,
-                ReencodeStage::Admitting,
                 ReencodeStage::BrotliEncoding,
                 ReencodeStage::BrotliAdmitting,
+                ReencodeStage::Encoding,
+                ReencodeStage::Admitting,
                 ReencodeStage::Retiring,
             ]
         );
-        assert_eq!(served.manifest().artifact_id, fixture.brotli_id());
+        assert_eq!(brotli.manifest().artifact_id, fixture.brotli_id());
         assert_eq!(fixture.catalog().state(&fixture.packed_id()).unwrap(), None);
         assert_eq!(added.encoding, RepresentationEncoding::BrotliLargeWindow);
         assert_eq!(
@@ -1833,13 +1915,14 @@ pub(crate) mod tests {
         let Encoded {
             fixture,
             stages,
-            served,
+            brotli,
+            served: _,
             added,
             object,
-            level_19_bytes,
+            zstd_bytes,
         } = encode_both(Data::Untransformed).await;
         assert!(
-            level_19_bytes * 10 >= fixture.decoded.len() as u64,
+            zstd_bytes * 10 >= fixture.decoded.len() as u64,
             "the rule packs this artifact"
         );
         assert!(
@@ -1849,15 +1932,15 @@ pub(crate) mod tests {
         assert_eq!(
             stages,
             [
-                ReencodeStage::Encoding,
-                ReencodeStage::Admitting,
                 ReencodeStage::Packing,
                 ReencodeStage::BrotliEncoding,
                 ReencodeStage::BrotliAdmitting,
+                ReencodeStage::Encoding,
+                ReencodeStage::Admitting,
                 ReencodeStage::Retiring,
             ]
         );
-        assert_eq!(served.manifest().artifact_id, fixture.brotli_id());
+        assert_eq!(brotli.manifest().artifact_id, fixture.brotli_id());
         assert_eq!(fixture.catalog().state(&fixture.packed_id()).unwrap(), None);
         assert_eq!(added.encoding, RepresentationEncoding::BrotliLargeWindow);
         assert_eq!(added.packed, None);
@@ -1867,8 +1950,8 @@ pub(crate) mod tests {
     /// The rule packs from a tenth up, and a product past `u64` still
     /// compares as one.
     #[test]
-    fn an_artifact_is_packed_where_its_level_19_object_is_a_tenth_of_it_or_more() {
-        for (level_19_bytes, decoded_bytes, packed) in [
+    fn an_artifact_is_packed_where_its_zstd_object_is_a_tenth_of_it_or_more() {
+        for (zstd_bytes, decoded_bytes, packed) in [
             (10, 100, true),
             (9, 100, false),
             (99, 990, true),
@@ -1882,16 +1965,114 @@ pub(crate) mod tests {
             (u64::MAX / 10 + 1, u64::MAX, true),
         ] {
             assert_eq!(
-                packs(level_19_bytes, decoded_bytes),
+                packs(zstd_bytes, decoded_bytes),
                 packed,
-                "{level_19_bytes} of {decoded_bytes}"
+                "{zstd_bytes} of {decoded_bytes}"
             );
         }
     }
 
+    /// The level-19 manifest keeps a brotli object only where it is smaller
+    /// than the level-19 zstd one, which takes the level-12 one's place.
+    #[tokio::test]
+    async fn the_level_19_artifact_drops_a_brotli_object_no_smaller_than_its_own() {
+        let fixture = published().await;
+        let zstd = representation(&fixture.published, RepresentationEncoding::Zstd)
+            .unwrap()
+            .clone();
+        for encoding in [
+            RepresentationEncoding::BrotliLargeWindow,
+            RepresentationEncoding::PackedBrotliLargeWindow,
+        ] {
+            let mut brotli = zstd.clone();
+            brotli.encoding = encoding;
+            brotli.encoded_bytes = 1_000;
+            for (level_19_bytes, kept) in [(1_001, true), (1_000, false), (999, false)] {
+                let mut representations = fixture.published.manifest().representations.clone();
+                representations.push(brotli.clone());
+                let mut level_19 = zstd.clone();
+                level_19.encoded_bytes = level_19_bytes;
+                assert_eq!(
+                    with_level_19(&mut representations, &level_19),
+                    !kept,
+                    "{level_19_bytes}"
+                );
+                assert_eq!(
+                    representations
+                        .iter()
+                        .any(|entry| entry.encoding == encoding),
+                    kept,
+                    "{level_19_bytes}"
+                );
+                let zstd_entries: Vec<_> = representations
+                    .iter()
+                    .filter(|entry| entry.encoding == RepresentationEncoding::Zstd)
+                    .collect();
+                assert_eq!(zstd_entries, [&level_19]);
+            }
+        }
+    }
+
+    /// A level-19 encode that fails after the brotli artifact is published
+    /// leaves that artifact served and still retires the level-12 one it
+    /// replaced.
+    #[tokio::test]
+    async fn a_failed_level_19_encode_still_retires_what_the_brotli_artifact_replaced() {
+        let fixture = published().await;
+        let catalog_path = fixture.directory.path().join("catalog.sqlite3");
+        let fence = RwLock::new(());
+        let cancellation = CancellationToken::new();
+        let objects = fixture.directory.path().join("objects");
+        let outcomes = reencode_and_publish_brotli(
+            fixture.request(&catalog_path, &fence, &cancellation),
+            || true,
+            |stage| {
+                // Once the brotli artifact is published, the decoded object
+                // the level-19 manifest names goes, so its publication fails.
+                if stage == ReencodeStage::Admitting {
+                    assert_eq!(remove_files_holding(&objects, &fixture.decoded), 1);
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(outcomes.zstd.is_err(), "{:?}", outcomes.zstd);
+        assert_eq!(
+            outcomes.brotli.unwrap(),
+            ReencodeOutcome::Published {
+                artifact: fixture.packed_id()
+            }
+        );
+        assert_eq!(published_ids(&fixture), [fixture.packed_id()]);
+        assert_eq!(
+            fixture
+                .catalog()
+                .state(&fixture.published.manifest().artifact_id)
+                .unwrap(),
+            Some(artifact_catalog::ArtifactState::Retired)
+        );
+    }
+
+    /// Removes every file under `directory` whose bytes are `bytes`, and
+    /// returns how many it removed.
+    fn remove_files_holding(directory: &Path, bytes: &[u8]) -> usize {
+        let mut removed = 0;
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                removed += remove_files_holding(&path, bytes);
+            } else if std::fs::read(&path).unwrap() == bytes {
+                std::fs::remove_file(&path).unwrap();
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     /// The packed artifact is admitted under the same rule as the level-19 and
     /// plain brotli ones: asked under the fence lock held shared, and only into
-    /// the generation still served.
+    /// the generation still served. The level-19 encode that would follow it
+    /// does not start.
     #[tokio::test]
     async fn a_fence_during_the_brotli_encode_keeps_it_out_of_the_retired_generation() {
         let fixture = published().await;
@@ -1900,6 +2081,7 @@ pub(crate) mod tests {
         let cancellation = CancellationToken::new();
         let served = AtomicU64::new(1);
         let asked_under_fence = Cell::new(None);
+        let mut stages = Vec::new();
         let outcomes = reencode_and_publish_brotli(
             fixture.request(&catalog_path, &fence, &cancellation),
             || {
@@ -1907,9 +2089,8 @@ pub(crate) mod tests {
                 served.load(Ordering::SeqCst) == 1
             },
             |stage| {
+                stages.push(stage);
                 if stage == ReencodeStage::BrotliAdmitting {
-                    // What the level-19 admission recorded does not count.
-                    asked_under_fence.set(None);
                     let _fence = fence.try_write().expect("nothing else holds the fence");
                     served.store(2, Ordering::SeqCst);
                 }
@@ -1917,21 +2098,27 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(outcomes.zstd.unwrap(), ReencodeOutcome::Refused);
+        assert!(matches!(outcomes.brotli, Ok(ReencodeOutcome::Refused)));
         assert_eq!(
-            outcomes.zstd,
-            ReencodeOutcome::Published {
-                artifact: fixture.reencoded_id()
-            }
+            stages,
+            [
+                ReencodeStage::Packing,
+                ReencodeStage::BrotliEncoding,
+                ReencodeStage::BrotliAdmitting,
+                ReencodeStage::Retiring,
+            ]
         );
-        assert!(matches!(
-            outcomes.brotli,
-            Some(Ok(ReencodeOutcome::Refused))
-        ));
         assert_eq!(asked_under_fence.get(), Some(true));
-        assert_eq!(published_ids(&fixture), [fixture.reencoded_id()]);
+        let level_12 = fixture.published.manifest().artifact_id.clone();
+        assert_eq!(published_ids(&fixture), std::slice::from_ref(&level_12));
         let mut catalog = fixture.catalog();
         // The refused build is abandoned, and its registration removed.
-        for id in [fixture.packed_id(), fixture.brotli_id()] {
+        for id in [
+            fixture.packed_id(),
+            fixture.brotli_id(),
+            fixture.reencoded_id(),
+        ] {
             assert_eq!(catalog.state(&id).unwrap(), None, "{id}");
         }
         let now = now_ms().unwrap();
@@ -1943,10 +2130,10 @@ pub(crate) mod tests {
                 now,
             )
             .is_err());
-        // The abandoned build's cleanup leaves the objects the level-19
+        // The abandoned build's cleanup leaves the objects the published
         // artifact still names.
-        let level_19 = catalog.manifest(&fixture.reencoded_id()).unwrap().unwrap();
-        for representation in &level_19.manifest().representations {
+        let level_12 = catalog.manifest(&level_12).unwrap().unwrap();
+        for representation in &level_12.manifest().representations {
             assert!(fixture
                 .store
                 .head(&representation.object_id)
@@ -1956,20 +2143,21 @@ pub(crate) mod tests {
         }
     }
 
-    /// What a cancelled brotli stage leaves: the level-12 and level-19
-    /// artifacts published, neither brotli artifact registered, and no work
+    /// What a cancelled brotli stage leaves: the level-12 artifact published,
+    /// neither brotli artifact nor a level-19 one registered, and no work
     /// directory.
     fn assert_no_brotli_artifact(fixture: &Fixture) {
         let catalog = fixture.catalog();
-        for id in [fixture.packed_id(), fixture.brotli_id()] {
+        for id in [
+            fixture.packed_id(),
+            fixture.brotli_id(),
+            fixture.reencoded_id(),
+        ] {
             assert_eq!(catalog.state(&id).unwrap(), None, "{id}");
         }
         assert_eq!(
             published_ids(fixture),
-            [
-                fixture.published.manifest().artifact_id.clone(),
-                fixture.reencoded_id()
-            ]
+            [fixture.published.manifest().artifact_id.clone()]
         );
         assert_eq!(brotli_work_directories(fixture), 0);
     }
@@ -2005,14 +2193,7 @@ pub(crate) mod tests {
             matches!(result, Err(ReencodeError::Cancelled)),
             "{result:?}"
         );
-        assert_eq!(
-            stages,
-            [
-                ReencodeStage::Encoding,
-                ReencodeStage::Admitting,
-                ReencodeStage::Packing,
-            ]
-        );
+        assert_eq!(stages, [ReencodeStage::Packing]);
         assert_no_brotli_artifact(&fixture);
     }
 
@@ -2062,19 +2243,14 @@ pub(crate) mod tests {
         // The pack finished, and its body went with the work directory.
         assert_eq!(
             stages,
-            [
-                ReencodeStage::Encoding,
-                ReencodeStage::Admitting,
-                ReencodeStage::Packing,
-                ReencodeStage::BrotliEncoding,
-            ]
+            [ReencodeStage::Packing, ReencodeStage::BrotliEncoding]
         );
         assert_no_brotli_artifact(&fixture);
     }
 
     /// A re-cut's re-encode whose brotli encode would not end before the next
     /// re-cut publishes level 19 and leaves the brotli one for later; once it
-    /// would, the next run publishes it.
+    /// would, the next run adds it to the level-19 artifact.
     #[tokio::test]
     async fn a_brotli_encode_left_for_later_is_published_by_the_next_run() {
         let fixture = published().await;
@@ -2096,15 +2272,12 @@ pub(crate) mod tests {
         .await
         .unwrap();
         assert_eq!(
-            outcomes.zstd,
+            outcomes.zstd.unwrap(),
             ReencodeOutcome::Published {
                 artifact: fixture.reencoded_id()
             }
         );
-        assert!(matches!(
-            outcomes.brotli,
-            Some(Ok(ReencodeOutcome::Deferred))
-        ));
+        assert!(matches!(outcomes.brotli, Ok(ReencodeOutcome::Deferred)));
         assert_eq!(published_ids(&fixture), [fixture.reencoded_id()]);
         assert_eq!(brotli_work_directories(&fixture), 0);
         gate.ended(false, false);
@@ -2124,13 +2297,19 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(outcomes.zstd, ReencodeOutcome::AlreadyPublished);
+        assert_eq!(outcomes.zstd.unwrap(), ReencodeOutcome::AlreadyPublished);
+        let packed = ArtifactId::new(format!(
+            "{}.packed-brotli-{BROTLI_QUALITY}",
+            fixture.reencoded_id().as_str()
+        ))
+        .unwrap();
         assert_eq!(
-            outcomes.brotli.unwrap().unwrap(),
+            outcomes.brotli.unwrap(),
             ReencodeOutcome::Published {
-                artifact: fixture.packed_id()
+                artifact: packed.clone()
             }
         );
+        assert_eq!(published_ids(&fixture), [packed]);
         gate.ended(true, false);
         assert!(schedule.estimate().is_some());
         assert!(!schedule.take_deferred(cut));
@@ -2164,8 +2343,49 @@ pub(crate) mod tests {
         assert!(!schedule.take_deferred(&cut));
     }
 
+    /// A re-cut's brotli estimate ends with its brotli publication: the
+    /// level-19 encode that follows it does not count.
+    #[tokio::test]
+    async fn a_brotli_estimate_leaves_out_the_level_19_encode_after_it() {
+        const LEVEL_19_HELD: Duration = Duration::from_millis(300);
+        let fixture = published().await;
+        let catalog_path = fixture.directory.path().join("catalog.sqlite3");
+        let fence = RwLock::new(());
+        let cancellation = CancellationToken::new();
+        let schedule = BrotliSchedule::default();
+        let gate = BrotliGate::new(&schedule);
+        let started = Instant::now();
+        let outcomes = reencode_and_publish_brotli(
+            ReencodeRequest {
+                brotli: Some(&gate),
+                ..fixture.request(&catalog_path, &fence, &cancellation)
+            },
+            || true,
+            |stage| {
+                if stage == ReencodeStage::Encoding {
+                    std::thread::sleep(LEVEL_19_HELD);
+                }
+            },
+        )
+        .await
+        .unwrap();
+        gate.ended(true, false);
+        let took = started.elapsed();
+        assert!(matches!(
+            outcomes.brotli,
+            Ok(ReencodeOutcome::Published { .. })
+        ));
+        assert!(matches!(
+            outcomes.zstd,
+            Ok(ReencodeOutcome::Published { .. })
+        ));
+        let estimate = schedule.estimate().unwrap();
+        assert!(estimate + LEVEL_19_HELD <= took, "{estimate:?} of {took:?}");
+    }
+
     /// A plan made before the swap pins the level-12 artifact for as long as
-    /// the plan lives. The brotli artifact does not wait for it.
+    /// the plan lives. The brotli artifact, published first, does not wait for
+    /// it.
     #[tokio::test]
     async fn a_pin_on_the_level_12_artifact_does_not_hold_back_the_brotli_one() {
         let fixture = published().await;
@@ -2215,8 +2435,10 @@ pub(crate) mod tests {
         assert!(matches!(outcome, Err(ReencodeError::Cancelled)));
     }
 
+    /// Brotli is added to the published artifact, or to the level-19 one where
+    /// that came first, and never to a signed one.
     #[tokio::test]
-    async fn brotli_is_added_only_to_an_unsigned_level_19_artifact() {
+    async fn brotli_is_added_to_an_unsigned_artifact_the_level_19_one_first() {
         let fixture = published().await;
         let catalog_path = fixture.directory.path().join("catalog.sqlite3");
         let fence = RwLock::new(());
@@ -2230,7 +2452,11 @@ pub(crate) mod tests {
         .unwrap();
         let catalog = fixture.catalog();
         let level_19 = catalog.manifest(&fixture.reencoded_id()).unwrap().unwrap();
-        assert!(brotli_source(std::slice::from_ref(&fixture.published)).is_none());
+        assert_eq!(
+            brotli_source(std::slice::from_ref(&fixture.published))
+                .map(|manifest| manifest.manifest().artifact_id.clone()),
+            Some(fixture.published.manifest().artifact_id.clone())
+        );
         // A signed manifest is not re-encoded: its key is not here.
         let mut signed = serde_json::to_value(level_19.manifest()).unwrap();
         signed["signature"] = serde_json::json!({

@@ -1,0 +1,15 @@
+{
+  "artifact": "packed-artifact/every-kind/artifact.bin",
+  "bodyBytes": 66865,
+  "decodedBytes": 72714,
+  "decodedSha256": "61cca5e2940d13d63c71c4cc29a25f83501e5f55549e5cdb69febb29683e594a",
+  "encodedBytes": 17968,
+  "encodedSha256": "41c7c91b0929994d4c467ec55c82ae3995e046da0e3444af4dd150ebecab740a",
+  "partWindowBits": 16,
+  "parts": [
+    0,
+    29274,
+    52972
+  ],
+  "windowBits": 17
+}

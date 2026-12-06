@@ -7,7 +7,7 @@
     "./bootstrap-render",
     "./vite"
   ],
-  "reachableDeclarationGraphSha256": "f4e810188225612540251cfc65c2d0292e0be13da923daf3152e87a9962d7d33",
+  "reachableDeclarationGraphSha256": "4a2a67d5d1311815f99ad9e8538416e88549130167bc7b4cca393cfc2c4b7db6",
   "rootValues": [
     "MutationSubmissionError",
     "SyncError",
@@ -212,6 +212,7 @@
   "liveQueryResourceMembers": [
     "getServerSnapshot",
     "getSnapshot",
+    "keep",
     "promise",
     "subscribe"
   ],
@@ -219,6 +220,7 @@
   "liveQueryResourceReadonlyFunctionMembers": [
     "getServerSnapshot",
     "getSnapshot",
+    "keep",
     "subscribe"
   ],
   "syncPublicationMembers": [

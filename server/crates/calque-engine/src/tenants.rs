@@ -2360,8 +2360,8 @@ impl Tenants {
                 target: "calque::tenants",
                 tenant = %value,
                 subsets = copied.len(),
-                zstd = ?outcomes.as_ref().map(|outcomes| &outcomes.zstd),
-                brotli = ?outcomes.as_ref().and_then(|outcomes| outcomes.brotli.as_ref()).map(|outcome| outcome.as_ref().map_err(ToString::to_string)),
+                zstd = ?outcomes.as_ref().map(|outcomes| outcomes.zstd.as_ref().map_err(ToString::to_string)),
+                brotli = ?outcomes.as_ref().map(|outcomes| outcomes.brotli.as_ref().map_err(ToString::to_string)),
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "tenant background stages finished"
             );
