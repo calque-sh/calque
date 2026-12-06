@@ -39,11 +39,11 @@ const DATA_FILE = /^[0-9a-f-]{36}\.chunks$/u;
 const CHUNKS_DUE_MS = 10_000;
 
 /**
- * The artifact a stored copy holds, as the plan names it. A copy is read
- * only for a plan whose artifact equals it in every field.
+ * The artifact a stored copy holds, as the plan names its decoded bytes. A
+ * copy is read only for a plan whose artifact equals it in every field,
+ * whatever id a re-encode published it under.
  */
 export interface StoredArtifact {
-  readonly artifactId: string;
   /** The decoded artifact's SHA-256, lowercase hex. */
   readonly decodedSha256: string;
   readonly decodedBytes: number;
@@ -341,7 +341,6 @@ export function recordOf(
     version: RECORD_VERSION,
     keyId,
     dataFile,
-    artifactId: artifact.artifactId,
     decodedSha256: artifact.decodedSha256,
     decodedBytes: artifact.decodedBytes,
     chunkBytes: artifact.chunkBytes,
@@ -353,22 +352,14 @@ function parseRecord(value: unknown): StoredRecord | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const record = value as Record<string, unknown>;
   const digests = record["chunkSha256"];
-  const {
-    version,
-    keyId,
-    dataFile,
-    artifactId,
-    decodedSha256,
-    decodedBytes,
-    chunkBytes,
-  } = record;
+  const { version, keyId, dataFile, decodedSha256, decodedBytes, chunkBytes } =
+    record;
   if (
     version !== RECORD_VERSION ||
     typeof keyId !== "string" ||
     !KEY_ID.test(keyId) ||
     typeof dataFile !== "string" ||
     !DATA_FILE.test(dataFile) ||
-    typeof artifactId !== "string" ||
     typeof decodedSha256 !== "string" ||
     !SHA256.test(decodedSha256) ||
     !Number.isSafeInteger(decodedBytes) ||
@@ -387,7 +378,6 @@ function parseRecord(value: unknown): StoredRecord | undefined {
     version,
     keyId,
     dataFile,
-    artifactId,
     decodedSha256,
     decodedBytes: decodedBytes as number,
     chunkBytes: chunkBytes as number,
@@ -397,7 +387,6 @@ function parseRecord(value: unknown): StoredRecord | undefined {
 
 function sameArtifact(left: StoredArtifact, right: StoredArtifact): boolean {
   return (
-    left.artifactId === right.artifactId &&
     left.decodedSha256 === right.decodedSha256 &&
     left.decodedBytes === right.decodedBytes &&
     left.chunkBytes === right.chunkBytes &&

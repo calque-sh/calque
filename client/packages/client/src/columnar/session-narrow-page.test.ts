@@ -12,6 +12,7 @@ import {
   patternBytes,
   plan,
   settled,
+  storedArtifactOf,
 } from "./session.fixture.js";
 
 function keyedPlan(): Record<string, unknown> {
@@ -86,16 +87,9 @@ describe("a page whose bindings read fewer tables than the server serves", () =>
 
   it("reads the copy a wider page kept, downloading no artifact byte", async () => {
     const store = new FakeRowStore();
-    const artifact = (keyedPlan().artifacts as Record<string, unknown>[])[0];
     store.stored = {
       keyId: STORED_ROWS_KEY,
-      artifact: {
-        artifactId: String(artifact?.artifactId),
-        decodedSha256: String(artifact?.decodedSha256),
-        decodedBytes: ARTIFACT_BYTES,
-        chunkBytes: 4 * 1024 * 1024,
-        chunkSha256: [],
-      },
+      artifact: storedArtifactOf(keyedPlan()),
       chunks: [patternBytes(ARTIFACT_BYTES).slice().buffer],
     };
     const made = makeClient(

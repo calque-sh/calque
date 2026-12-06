@@ -10,6 +10,7 @@ import {
   patternBytes,
   plan,
   settled,
+  storedArtifactOf,
   until,
 } from "./session.fixture.js";
 
@@ -50,16 +51,9 @@ function hintsSent(fetcher: { mock: { calls: unknown[][] } }): unknown[] {
 /** The store as a load that kept the plan's artifact left it. */
 function storeHolding(bytes: Uint8Array): FakeRowStore {
   const store = new FakeRowStore();
-  const artifact = (keyedPlan().artifacts as Record<string, unknown>[])[0];
   store.stored = {
     keyId: STORED_ROWS_KEY,
-    artifact: {
-      artifactId: String(artifact?.artifactId),
-      decodedSha256: String(artifact?.decodedSha256),
-      decodedBytes: ARTIFACT_BYTES,
-      chunkBytes: 4 * 1024 * 1024,
-      chunkSha256: [],
-    },
+    artifact: storedArtifactOf(keyedPlan()),
     chunks: [bytes.slice().buffer],
   };
   return store;
@@ -128,6 +122,39 @@ describe("the rows a page keeps between visits", () => {
       { id: 1n, level: "error" },
     ]);
     await made.client.close();
+  });
+
+  it("are read by the next load after a re-encode published their cut under a new id", async () => {
+    const store = new FakeRowStore();
+    const first = makeClient(
+      keyedPlan(),
+      undefined,
+      undefined,
+      undefined,
+      {},
+      store,
+    );
+    expect(await settled(first.client)).toEqual({ state: "ready" });
+    await until(() => store.stored !== undefined, "the stored copy");
+    await first.client.close();
+    const reencoded = keyedPlan();
+    const [artifact] = reencoded.artifacts as Record<string, unknown>[];
+    reencoded.artifacts = [{ ...artifact, artifactId: "artifact-1.zstd-19" }];
+
+    const next = makeClient(
+      reencoded,
+      undefined,
+      undefined,
+      undefined,
+      {},
+      store,
+    );
+    expect(await settled(next.client)).toEqual({ state: "ready" });
+
+    expect(artifactRequests(next.fetcher)).toBe(0);
+    expect(store.writers).toHaveLength(1);
+    expect(store.erasures).toBe(0);
+    await next.client.close();
   });
 
   it("are neither read nor kept without a key in the plan or with storeRows off", async () => {

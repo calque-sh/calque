@@ -1486,6 +1486,38 @@ export function renderTwoCollections(
 /** A plan's `storedRowsKey`: 32 bytes in unpadded base64url. */
 export const STORED_ROWS_KEY = "c3RvcmVkLXJvd3Mta2V5LWZpeHR1cmUtMzItYnl0ZXM";
 
+/** The artifact a load of `built`'s first artifact stores and reads. */
+export function storedArtifactOf(
+  built: Record<string, unknown>,
+): StoredArtifact {
+  const artifact = (built["artifacts"] as Record<string, unknown>[])[0] as {
+    readonly decodedSha256: string;
+    readonly decodedBytes: number;
+    readonly runtime: {
+      readonly chunks: { readonly bytes: number; readonly sha256: string[] };
+    };
+  };
+  return {
+    decodedSha256: artifact.decodedSha256,
+    decodedBytes: artifact.decodedBytes,
+    chunkBytes: artifact.runtime.chunks.bytes,
+    chunkSha256: artifact.runtime.chunks.sha256,
+  };
+}
+
+/** Whether two stored artifacts are equal in every field, as the store asks. */
+function sameFields(left: StoredArtifact, right: StoredArtifact): boolean {
+  const fields = Object.entries(left);
+  return (
+    fields.length === Object.keys(right).length &&
+    fields.every(
+      ([name, value]) =>
+        JSON.stringify(value) ===
+        JSON.stringify((right as unknown as Record<string, unknown>)[name]),
+    )
+  );
+}
+
 /** A load's writer as `FakeRowStore` hands it out. */
 export class FakeRowWriter implements RowWriter {
   readonly port: MessagePort;
@@ -1598,7 +1630,7 @@ export class FakeRowStore implements RowStore {
     if (
       !stored ||
       stored.keyId !== key.keyId ||
-      stored.artifact.artifactId !== artifact.artifactId
+      !sameFields(stored.artifact, artifact)
     )
       return Promise.resolve(undefined);
     this.held += 1;

@@ -68,7 +68,6 @@ function chunksOf(body: Uint8Array): Uint8Array<ArrayBuffer>[] {
 
 async function artifactOf(
   body: Uint8Array<ArrayBuffer>,
-  artifactId = "artifact-a",
 ): Promise<StoredArtifact> {
   const chunkSha256 = await Promise.all(
     chunksOf(body).map(
@@ -77,7 +76,6 @@ async function artifactOf(
     ),
   );
   return {
-    artifactId,
     decodedSha256: hex(await crypto.subtle.digest("SHA-256", body)),
     decodedBytes: body.byteLength,
     chunkBytes: CHUNK_BYTES,
@@ -281,9 +279,6 @@ describe("the stored copy", () => {
 
     expect(await openStoredCopy(await newKey(), artifact)).toBeUndefined();
     expect(
-      await openStoredCopy(key, { ...artifact, artifactId: "artifact-b" }),
-    ).toBeUndefined();
-    expect(
       await openStoredCopy(key, {
         ...artifact,
         chunkSha256: [
@@ -295,6 +290,31 @@ describe("the stored copy", () => {
     expect(
       await openStoredCopy(key, await artifactOf(BODY.slice(0, 9))),
     ).toBeUndefined();
+    expect(await readBody(key, artifact)).toEqual(BODY);
+  });
+
+  it("is read from a record that 0.6.0 wrote with the artifact's id", async () => {
+    const key = await newKey();
+    const artifact = await artifactOf(BODY);
+    await storeBody(key, artifact, BODY);
+    const root = await navigator.storage.getDirectory();
+    const directory = await root.getDirectoryHandle(STORED_ROWS_DIRECTORY);
+    const handle = await directory.getFileHandle(STORED_ROWS_RECORD);
+    const { version, keyId, dataFile, ...stored } = JSON.parse(
+      await (await handle.getFile()).text(),
+    ) as Record<string, unknown>;
+    const writable = await handle.createWritable();
+    await writable.write(
+      JSON.stringify({
+        version,
+        keyId,
+        dataFile,
+        artifactId: "artifact-a",
+        ...stored,
+      }),
+    );
+    await writable.close();
+
     expect(await readBody(key, artifact)).toEqual(BODY);
   });
 
@@ -394,7 +414,7 @@ describe("the stored copy", () => {
     await storeBody(key, first, BODY);
     const firstData = await recordedDataFile();
     const body = Uint8Array.from(BODY, (byte) => byte * 2);
-    const second = await artifactOf(body, "artifact-b");
+    const second = await artifactOf(body);
     await storeBody(key, second, body);
 
     expect(await openStoredCopy(key, first)).toBeUndefined();

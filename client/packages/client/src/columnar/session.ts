@@ -2083,7 +2083,6 @@ export class ColumnarSession {
     )
       return {};
     const stored: StoredArtifact = {
-      artifactId: artifact.artifactId,
       decodedSha256: artifact.decodedSha256,
       decodedBytes: artifact.decodedBytes,
       chunkBytes: chunks.bytes,
