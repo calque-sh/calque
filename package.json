@@ -18,6 +18,7 @@
     "demo:e2e:resnapshot": "node --import ./scripts/register.mjs scripts/demo-resnapshot-e2e.ts",
     "demo:smoke": "node --import ./scripts/register.mjs scripts/demo-smoke.ts",
     "bench": "exec node --import ./scripts/register.mjs scripts/bench.ts",
+    "bench:ab": "node --import ./scripts/register.mjs scripts/bench-ab.ts",
     "bench:profile": "node --import ./scripts/register.mjs scripts/bench-profile.ts",
     "bench:fetch-browser": "node --import ./scripts/register.mjs scripts/bench-fetch-browser.ts",
     "incidents": "exec node --import ./scripts/register.mjs scripts/incidents.ts",

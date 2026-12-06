@@ -66,6 +66,7 @@ import {
   readShown,
   reportedError,
   resourceTotals,
+  visitOracle,
 } from "./bench-page.ts";
 import { runSql } from "./bench-postgres.ts";
 import { PROFILE_TRACE_CATEGORIES } from "./bench-profile.ts";
@@ -175,7 +176,7 @@ export async function referencePass(
       grid: hashes.grid,
     });
     const oracle = await pageOracle(
-      oraclePage(session.page),
+      oraclePage(session.page, run.options.oracle),
       run.tables,
       source.reference,
     );
@@ -709,7 +710,10 @@ async function measuredSample(
     const oracle =
       stopped === null
         ? await pageOracle(
-            oraclePage(session.page),
+            oraclePage(
+              session.page,
+              visitOracle(kind === "cold", run.options.oracle),
+            ),
             run.tables,
             source.reference,
           )

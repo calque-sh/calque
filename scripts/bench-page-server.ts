@@ -37,6 +37,8 @@ interface PageControl {
   readonly backendEndpoint: string | null;
   /** The page server's `immutableAssets`: a run of returning visits. */
   readonly immutableAssets: boolean;
+  /** `--plant-delay`: how long the server holds each rendered page. */
+  readonly plantDelayMs?: number;
   /**
    * For a service candidate's page: the value its connection element
    * carries, and the module and run whose `handle` answers what names no
@@ -162,6 +164,7 @@ export async function servePageCommand(
         backendEndpoint,
         immutableAssets,
         candidate,
+        plantDelayMs,
       } = JSON.parse(readFileSync(control, "utf8")) as PageControl;
       if (candidate) {
         const loaded =
@@ -201,11 +204,13 @@ export async function servePageCommand(
         return { connection, head: null, immutableAssets };
       return {
         connection,
-        head: (acceptEncoding, cookie) =>
-          renderBootstrap(
+        head: async (acceptEncoding, cookie) => {
+          if (plantDelayMs !== undefined) await delay(plantDelayMs);
+          return renderBootstrap(
             { ...connection, ...parameters, endpoint: backendEndpoint },
             { acceptEncoding, cookie },
-          ),
+          );
+        },
         immutableAssets,
       };
     },

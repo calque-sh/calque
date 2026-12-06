@@ -799,7 +799,7 @@ export async function schemaSample(
     if (failure === null) {
       const state = readSourceState(run.tables, run.sourceEnvironment);
       oracle = await pageOracle(
-        oraclePage(session.page),
+        oraclePage(session.page, run.options.oracle),
         run.tables,
         state.reference,
       );

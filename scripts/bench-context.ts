@@ -162,6 +162,9 @@ export function showPage(run: Run): void {
     renderedPlan: rendersPlan(run.options),
     backendEndpoint: `${run.server.endpoint}/`,
     immutableAssets: run.options.returning,
+    ...(run.options.plantDelay === undefined
+      ? {}
+      : { plantDelayMs: run.options.plantDelay }),
   });
 }
 

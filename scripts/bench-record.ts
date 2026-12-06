@@ -72,7 +72,10 @@ export function writeRecord(
   name: string,
   record: object,
 ): void {
-  const conditioned = withConditions(run.options, record);
+  const conditioned = {
+    ...withConditions(run.options, record),
+    writtenAtMs: Date.now(),
+  };
   writeFileSync(
     join(run.directory, "samples", `${name}.json`),
     withoutHostPaths(`${JSON.stringify(conditioned, null, 2)}\n`),

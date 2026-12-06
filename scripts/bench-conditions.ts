@@ -13,6 +13,7 @@ import {
   DATASETS,
   LOAD_TRANSACTIONS_PER_SECOND,
 } from "./bench-oracle.ts";
+import type { OracleMode } from "./bench-page.ts";
 
 export interface BenchOptions {
   readonly smoke: boolean;
@@ -148,6 +149,31 @@ export interface BenchOptions {
    * place of the full run's 30, with one traced sample.
    */
   readonly judged?: number;
+  /** `--probes <n>`: the judged probes, in place of the full run's or `--judged`'s. */
+  readonly probes?: number;
+  /** `--empty-pages <n>`: the blank-page sessions, in place of the full run's 5. */
+  readonly emptyPages?: number;
+  /** `--preparations <n>`: the preparations, in place of the full run's 3. */
+  readonly preparations?: number;
+  /**
+   * `--plant-delay <ms>`: the page server holds each rendered page this long
+   * before answering, a known slowdown for checking an A/B comparison
+   * (`bench-ab.ts`).
+   */
+  readonly plantDelay?: number;
+  /**
+   * `--oracle <digest|full|check>`: how the page oracle reads a page
+   * (`OracleMode`); `full`, the alpha benchmark's row-by-row oracle, unless
+   * named. `digest` and `check` are not that oracle, and `check` reads every
+   * page twice, so a judged visit's post-load query starts later.
+   */
+  readonly oracle?: OracleMode;
+  /**
+   * `--first-set`: each preparation of a calque candidate also reads the
+   * complete set once calque is ready, from the first artifact it publishes,
+   * before it holds for its brotli publication as every run does.
+   */
+  readonly firstSet?: true;
   /**
    * `--page-writes <ms>`: the realtime page updates one issue every ms, from
    * its warm-up probes until the load stops.
@@ -210,6 +236,12 @@ export function unjudgedReasons(options: BenchOptions): string[] {
       ? ["kernel-shaped second reading"]
       : []),
     ...(options.realtimeOnly ? ["realtime only"] : []),
+    ...(options.oracle === "check"
+      ? ["each page read twice by the oracle"]
+      : []),
+    ...(options.oracle === "digest"
+      ? ["unjudged pages read by digest, not row by row"]
+      : []),
     ...(options.postgresBin === null
       ? []
       : ["PostgreSQL outside its container"]),
@@ -268,6 +300,12 @@ export function unjudgedReasons(options: BenchOptions): string[] {
     ...(options.schemaChange === undefined
       ? []
       : [`schema samples (${options.schemaChange})`]),
+    ...(options.firstSet
+      ? ["a first complete set read while calque encodes"]
+      : []),
+    ...(options.plantDelay === undefined
+      ? []
+      : [`each page held ${String(options.plantDelay)} ms`]),
   ];
 }
 
@@ -303,7 +341,7 @@ export function rendersPlan(
 }
 
 const USAGE =
-  "usage: pnpm bench [-- --smoke] [--calque <path>] [--dataset <content-v1|v1>] [--network <off|Mbit/s/latency ms|shaped:Mbit/s/RTT ms>] [--diagnostic] [--hold-until-logged <text>] [--realtime-only] [--postgres-bin <dir>] [--no-edge] [--background-clients <n>] [--background-qos utility] [--load-rate <tx/s>] [--bootstrap-probe <narrow sets>] [--cold-under-load] [--probe-split] [--burst <first visits>] [--tail <transactions>] [--recut-tail-ratio <ratio>] [--recut-min-interval <seconds>] [--recut-keep-ratio <ratio>] [--no-stored-rows] [--no-compacted-catch-up] [--returning] [--between-visits <transactions>] [--schema-change <config-add|rewrite-whole|rename-suspend>] [--candidate <module>] [--judged <n>] [--page-writes <ms>] [--early-visits <n>]";
+  "usage: pnpm bench [-- --smoke] [--calque <path>] [--dataset <content-v1|v1>] [--network <off|Mbit/s/latency ms|shaped:Mbit/s/RTT ms>] [--diagnostic] [--hold-until-logged <text>] [--realtime-only] [--postgres-bin <dir>] [--no-edge] [--background-clients <n>] [--background-qos utility] [--load-rate <tx/s>] [--bootstrap-probe <narrow sets>] [--cold-under-load] [--probe-split] [--burst <first visits>] [--tail <transactions>] [--recut-tail-ratio <ratio>] [--recut-min-interval <seconds>] [--recut-keep-ratio <ratio>] [--no-stored-rows] [--no-compacted-catch-up] [--returning] [--between-visits <transactions>] [--schema-change <config-add|rewrite-whole|rename-suspend>] [--candidate <module>] [--judged <n>] [--probes <n>] [--empty-pages <n>] [--preparations <n>] [--plant-delay <ms>] [--oracle <digest|full|check>] [--first-set] [--page-writes <ms>] [--early-visits <n>]";
 
 export function parseBenchArguments(
   arguments_: readonly string[],
@@ -336,6 +374,12 @@ export function parseBenchArguments(
   let schemaChange: SchemaChange | null = null;
   let candidate: BenchOptions["candidate"] = null;
   let judged: number | null = null;
+  let probes: number | null = null;
+  let emptyPages: number | null = null;
+  let preparations: number | null = null;
+  let plantDelay: number | null = null;
+  let oracle: OracleMode | null = null;
+  let firstSet = false;
   let pageWrites: number | null = null;
   let earlyVisits: number | null = null;
   const value = (index: number) => {
@@ -428,6 +472,25 @@ export function parseBenchArguments(
     } else if (argument === "--judged" && judged === null) {
       judged = parseJudged(value(index));
       index += 1;
+    } else if (argument === "--probes" && probes === null) {
+      probes = parseProbes(value(index));
+      index += 1;
+    } else if (argument === "--empty-pages" && emptyPages === null) {
+      emptyPages = parseEmptyPages(value(index));
+      index += 1;
+    } else if (argument === "--preparations" && preparations === null) {
+      preparations = parsePreparations(value(index));
+      index += 1;
+    } else if (argument === "--plant-delay" && plantDelay === null) {
+      plantDelay = parsePlantDelay(value(index));
+      index += 1;
+    } else if (argument === "--oracle" && oracle === null) {
+      const mode = value(index);
+      oracle = ORACLE_MODES.find((candidate) => candidate === mode) ?? null;
+      if (oracle === null) throw new Error(USAGE);
+      index += 1;
+    } else if (argument === "--first-set" && !firstSet) {
+      firstSet = true;
     } else if (argument === "--page-writes" && pageWrites === null) {
       pageWrites = parsePageWrites(value(index));
       index += 1;
@@ -496,6 +559,14 @@ export function parseBenchArguments(
     throw new Error(
       "--judged sets a full run's samples, so it takes no --smoke",
     );
+  if (probes !== null && smoke)
+    throw new Error(
+      "--probes sets a full run's probes, so it takes no --smoke",
+    );
+  if (firstSet && candidate === null)
+    throw new Error(
+      "--first-set reads a candidate's complete set, so it needs --candidate",
+    );
   // A candidate runs in the Docker VM beside the run's PostgreSQL container,
   // and is measured on what every candidate shares.
   if (candidate !== null) {
@@ -514,6 +585,17 @@ export function parseBenchArguments(
         `--candidate runs a server in a container beside the run's PostgreSQL container, so it takes no ${refused.join(", ")}`,
       );
   }
+  if (
+    plantDelay !== null &&
+    !rendersPlan({
+      network: network === undefined ? DEFAULT_NETWORK : network,
+      candidate,
+      edge,
+    })
+  )
+    throw new Error(
+      "--plant-delay holds the page server's rendering of the plan, so it needs a run whose page renders one",
+    );
   return {
     smoke,
     calque,
@@ -542,6 +624,12 @@ export function parseBenchArguments(
     ...(schemaChange === null ? {} : { schemaChange }),
     candidate,
     ...(judged === null ? {} : { judged }),
+    ...(probes === null ? {} : { probes }),
+    ...(emptyPages === null ? {} : { emptyPages }),
+    ...(preparations === null ? {} : { preparations }),
+    ...(plantDelay === null ? {} : { plantDelay }),
+    ...(oracle === null ? {} : { oracle }),
+    ...(firstSet ? { firstSet: true as const } : {}),
     ...(pageWrites === null ? {} : { pageWrites }),
     ...(earlyVisits === null ? {} : { earlyVisits }),
   };
@@ -565,6 +653,50 @@ export function parsePageWrites(text: string): number {
       "--page-writes takes a whole number of milliseconds from 100 to 60000",
     );
   return ms;
+}
+
+const ORACLE_MODES: readonly OracleMode[] = Object.freeze([
+  "digest",
+  "full",
+  "check",
+]);
+
+/** `--probes`'s value: a whole number of probes from 1 to 90. */
+export function parseProbes(text: string): number {
+  const count = /^[0-9]+$/u.test(text) ? Number(text) : Number.NaN;
+  if (!Number.isSafeInteger(count) || count < 1 || count > 90)
+    throw new Error("--probes takes a whole number of probes from 1 to 90");
+  return count;
+}
+
+/** `--preparations`'s value: a whole number of preparations from 1 to 10. */
+export function parsePreparations(text: string): number {
+  const count = /^[0-9]+$/u.test(text) ? Number(text) : Number.NaN;
+  if (!Number.isSafeInteger(count) || count < 1 || count > 10)
+    throw new Error(
+      "--preparations takes a whole number of preparations from 1 to 10",
+    );
+  return count;
+}
+
+/** `--plant-delay`'s value: a whole number of milliseconds from 1 to 10,000. */
+export function parsePlantDelay(text: string): number {
+  const ms = /^[0-9]+$/u.test(text) ? Number(text) : Number.NaN;
+  if (!Number.isSafeInteger(ms) || ms < 1 || ms > 10_000)
+    throw new Error(
+      "--plant-delay takes a whole number of milliseconds from 1 to 10000",
+    );
+  return ms;
+}
+
+/** `--empty-pages`'s value: a whole number of sessions from 0 to 30. */
+export function parseEmptyPages(text: string): number {
+  const count = /^[0-9]+$/u.test(text) ? Number(text) : Number.NaN;
+  if (!Number.isSafeInteger(count) || count > 30)
+    throw new Error(
+      "--empty-pages takes a whole number of sessions from 0 to 30",
+    );
+  return count;
 }
 
 /** `--judged`'s value: a whole number of samples from 1 to 90. */
@@ -702,14 +834,31 @@ export interface BenchPlan {
 /**
  * A full run's sample counts, or `--smoke`'s. A realtime-only run keeps the
  * probes and prepares once. `judged` (`--judged`) sets a full run's judged
- * cold samples and probes, with one traced sample.
+ * cold samples and probes, with one traced sample; `counts` (`--probes`,
+ * `--empty-pages`, `--preparations`) then sets those counts.
  */
 export function benchPlan(
   smoke: boolean,
   realtimeOnly = false,
   coldUnderLoad = false,
   judged: number | null = null,
+  counts: {
+    readonly probes?: number;
+    readonly emptyPages?: number;
+    readonly preparations?: number;
+  } = {},
 ): BenchPlan {
+  if (Object.values(counts).some((count) => count !== undefined))
+    return {
+      ...benchPlan(smoke, realtimeOnly, coldUnderLoad, judged),
+      ...(counts.probes === undefined ? {} : { probes: counts.probes }),
+      ...(counts.emptyPages === undefined
+        ? {}
+        : { emptyPages: counts.emptyPages }),
+      ...(counts.preparations === undefined
+        ? {}
+        : { preparations: counts.preparations }),
+    };
   if (judged !== null && !smoke)
     return {
       ...benchPlan(smoke, realtimeOnly, coldUnderLoad),

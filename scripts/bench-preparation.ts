@@ -15,6 +15,7 @@ import {
   type CandidateStorage,
   type CgroupSpan,
   containerSpans,
+  planRepresentations,
   readCalquePlan,
   readStorage,
   type ServiceCandidate,
@@ -41,6 +42,15 @@ export interface CompleteSet {
   readonly readyMs: number | null;
   /** From the same start to the reader holding every row of the source. */
   readonly completeSetMs: number | null;
+  /**
+   * Under `--first-set`, from the same start to the reader holding every row
+   * from the first artifact calque published, read once it was ready; null
+   * where that read failed, and the complete set where it found the final
+   * artifacts.
+   */
+  readonly firstSetMs?: number | null;
+  /** The artifacts the reader read, as `planRepresentations` names them; null where it read none. */
+  readonly representations?: readonly string[] | null;
   /** Each table's rows as the reader counted them, or null where it read none. */
   readonly rows: Readonly<Record<string, number>> | null;
   readonly failure: string | null;
@@ -178,9 +188,40 @@ export async function readCalqueSet(
   startedMs: number,
   readyMs: number,
 ): Promise<CompleteSet> {
+  const { completeSetMs, rows, failure, representations } =
+    await readCalqueRows(run, server, source, startedMs);
+  const ended = hrtimeMs();
+  return {
+    readyMs,
+    completeSetMs,
+    representations,
+    rows,
+    failure,
+    ...(await spans(run, candidate, startedMs, ended)),
+    storage: completeSetMs === null ? null : storageOf(run),
+  };
+}
+
+/**
+ * The plan calque serves now, read whole as `readCalquePlan` reads it, the
+ * artifacts it selects, and the time from `startedMs` to the reader holding
+ * every row of the source.
+ */
+export async function readCalqueRows(
+  run: Run,
+  server: CalqueServer,
+  source: ReadonlyMap<string, number>,
+  startedMs: number,
+): Promise<{
+  readonly completeSetMs: number | null;
+  readonly rows: Readonly<Record<string, number>> | null;
+  readonly failure: string | null;
+  readonly representations: readonly string[] | null;
+}> {
   let completeSetMs: number | null = null;
   let rows: Readonly<Record<string, number>> | null = null;
   let failure: string | null = null;
+  let representations: readonly string[] | null = null;
   try {
     const settings = parsePrivateClientEnvironment(
       readClientEnv(server, run.stateDirectory),
@@ -189,25 +230,33 @@ export async function readCalqueSet(
       endpoint: `${server.publicEndpoint}/`,
       bearerToken: settings.bearerToken,
     };
-    rows = await readCalquePlan(
-      await requestPlan(connection, `${server.endpoint}/`),
-      server.endpoint,
-    );
+    const plan = await requestPlan(connection, `${server.endpoint}/`);
+    representations = planRepresentations(plan);
+    rows = await readCalquePlan(plan, server.endpoint);
     const problems = readerCountProblems(rows, source);
     if (problems.length === 0) completeSetMs = hrtimeMs() - startedMs;
     else failure = `the plan's counts are wrong: ${problems.join("; ")}`;
   } catch (error) {
     failure = message(error);
   }
-  const ended = hrtimeMs();
-  return {
-    readyMs,
-    completeSetMs,
-    rows,
-    failure,
-    ...(await spans(run, candidate, startedMs, ended)),
-    storage: completeSetMs === null ? null : storageOf(run),
-  };
+  return { completeSetMs, rows, failure, representations };
+}
+
+/**
+ * Whether a `--first-set` read found the artifacts the final read did, so
+ * that it read no earlier artifact.
+ */
+export function firstIsFinal(
+  first: readonly string[] | null,
+  final: readonly string[] | null | undefined,
+): boolean {
+  return (
+    first !== null &&
+    final !== null &&
+    final !== undefined &&
+    first.length === final.length &&
+    first.every((representation, n) => representation === final[n])
+  );
 }
 
 /** A preparation that never reached readiness: its spans to the failure, and no set. */
@@ -281,6 +330,13 @@ export function preparationSummary(sets: readonly CompleteSet[]) {
   return {
     ready_ms: distribution(sets.map((set) => set.readyMs)),
     complete_set_ms: distribution(sets.map((set) => set.completeSetMs)),
+    ...(sets.some((set) => set.firstSetMs !== undefined)
+      ? {
+          first_complete_set_ms: distribution(
+            sets.map((set) => set.firstSetMs ?? null),
+          ),
+        }
+      : {}),
     cpuSeconds: Object.fromEntries(
       names.map((name) => [name, ofContainer(name, (span) => span.cpuSeconds)]),
     ),

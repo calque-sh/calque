@@ -19,15 +19,23 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { crc32, deflateSync } from "node:zlib";
 
 import { instrumentFault } from "./bench-browser.ts";
-import { holdUntilLogged } from "./bench-calque.ts";
+import {
+  BROTLI_PUBLISHED_LOG,
+  holdText,
+  holdUntilLogged,
+} from "./bench-calque.ts";
 import { NetworkLedger } from "./bench-capture.ts";
 import {
   benchPlan,
   loadTransactionsPerSecond,
   parseBenchArguments,
   parseClientCount,
+  parseEmptyPages,
   parseJudged,
   parseLoadRate,
+  parsePlantDelay,
+  parsePreparations,
+  parseProbes,
   parseEarlyVisits,
   parsePageWrites,
   parseTail,
@@ -52,10 +60,14 @@ import {
   engagementLine,
   pageWriteProblems,
   pageWritesLine,
+  oraclePage,
   readEngagement,
   readPageWrites,
+  visitOracle,
 } from "./bench-page.ts";
 import { bootstrapElement } from "./bench-page-server.ts";
+import { planRepresentations } from "./bench-candidate.ts";
+import { firstIsFinal } from "./bench-preparation.ts";
 import {
   awaitQuietPublications,
   backgroundProblem,
@@ -345,6 +357,168 @@ test("--judged sets a realtime-only run's probes, up to 90", () => {
   assert.equal(parseJudged("1"), 1);
   for (const bad of ["0", "91", "-5", "2.5", "1e1", "ten", ""])
     assert.throws(() => parseJudged(bad), /from 1 to 90/u, bad);
+});
+
+test("--probes and --empty-pages set a run's probes and blank pages apart from its cold samples", () => {
+  const options = parseBenchArguments([
+    "--judged",
+    "8",
+    "--probes",
+    "15",
+    "--empty-pages",
+    "0",
+  ]);
+  assert.equal(options.probes, 15);
+  assert.equal(options.emptyPages, 0);
+  assert.deepEqual(
+    benchPlan(false, false, false, 8, { probes: 15, emptyPages: 0 }),
+    {
+      preparations: 3,
+      warmups: 2,
+      cold: 8,
+      traced: 1,
+      probeWarmups: 3,
+      probes: 15,
+      emptyPages: 0,
+      underLoad: 0,
+    },
+  );
+  assert.equal(benchPlan(false, false, false, null, { probes: 3 }).cold, 30);
+  assert.equal(benchPlan(false, false, false, null, { probes: 3 }).probes, 3);
+  // Neither changes what a sample measures, so neither leaves a run unjudged.
+  assert.deepEqual(unjudgedReasons(options), []);
+  assert.throws(
+    () => parseBenchArguments(["--smoke", "--probes", "3"]),
+    /takes no --smoke/u,
+  );
+  assert.equal(parseProbes("90"), 90);
+  for (const bad of ["0", "91", "-5", "2.5", "ten", ""])
+    assert.throws(() => parseProbes(bad), /from 1 to 90/u, bad);
+  assert.equal(parseEmptyPages("0"), 0);
+  for (const bad of ["31", "-1", "1.5", ""])
+    assert.throws(() => parseEmptyPages(bad), /from 0 to 30/u, bad);
+});
+
+test("--preparations sets a run's preparations, and --plant-delay holds calque's page", () => {
+  const candidate = [
+    "--network",
+    "shaped:100/30",
+    "--candidate",
+    "candidates/calque.ts",
+  ];
+  const options = parseBenchArguments([
+    ...candidate,
+    "--preparations",
+    "1",
+    "--plant-delay",
+    "55",
+  ]);
+  assert.equal(options.preparations, 1);
+  assert.equal(options.plantDelay, 55);
+  assert.equal(
+    benchPlan(false, false, false, 8, { preparations: 1 }).preparations,
+    1,
+  );
+  // A planted delay changes what a sample measures; fewer preparations do not.
+  assert.deepEqual(unjudgedReasons(options), [
+    "kernel-shaped second reading",
+    "each page held 55 ms",
+  ]);
+  assert.throws(
+    () =>
+      parseBenchArguments([...candidate, "--no-edge", "--plant-delay", "55"]),
+    /needs a run whose page renders one/u,
+  );
+  for (const bad of ["0", "11", "1.5", ""])
+    assert.throws(() => parsePreparations(bad), /from 1 to 10/u, bad);
+  for (const bad of ["0", "10001", "-1", ""])
+    assert.throws(() => parsePlantDelay(bad), /from 1 to 10000/u, bad);
+});
+
+test("--oracle names how the page oracle reads a page, row by row unless told", () => {
+  assert.equal(parseBenchArguments([]).oracle, undefined);
+  for (const mode of ["digest", "full", "check"] as const)
+    assert.equal(parseBenchArguments(["--oracle", mode]).oracle, mode);
+  assert.throws(
+    () => parseBenchArguments(["--oracle", "fast"]),
+    /usage: pnpm bench/u,
+  );
+  assert.deepEqual(
+    unjudgedReasons(parseBenchArguments(["--oracle", "full"])),
+    [],
+  );
+  assert.deepEqual(
+    unjudgedReasons(parseBenchArguments(["--oracle", "check"])),
+    ["each page read twice by the oracle"],
+  );
+  assert.deepEqual(
+    unjudgedReasons(parseBenchArguments(["--oracle", "digest"])),
+    ["unjudged pages read by digest, not row by row"],
+  );
+  assert.equal(visitOracle(true), "full");
+  assert.equal(visitOracle(false), "full");
+  assert.equal(visitOracle(false, "digest"), "digest");
+  assert.equal(visitOracle(true, "digest"), "full");
+  assert.equal(visitOracle(true, "check"), "check");
+  assert.equal(visitOracle(false, "full"), "full");
+  const page = {} as Parameters<typeof oraclePage>[0];
+  assert.equal("digest" in oraclePage(page), false);
+  assert.equal("digest" in oraclePage(page, "digest"), true);
+});
+
+test("--first-set reads a candidate's first complete set and keeps the brotli hold", () => {
+  const candidate = ["--candidate", "candidates/calque.ts"];
+  const options = parseBenchArguments([...candidate, "--first-set"]);
+  assert.equal(options.firstSet, true);
+  // M1(b) still ends at the brotli publication; the first read comes before it.
+  assert.equal(holdText(options), BROTLI_PUBLISHED_LOG);
+  assert.deepEqual(unjudgedReasons(options), [
+    "a first complete set read while calque encodes",
+  ]);
+  assert.throws(
+    () => parseBenchArguments(["--first-set"]),
+    /needs --candidate/u,
+  );
+});
+
+test("a first read that found the final artifacts read no earlier one", () => {
+  const plan = (...representations: [string, number][]) =>
+    planRepresentations(
+      JSON.stringify({
+        artifacts: representations.map(([representationId, encodedBytes]) => ({
+          selectedRepresentation: {
+            representationId,
+            downloadUrl: `https://calque.test/a?cap=${representationId}`,
+            encodedBytes,
+          },
+          runtime: { tables: [] },
+        })),
+      }),
+    );
+  const final = plan(["packed-brotli-19", 7_400_000]);
+  assert.deepEqual(final, ["packed-brotli-19 7400000"]);
+  assert.equal(
+    firstIsFinal(plan(["packed-brotli-19", 7_400_000]), final),
+    true,
+  );
+  assert.equal(
+    firstIsFinal(plan(["packed-brotli-5", 8_100_000]), final),
+    false,
+  );
+  assert.equal(
+    firstIsFinal(plan(["packed-brotli-19", 7_399_999]), final),
+    false,
+  );
+  assert.equal(
+    firstIsFinal(
+      plan(["packed-brotli-19", 7_400_000], ["packed-brotli-19", 1]),
+      final,
+    ),
+    false,
+  );
+  assert.equal(firstIsFinal(null, final), false);
+  assert.equal(firstIsFinal(final, null), false);
+  assert.equal(firstIsFinal(final, undefined), false);
 });
 
 test("--page-writes writes from a realtime-only run's page and leaves the run unjudged", () => {

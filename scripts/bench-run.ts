@@ -61,6 +61,8 @@ import {
   type CompleteSet,
   prepareService,
   preparationSummary,
+  firstIsFinal,
+  readCalqueRows,
   readCalqueSet,
   unreadySet,
 } from "./bench-preparation.ts";
@@ -181,6 +183,7 @@ async function prepareCalque(
     run.calqueContainer,
   );
   mkdirSync(dirname(run.stateDirectory), { recursive: true });
+  const startedAtMs = Date.now();
   const before = readEnvironment(run.postgres);
   const started = hrtimeMs();
   const server = startCalque(
@@ -201,6 +204,9 @@ async function prepareCalque(
   const ms = "ms" in ready ? ready.ms : null;
   let hold: Hold | null = null;
   let set: CompleteSet | null = null;
+  let first: Awaited<ReturnType<typeof readCalqueRows>> | null = null;
+  // A first read that found the final artifacts read no earlier one.
+  let final = false;
   if (run.candidate !== null) {
     if (ms === null)
       set = await unreadySet(
@@ -210,6 +216,10 @@ async function prepareCalque(
         "failure" in ready ? ready.failure : "not ready",
       );
     else {
+      first =
+        run.options.firstSet === true
+          ? await readCalqueRows(run, server, counted, started)
+          : null;
       hold = await holdUntilLogged(server.log, server.handle.exited, holdFor);
       const failure = holdFailure(run.options, hold);
       set =
@@ -223,7 +233,16 @@ async function prepareCalque(
               ms,
             )
           : await unreadySet(run, run.candidate, started, failure);
-      set = { ...set, readyMs: ms };
+      final =
+        first !== null &&
+        firstIsFinal(first.representations, set.representations);
+      set = {
+        ...set,
+        readyMs: ms,
+        ...(first === null
+          ? {}
+          : { firstSetMs: final ? set.completeSetMs : first.completeSetMs }),
+      };
     }
   }
   const after = readEnvironment(run.postgres);
@@ -232,6 +251,7 @@ async function prepareCalque(
   writeRecord(run, name, {
     kind: "prepare",
     n,
+    startedAtMs,
     verdict: done === null ? "DNC" : "PASS",
     failure: set?.failure ?? ("failure" in ready ? ready.failure : null),
     server_preparation_ms: ms,
@@ -241,6 +261,15 @@ async function prepareCalque(
           arm: run.candidate?.candidate.arm ?? null,
           ready_ms: set.readyMs,
           complete_set_ms: set.completeSetMs,
+          ...(first === null
+            ? {}
+            : final
+              ? { first_is_final: true }
+              : {
+                  first_complete_set_ms: first.completeSetMs,
+                  first_rows: first.rows,
+                  first_failure: first.failure,
+                }),
           rows: set.rows,
           hold,
           containers: set.containers,
@@ -251,7 +280,7 @@ async function prepareCalque(
     environment: { before, after },
   });
   log(
-    `${label}: ${done === null ? `DNC (${set?.failure ?? ("failure" in ready ? ready.failure : "")})` : `${(ms ?? 0).toFixed(0)} ms${set === null ? "" : `, complete set in ${done.toFixed(0)} ms`}`}`,
+    `${label}: ${done === null ? `DNC (${set?.failure ?? ("failure" in ready ? ready.failure : "")})` : `${(ms ?? 0).toFixed(0)} ms${first === null ? "" : final ? ", the first read found the final artifacts" : `, first complete set ${first.completeSetMs === null ? `failed (${first.failure ?? ""})` : `in ${first.completeSetMs.toFixed(0)} ms`}`}${set === null ? "" : `, complete set in ${done.toFixed(0)} ms`}`}`,
   );
   return { server, ms, set, hold, done };
 }
@@ -426,6 +455,7 @@ async function measure(run: Run) {
     const last = n === run.plan.preparations - 1;
     if (service !== null) {
       const logPath = join(run.directory, "logs", `prepare-${String(n)}.log`);
+      const startedAtMs = Date.now();
       const before = readEnvironment(run.postgres);
       const set = await prepareService(run, service, counted, n);
       const after = readEnvironment(run.postgres);
@@ -435,6 +465,7 @@ async function measure(run: Run) {
       writeRecord(run, `prepare-${String(n)}`, {
         kind: "prepare",
         n,
+        startedAtMs,
         arm: service.candidate.arm,
         verdict: set.completeSetMs === null ? "DNC" : "PASS",
         failure: set.failure,
@@ -625,7 +656,7 @@ async function measure(run: Run) {
     );
   }
   const cold = taken.judged;
-  log("empty pages");
+  if (run.plan.emptyPages > 0) log("empty pages");
   const emptyPageRss = await emptyPagePeaks(run);
   log("realtime");
   const realtime = await realtimeSession(run);

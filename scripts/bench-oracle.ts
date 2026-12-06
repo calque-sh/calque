@@ -887,6 +887,13 @@ export interface OracleResult {
   readonly enumerations: readonly Enumeration[];
   readonly tables: readonly TableVerdict[];
   readonly problems: readonly string[];
+  /**
+   * The page's own digest of its rows, where it took one (`pageDigest`):
+   * `matched` where every table's digest equalled PostgreSQL's and no row was
+   * read here; otherwise the rows were read here as well, and the outcome says
+   * whether the two readings agreed.
+   */
+  readonly digest?: DigestReading;
 }
 
 interface Enumeration {
@@ -894,6 +901,26 @@ interface Enumeration {
   readonly after: number | null;
   /** SHA-256 over the rows the enumeration read, in the order it read them. */
   readonly digest: string;
+}
+
+/**
+ * What the page's digest found: `matched` (every table's digest equalled
+ * PostgreSQL's), `mismatched` (one did not, and reading every row here failed
+ * too), `disagreed` (one did not, yet every row read here matched),
+ * `unsettled` (no two digests in a row held one publication count), or
+ * `failed` (the page could not take one).
+ */
+export interface DigestReading {
+  readonly outcome:
+    "matched" | "mismatched" | "disagreed" | "unsettled" | "failed";
+  readonly enumerations: readonly Enumeration[];
+  /** Why the page took no digest, under `failed`. */
+  readonly failure?: string;
+  /** The digest enumerations' time, and the row-by-row oracle's where it ran. */
+  readonly digestMs: number;
+  readonly fullMs: number | null;
+  /** Whether the row-by-row oracle ran because `check` asked for it. */
+  readonly checked: boolean;
 }
 
 /** What the oracle reads from the page. */
@@ -907,6 +934,28 @@ export interface OraclePage {
     start: number,
     count: number,
   ): Promise<readonly (readonly unknown[])[]>;
+  /**
+   * `pageDigest` run in the page, or absent where the oracle reads every row
+   * here.
+   */
+  digest?(
+    tables: readonly OracleTable[],
+    window: number,
+  ): Promise<PageDigest | { readonly failure: string }>;
+  /** Whether rows are read here also after a digest that matched. */
+  readonly check?: boolean;
+}
+
+const referenceDigests = new WeakMap<ReadonlyMap<string, string>, string>();
+
+/** `tableDigest` of a reference, computed once for each reference read. */
+function referenceDigest(rows: ReadonlyMap<string, string>): string {
+  let digest = referenceDigests.get(rows);
+  if (digest === undefined) {
+    digest = tableDigest(rows);
+    referenceDigests.set(rows, digest);
+  }
+  return digest;
 }
 
 /**
@@ -916,15 +965,180 @@ export interface OraclePage {
  * across it and the one before it read the same rows at that count. The second
  * is judged. With no such pair within `attempts`, the result is unsettled: a
  * `DNC`, never `INCORRECT`.
+ *
+ * Where the page takes its own digest, the enumerations are its digests, and a
+ * table passes when its digest equals `tableDigest` of PostgreSQL's rows. Any
+ * other outcome reads every row here as well, so a failure still names its
+ * rows; a digest the page cannot take costs only that time.
  */
 export async function pageOracle(
+  page: OraclePage,
+  tables: readonly OracleTable[],
+  reference: Reference,
+  options: { readonly window?: number; readonly attempts?: number } = {},
+): Promise<OracleResult> {
+  if (page.digest === undefined)
+    return fullOracle(page, tables, reference, options);
+  const started = performance.now();
+  const digested = await digestOracle(page, tables, reference, options);
+  const digestMs = performance.now() - started;
+  const reading = (
+    outcome: DigestReading["outcome"],
+    fullMs: number | null,
+  ): DigestReading => ({
+    outcome,
+    enumerations: digested.enumerations,
+    ...(digested.failure === undefined ? {} : { failure: digested.failure }),
+    digestMs,
+    fullMs,
+    checked: page.check === true,
+  });
+  if (digested.unsettled !== null)
+    return {
+      ...digested.result,
+      digest: reading("unsettled", null),
+    };
+  if (digested.matched && page.check !== true)
+    return { ...digested.result, digest: reading("matched", null) };
+  const fullStarted = performance.now();
+  const full = await fullOracle(page, tables, reference, options);
+  const fullMs = performance.now() - fullStarted;
+  const outcome =
+    digested.failure !== undefined
+      ? "failed"
+      : digested.matched === full.passed
+        ? digested.matched
+          ? "matched"
+          : "mismatched"
+        : "disagreed";
+  return { ...full, digest: reading(outcome, fullMs) };
+}
+
+/** The digest enumerations, and whether the settled one matched PostgreSQL. */
+async function digestOracle(
   page: OraclePage,
   tables: readonly OracleTable[],
   reference: Reference,
   {
     window = ENUMERATION_WINDOW,
     attempts = ORACLE_ENUMERATIONS,
-  }: { readonly window?: number; readonly attempts?: number } = {},
+  }: { readonly window?: number; readonly attempts?: number },
+): Promise<{
+  readonly enumerations: readonly Enumeration[];
+  readonly matched: boolean;
+  readonly unsettled: string | null;
+  readonly failure?: string;
+  readonly result: OracleResult;
+}> {
+  const enumerations: Enumeration[] = [];
+  let last: PageDigest | null = null;
+  let settled = false;
+  const digest = page.digest;
+  if (digest === undefined) throw new Error("the page takes no digest");
+  for (let attempt = 0; attempt < attempts && !settled; attempt += 1) {
+    const before = await page.publications();
+    if (before === null) break;
+    let read: PageDigest | { readonly failure: string };
+    try {
+      read = await digest.call(page, tables, window);
+    } catch (error) {
+      read = {
+        failure: error instanceof Error ? error.message : String(error),
+      };
+    }
+    if ("failure" in read)
+      return {
+        enumerations,
+        matched: false,
+        unsettled: null,
+        failure: read.failure,
+        result: unsettledResult(enumerations, []),
+      };
+    const after = await page.publications();
+    const previous = enumerations.at(-1);
+    const enumeration = { before, after, digest: read.order };
+    enumerations.push(enumeration);
+    last = read;
+    settled =
+      previous !== undefined &&
+      previous.before === before &&
+      after === before &&
+      previous.digest === enumeration.digest;
+  }
+  const verdicts = tables.map((table): TableVerdict => {
+    const rows = reference.get(table.collection);
+    if (!rows) throw new Error(`no reference for ${table.collection}`);
+    const read = last?.tables.find(
+      (entry) => entry.collection === table.collection,
+    );
+    const matched =
+      read !== undefined &&
+      read.unreadable === null &&
+      read.digest === referenceDigest(rows);
+    return Object.freeze({
+      collection: table.collection,
+      pageRows: read?.rows ?? 0,
+      referenceRows: rows.size,
+      differenceCount: matched ? 0 : 1,
+      differences: Object.freeze([]),
+    });
+  });
+  if (!settled)
+    return {
+      enumerations,
+      matched: false,
+      unsettled: unsettledReason(enumerations),
+      result: unsettledResult(enumerations, verdicts),
+    };
+  const matched = verdicts.every((verdict) => verdict.differenceCount === 0);
+  return {
+    enumerations,
+    matched,
+    unsettled: null,
+    result: {
+      passed: matched,
+      unsettled: null,
+      enumerations,
+      tables: verdicts,
+      problems: [],
+    },
+  };
+}
+
+function unsettledReason(enumerations: readonly Enumeration[]): string {
+  const counts = enumerations
+    .map(
+      (enumeration) =>
+        `${String(enumeration.before)} to ${String(enumeration.after)}`,
+    )
+    .join(", ");
+  return enumerations.length === 0
+    ? "the page reports no publication count to hold an enumeration against"
+    : `no two enumerations in a row read the same rows at one publication count in ${String(enumerations.length)} (counts ${counts})`;
+}
+
+function unsettledResult(
+  enumerations: readonly Enumeration[],
+  tables: readonly TableVerdict[],
+): OracleResult {
+  return {
+    passed: false,
+    unsettled: unsettledReason(enumerations),
+    enumerations,
+    tables,
+    problems: [],
+  };
+}
+
+/** Every row read here, compared row by row with PostgreSQL's. */
+async function fullOracle(
+  page: OraclePage,
+  tables: readonly OracleTable[],
+  reference: Reference,
+  {
+    window = ENUMERATION_WINDOW,
+    attempts = ORACLE_ENUMERATIONS,
+  }: { readonly window?: number; readonly attempts?: number },
 ): Promise<OracleResult> {
   const enumerations: Enumeration[] = [];
   let verdicts: TableVerdict[] = [];
@@ -962,24 +1176,7 @@ export async function pageOracle(
       after === before &&
       previous.digest === enumeration.digest;
   }
-  if (!settled) {
-    const counts = enumerations
-      .map(
-        (enumeration) =>
-          `${String(enumeration.before)} to ${String(enumeration.after)}`,
-      )
-      .join(", ");
-    return {
-      passed: false,
-      unsettled:
-        enumerations.length === 0
-          ? "the page reports no publication count to hold an enumeration against"
-          : `no two enumerations in a row read the same rows at one publication count in ${String(enumerations.length)} (counts ${counts})`,
-      enumerations,
-      tables: verdicts,
-      problems: [],
-    };
-  }
+  if (!settled) return unsettledResult(enumerations, verdicts);
   const problems = verdicts
     .filter((verdict) => verdict.differenceCount > 0)
     .map(
@@ -993,6 +1190,255 @@ export async function pageOracle(
     tables: verdicts,
     problems,
   };
+}
+
+/** One table of a page's digest. */
+export interface PageDigestTable {
+  readonly collection: string;
+  readonly rows: number;
+  /** `tableDigest` of the table's rows, or null where `unreadable` is set. */
+  readonly digest: string | null;
+  /** The first cell `canonicalPageCell` would refuse, or null. */
+  readonly unreadable: string | null;
+}
+
+export interface PageDigest {
+  /** SHA-256 over each row's key and MD5 in the order the page read them. */
+  readonly order: string;
+  readonly tables: readonly PageDigestTable[];
+}
+
+/**
+ * Runs in the page, through `page.evaluate`, so it closes over nothing: it
+ * reads each table of `window.__incidents.db` as the row-by-row oracle does,
+ * writes each row in `canonicalPageCell`'s text, and returns each table's
+ * `tableDigest` and the read order's digest, so no row crosses to the bench.
+ * MD5 is written out here because PostgreSQL's reference is MD5 and Web
+ * Crypto has none; it checks content, not secrets.
+ */
+export async function pageDigest({
+  tables,
+  window: count,
+}: {
+  readonly tables: readonly OracleTable[];
+  readonly window: number;
+}): Promise<PageDigest | { readonly failure: string }> {
+  const subtle = globalThis.crypto?.subtle;
+  if (subtle === undefined) return { failure: "the page has no crypto.subtle" };
+  const db = (
+    globalThis as unknown as {
+      readonly __incidents?: {
+        readonly db?: Record<
+          string,
+          {
+            slice(
+              start: number,
+              count: number,
+            ): Promise<readonly Record<string, unknown>[]>;
+          }
+        >;
+      };
+    }
+  ).__incidents?.db;
+  const encoder = new TextEncoder();
+  const hex: string[] = [];
+  for (let byte = 0; byte < 256; byte += 1)
+    hex.push(byte.toString(16).padStart(2, "0"));
+  const shifts = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
+  const sines = new Int32Array(64);
+  for (let i = 0; i < 64; i += 1)
+    sines[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4_294_967_296) | 0;
+  const words = new Int32Array(16);
+  const md5 = (bytes: Uint8Array): string => {
+    const padded = (((bytes.length + 8) >>> 6) + 1) * 64;
+    const block = new Uint8Array(padded);
+    block.set(bytes);
+    block[bytes.length] = 0x80;
+    const view = new DataView(block.buffer);
+    const bits = bytes.length * 8;
+    view.setUint32(padded - 8, bits >>> 0, true);
+    view.setUint32(padded - 4, Math.floor(bits / 4_294_967_296), true);
+    let a0 = 0x67452301;
+    let b0 = 0xefcdab89 | 0;
+    let c0 = 0x98badcfe | 0;
+    let d0 = 0x10325476;
+    for (let offset = 0; offset < padded; offset += 64) {
+      for (let i = 0; i < 16; i += 1)
+        words[i] = view.getInt32(offset + i * 4, true);
+      let a = a0;
+      let b = b0;
+      let c = c0;
+      let d = d0;
+      for (let i = 0; i < 64; i += 1) {
+        let f: number;
+        let g: number;
+        if (i < 16) {
+          f = (b & c) | (~b & d);
+          g = i;
+        } else if (i < 32) {
+          f = (d & b) | (~d & c);
+          g = (5 * i + 1) & 15;
+        } else if (i < 48) {
+          f = b ^ c ^ d;
+          g = (3 * i + 5) & 15;
+        } else {
+          f = c ^ (b | ~d);
+          g = (7 * i) & 15;
+        }
+        const shift = shifts[((i >>> 4) << 2) | (i & 3)] ?? 0;
+        f = (f + a + (sines[i] ?? 0) + (words[g] ?? 0)) | 0;
+        a = d;
+        d = c;
+        c = b;
+        b = (b + ((f << shift) | (f >>> (32 - shift)))) | 0;
+      }
+      a0 = (a0 + a) | 0;
+      b0 = (b0 + b) | 0;
+      c0 = (c0 + c) | 0;
+      d0 = (d0 + d) | 0;
+    }
+    let text = "";
+    for (const word of [a0, b0, c0, d0])
+      for (let i = 0; i < 4; i += 1) text += hex[(word >>> (8 * i)) & 255];
+    return text;
+  };
+  const sha256 = async (text: string): Promise<string> => {
+    const bytes = new Uint8Array(
+      await subtle.digest("SHA-256", encoder.encode(text)),
+    );
+    let digest = "";
+    for (const byte of bytes) digest += hex[byte];
+    return digest;
+  };
+  const byUtf8 = (left: string, right: string): number => {
+    const a = encoder.encode(left);
+    const b = encoder.encode(right);
+    if (a.length !== b.length) return a.length - b.length;
+    for (let i = 0; i < a.length; i += 1)
+      if (a[i] !== b[i]) return (a[i] ?? 0) - (b[i] ?? 0);
+    return 0;
+  };
+  const jsonb = (value: unknown): string => {
+    if (value === null) return "null";
+    if (typeof value === "boolean") return value ? "true" : "false";
+    if (typeof value === "string") return JSON.stringify(value);
+    if (typeof value === "number") {
+      if (!Number.isSafeInteger(value) || Object.is(value, -0))
+        throw new Error(`JSON number ${String(value)} has no exact jsonb text`);
+      return String(value);
+    }
+    if (Array.isArray(value))
+      return `[${value.map((item) => jsonb(item)).join(", ")}]`;
+    if (typeof value === "object") {
+      const record = value as Record<string, unknown>;
+      const keys = Object.keys(record).sort(byUtf8);
+      return `{${keys.map((key) => `${JSON.stringify(key)}: ${jsonb(record[key])}`).join(", ")}}`;
+    }
+    throw new Error(`unexpected decoded JSON value ${typeof value}`);
+  };
+  const micros = (text: string): string => {
+    const match =
+      /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?Z$/u.exec(text);
+    const whole = match?.[1];
+    if (!whole) throw new Error(`timestamp ${text} is not ISO 8601 UTC`);
+    const wholeMs = Date.parse(`${whole}Z`);
+    if (!Number.isSafeInteger(wholeMs))
+      throw new Error(`timestamp ${text} is out of range`);
+    const fraction = BigInt((match[2] ?? "").padEnd(6, "0"));
+    return (BigInt(wholeMs) * 1000n + fraction).toString();
+  };
+  const canonical = (kind: string, value: unknown): string | null => {
+    if (value === null) return null;
+    switch (kind) {
+      case "uuid":
+        if (
+          typeof value !== "string" ||
+          !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(
+            value,
+          )
+        )
+          throw new Error(`a uuid cell arrived as ${JSON.stringify(value)}`);
+        return value;
+      case "utf8":
+        if (typeof value !== "string")
+          throw new Error(`a text cell arrived as ${typeof value}`);
+        return value;
+      case "int32":
+        if (!Number.isSafeInteger(value) || Object.is(value, -0))
+          throw new Error(`an int32 cell arrived as ${JSON.stringify(value)}`);
+        return String(value);
+      case "int64":
+        if (typeof value !== "string" || !/^-?(0|[1-9][0-9]*)$/u.test(value))
+          throw new Error(`an int64 cell arrived as ${JSON.stringify(value)}`);
+        return value;
+      case "bool":
+        if (typeof value !== "boolean")
+          throw new Error(`a bool cell arrived as ${typeof value}`);
+        return value ? "true" : "false";
+      case "timestamp":
+        if (typeof value !== "string")
+          throw new Error(`a timestamp cell arrived as ${typeof value}`);
+        return micros(value);
+      case "json":
+        return jsonb(value);
+      default:
+        throw new Error(`no canonical text for ${kind}`);
+    }
+  };
+  const array = (cells: readonly (string | null)[]): string =>
+    `[${cells.map((cell) => (cell === null ? "null" : JSON.stringify(cell))).join(", ")}]`;
+  const order: string[] = [];
+  const digests: PageDigestTable[] = [];
+  for (const table of tables) {
+    const facade = db?.[table.collection];
+    if (!facade) throw new Error(`the page exposes no db.${table.collection}`);
+    order.push(`${JSON.stringify(table.collection)}\n`);
+    const lines: [string, string][] = [];
+    let unreadable: string | null = null;
+    let rows = 0;
+    for (let start = 0; ; start += count) {
+      const read = await facade.slice(start, count);
+      for (const row of read) {
+        rows += 1;
+        let cells: (string | null)[];
+        try {
+          cells = table.columns.map((column) => {
+            const value = row[column.name];
+            return canonical(
+              column.kind,
+              typeof value === "bigint" ? value.toString() : value,
+            );
+          });
+        } catch (error) {
+          unreadable ??= `row ${String(rows)}: ${error instanceof Error ? error.message : String(error)}`;
+          order.push(`unreadable ${String(rows)}\n`);
+          continue;
+        }
+        const key = array(
+          table.primaryKey.map((index) => cells[index] ?? null),
+        );
+        const digest = md5(encoder.encode(array(cells)));
+        lines.push([key, digest]);
+        order.push(`${key}\t${digest}\n`);
+      }
+      if (read.length < count) break;
+    }
+    lines.sort((left, right) =>
+      left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0,
+    );
+    digests.push({
+      collection: table.collection,
+      rows,
+      digest:
+        unreadable === null
+          ? await sha256(
+              lines.map(([key, digest]) => `${key}\t${digest}\n`).join(""),
+            )
+          : null,
+      unreadable,
+    });
+  }
+  return { order: await sha256(order.join("")), tables: digests };
 }
 
 /** What the grid's message search keeps: `contains(..., { ignoreCase: true })`. */

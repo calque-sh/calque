@@ -41,6 +41,11 @@ import {
   planEdge,
   waitForListening,
 } from "./bench-edge.ts";
+import {
+  dockerEventsSummary,
+  type StreamReading,
+  watchDockerEvents,
+} from "./bench-docker-events.ts";
 import { postgresEnvironmentFromUrl } from "./bench-fixture.ts";
 import { FrameHasher, STABLE_PAINT_RULE } from "./bench-frames.ts";
 import { type HostRecord, readHost } from "./bench-host.ts";
@@ -157,13 +162,22 @@ async function main(arguments_: readonly string[]): Promise<void> {
     options.realtimeOnly,
     options.coldUnderLoad === true,
     options.judged ?? null,
+    {
+      ...(options.probes === undefined ? {} : { probes: options.probes }),
+      ...(options.emptyPages === undefined
+        ? {}
+        : { emptyPages: options.emptyPages }),
+      ...(options.preparations === undefined
+        ? {}
+        : { preparations: options.preparations }),
+    },
   );
   const mode = options.smoke ? "smoke" : "full";
   const postgresPort = parsePort(
     process.env.CALQUE_BENCH_POSTGRES_PORT ?? DEFAULT_POSTGRES_PORT,
     "CALQUE_BENCH_POSTGRES_PORT",
   );
-  const id = `${new Date().toISOString().replace(/[:.]/gu, "-")}${options.smoke ? "-smoke" : ""}${options.diagnostic ? "-diagnostic" : ""}${options.realtimeOnly ? "-realtime" : ""}${options.coldUnderLoad ? "-under-load" : ""}${options.burst === undefined ? "" : `-burst-${String(options.burst)}`}${shaper ? "-shaped" : ""}${options.postgresBin === null ? "" : "-native-postgres"}${options.edge ? "" : "-no-edge"}${options.backgroundClients === undefined ? "" : `-background-${String(options.backgroundClients)}`}${options.backgroundQos === undefined ? "" : `-${options.backgroundQos}`}${options.loadRate === undefined ? "" : `-load-${String(options.loadRate)}`}${options.tail === undefined ? "" : `-tail-${String(options.tail)}`}${options.recutTailRatio === undefined ? "" : `-recut-ratio-${String(options.recutTailRatio)}`}${options.recutMinIntervalSeconds === undefined ? "" : `-recut-interval-${String(options.recutMinIntervalSeconds)}`}${options.recutKeepRatio === undefined ? "" : `-keep-ratio-${String(options.recutKeepRatio)}`}${options.storedRows ? "" : "-no-stored-rows"}${options.compactedCatchUp ? "" : "-no-compacted"}${options.returning ? "-returning" : ""}${options.betweenVisits === undefined ? "" : `-between-${String(options.betweenVisits)}`}${options.schemaChange === undefined ? "" : `-schema-${options.schemaChange}`}${loaded === null ? "" : `-${loaded.candidate.arm.toLowerCase()}`}${options.judged === undefined ? "" : `-judged-${String(options.judged)}`}${options.pageWrites === undefined ? "" : `-page-writes-${String(options.pageWrites)}`}${options.earlyVisits === undefined ? "" : `-early-${String(options.earlyVisits)}`}`;
+  const id = `${new Date().toISOString().replace(/[:.]/gu, "-")}${options.smoke ? "-smoke" : ""}${options.diagnostic ? "-diagnostic" : ""}${options.realtimeOnly ? "-realtime" : ""}${options.coldUnderLoad ? "-under-load" : ""}${options.burst === undefined ? "" : `-burst-${String(options.burst)}`}${shaper ? "-shaped" : ""}${options.postgresBin === null ? "" : "-native-postgres"}${options.edge ? "" : "-no-edge"}${options.backgroundClients === undefined ? "" : `-background-${String(options.backgroundClients)}`}${options.backgroundQos === undefined ? "" : `-${options.backgroundQos}`}${options.loadRate === undefined ? "" : `-load-${String(options.loadRate)}`}${options.tail === undefined ? "" : `-tail-${String(options.tail)}`}${options.recutTailRatio === undefined ? "" : `-recut-ratio-${String(options.recutTailRatio)}`}${options.recutMinIntervalSeconds === undefined ? "" : `-recut-interval-${String(options.recutMinIntervalSeconds)}`}${options.recutKeepRatio === undefined ? "" : `-keep-ratio-${String(options.recutKeepRatio)}`}${options.storedRows ? "" : "-no-stored-rows"}${options.compactedCatchUp ? "" : "-no-compacted"}${options.returning ? "-returning" : ""}${options.betweenVisits === undefined ? "" : `-between-${String(options.betweenVisits)}`}${options.schemaChange === undefined ? "" : `-schema-${options.schemaChange}`}${loaded === null ? "" : `-${loaded.candidate.arm.toLowerCase()}`}${options.judged === undefined ? "" : `-judged-${String(options.judged)}`}${options.probes === undefined ? "" : `-probes-${String(options.probes)}`}${options.firstSet ? "-first-set" : ""}${options.oracle === undefined || options.oracle === "full" ? "" : `-oracle-${options.oracle}`}${options.plantDelay === undefined ? "" : `-plant-${String(options.plantDelay)}`}${options.pageWrites === undefined ? "" : `-page-writes-${String(options.pageWrites)}`}${options.earlyVisits === undefined ? "" : `-early-${String(options.earlyVisits)}`}`;
   const directory = join(root, "target/bench", id);
   mkdirSync(join(directory, "samples"), { recursive: true });
   mkdirSync(join(directory, "logs"), { recursive: true });
@@ -191,6 +205,8 @@ async function main(arguments_: readonly string[]): Promise<void> {
   );
   const pageControl = join(pageControlDirectory, "page-control.json");
   const startedAt = new Date().toISOString();
+  const containerEvents = watchDockerEvents(directory, Date.parse(startedAt));
+  let containerReading: StreamReading | null = null;
 
   const children: ChildHandle[] = [];
   const servers = new Set<ChildHandle>();
@@ -214,6 +230,7 @@ async function main(arguments_: readonly string[]): Promise<void> {
   };
   if (shaper) process.once("exit", shaperDown);
   const cleanup = async () => {
+    containerReading ??= await containerEvents.stop();
     shaperDown();
     await Promise.allSettled(
       [...servers, ...children].map((child) => stopChild(child)),
@@ -282,6 +299,11 @@ async function main(arguments_: readonly string[]): Promise<void> {
     result,
     aborted: reason,
     browserExit,
+    dockerEvents: dockerEventsSummary(
+      directory,
+      Date.parse(startedAt),
+      containerReading,
+    ),
   });
   const stop = runStop(directory, summary, cleanup);
   listenForStop(stop);

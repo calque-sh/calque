@@ -1,7 +1,7 @@
 /// <reference lib="dom" />
 /** What the runner reads from the incident-operations page: its probe, paint log, publications and change requests. */
 import type { Page } from "playwright";
-import type { Bucket, OraclePage } from "./bench-oracle.ts";
+import { type Bucket, type OraclePage, pageDigest } from "./bench-oracle.ts";
 import { mapEpochSecondsToMonotonicMilliseconds } from "./bench-frames.ts";
 
 /** Run in every document before its own scripts, to record its long tasks. */
@@ -265,9 +265,37 @@ export function resourceTotals(facts: PageFacts) {
   };
 }
 
+/**
+ * How the page oracle reads a page: `full`, the alpha benchmark's oracle and
+ * the default, reads every row here; `digest` has the page hash its own rows and
+ * reads them here only on a mismatch, except on a judged visit
+ * (`visitOracle`); and `check` does both on every page and records whether
+ * they agreed.
+ */
+export type OracleMode = "digest" | "full" | "check";
+
+/**
+ * How a visit's page is read. A judged visit's post-load query and group
+ * start once its oracle ends, so under `digest` it is still read row by row
+ * and its query starts where it did before the digest.
+ */
+export function visitOracle(
+  judged: boolean,
+  mode: OracleMode = "full",
+): OracleMode {
+  return judged && mode === "digest" ? "full" : mode;
+}
+
 /** The page's working set, read through the facade's `slice`. */
-export function oraclePage(page: Page): OraclePage {
+export function oraclePage(page: Page, mode: OracleMode = "full"): OraclePage {
   return {
+    ...(mode === "full"
+      ? {}
+      : {
+          digest: (tables, window) =>
+            page.evaluate(pageDigest, { tables, window }),
+          check: mode === "check",
+        }),
     publications: () => readPublications(page),
     slice: (collection, columns, start, count) =>
       page.evaluate(

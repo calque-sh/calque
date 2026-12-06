@@ -407,6 +407,8 @@ function volumeBytes(image: string, volume: string): number | null {
     [
       "run",
       "--rm",
+      "--label",
+      BENCH_LABEL,
       "--network",
       "none",
       "-v",
@@ -501,6 +503,7 @@ export async function waitForSlotsToConfirm(
 interface PlannedRuntime {
   readonly artifacts: readonly {
     readonly selectedRepresentation: {
+      readonly representationId: string;
       readonly downloadUrl: string;
       readonly encodedBytes: number;
     };
@@ -544,6 +547,14 @@ function downloadedBytes(url: string): Promise<number> {
  * the plan's runtime declares them, once every download held the bytes the
  * plan names.
  */
+/** Each artifact a calque plan selects, as its representation's id and encoded bytes. */
+export function planRepresentations(planText: string): string[] {
+  return (JSON.parse(planText) as PlannedRuntime).artifacts.map(
+    ({ selectedRepresentation: { representationId, encodedBytes } }) =>
+      `${representationId} ${String(encodedBytes)}`,
+  );
+}
+
 export async function readCalquePlan(
   planText: string,
   endpoint: string,

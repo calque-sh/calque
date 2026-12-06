@@ -315,6 +315,7 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
     if (server === null) throw new Error(`${purpose} needs calque dev`);
     return server;
   };
+  const startedAtMs = Date.now();
   const before = readEnvironment(run.postgres);
   showPage(run);
   const session = await openSession(run, false);
@@ -679,7 +680,7 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
     if (finalFailure === null) {
       const state = readSourceState(run.tables, run.sourceEnvironment);
       finalOracle = await pageOracle(
-        oraclePage(session.page),
+        oraclePage(session.page, run.options.oracle),
         run.tables,
         state.reference,
       );
@@ -738,6 +739,7 @@ export async function realtimeSession(run: Run): Promise<RealtimeResult> {
     run.readings.push(before, after);
     writeRecord(run, "realtime-0", {
       kind: "realtime",
+      startedAtMs,
       browserLaunches: session.browserLaunches,
       artifactRetryMarks:
         facts === null ? null : artifactRetryMarks(facts.marks),
