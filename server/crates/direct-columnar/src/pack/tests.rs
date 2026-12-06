@@ -3213,6 +3213,55 @@ fn a_preamble_of_any_numbers_is_refused_or_restores_decoded_bytes() {
 }
 
 #[test]
+fn a_run_holds_exactly_its_length_and_one_byte_more_starts_another() {
+    let run = SIZE_TEST_CHUNK_BYTES;
+    let bytes = vec![b'a'; run + 1];
+    let lengths = |pieces: &[&[u8]]| -> Vec<usize> {
+        runs_of(pieces)
+            .iter()
+            .map(|run| run.iter().map(|piece| piece.len()).sum())
+            .collect()
+    };
+    assert_eq!(lengths(&[&bytes[..run]]), [run]);
+    assert_eq!(lengths(&[&bytes[..run - 1], &bytes[run - 1..run]]), [run]);
+    assert_eq!(lengths(&[&bytes[..]]), [run, 1]);
+    assert_eq!(lengths(&[&bytes[..run], &bytes[run..]]), [run, 1]);
+}
+
+#[test]
+fn a_size_test_is_one_quality_5_stream_of_its_input() {
+    let mut random = Random(11);
+    let words: Vec<String> = (0..64)
+        .map(|_| {
+            (0..3 + random.below(7))
+                .map(|_| char::from(b'a' + random.below(26) as u8))
+                .collect()
+        })
+        .collect();
+    let mut text = String::new();
+    while text.len() < 256 << 10 {
+        text.push_str(&words[random.below(words.len())]);
+        text.push(if random.below(9) == 0 { '\n' } else { ' ' });
+    }
+    let bytes = text.as_bytes();
+    let at = |quality: i32| {
+        let params = BrotliEncoderParams {
+            quality,
+            lgwin: 24,
+            size_hint: bytes.len(),
+            ..BrotliEncoderParams::default()
+        };
+        let mut stream = Vec::new();
+        brotli::BrotliCompress(&mut &bytes[..], &mut stream, &params).unwrap();
+        stream.len() as u64
+    };
+    let cancel = Cancel::new(&|| false);
+    let tested = size_test_bytes([&bytes[..10], &bytes[10..]], &cancel).unwrap();
+    assert_eq!(tested, at(5));
+    assert_ne!(tested, at(9));
+}
+
+#[test]
 fn a_size_test_longer_than_a_run_is_the_sum_of_its_runs_and_a_shorter_one_is_whole() {
     let run = SIZE_TEST_CHUNK_BYTES;
     let mut random = Random(7);
@@ -3232,36 +3281,13 @@ fn a_size_test_longer_than_a_run_is_the_sum_of_its_runs_and_a_shorter_one_is_who
     assert_eq!(runs_of(&[]), [Vec::<&[u8]>::new()]);
 
     let cancel = Cancel::new(&|| false);
-    let summed = |quality| -> u64 {
-        runs.iter()
-            .map(|run| size_test_bytes(run.iter().copied(), quality, &cancel).unwrap())
-            .sum()
-    };
-    let whole = |quality| size_test_bytes(short.iter().copied(), quality, &cancel).unwrap();
-    assert_ne!(summed(SIZE_TEST_RUN_QUALITY), summed(SIZE_TEST_QUALITY));
+    let summed: u64 = runs
+        .iter()
+        .map(|run| size_test_bytes(run.iter().copied(), &cancel).unwrap())
+        .sum();
+    let whole = size_test_bytes(short.iter().copied(), &cancel).unwrap();
     assert_eq!(
-        size_tests(
-            vec![
-                (&pieces, SIZE_TEST_RUN_QUALITY),
-                (&short, SIZE_TEST_QUALITY)
-            ],
-            &cancel
-        )
-        .unwrap(),
-        [summed(SIZE_TEST_RUN_QUALITY), whole(SIZE_TEST_QUALITY)]
+        size_tests(vec![&pieces, &short], &cancel).unwrap(),
+        [summed, whole]
     );
-
-    // A column with a form longer than a run has both measured at the run
-    // quality, and a column of two shorter forms both at the whole quality.
-    let long: Vec<&[u8]> = vec![&bytes[..run + 1]];
-    let at_most: Vec<&[u8]> = vec![&bytes[..run]];
-    assert_eq!(
-        size_test_quality(&[long.clone(), short.clone()]),
-        SIZE_TEST_RUN_QUALITY
-    );
-    assert_eq!(
-        size_test_quality(&[short.clone(), long]),
-        SIZE_TEST_RUN_QUALITY
-    );
-    assert_eq!(size_test_quality(&[at_most, short]), SIZE_TEST_QUALITY);
 }

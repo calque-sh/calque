@@ -11,7 +11,7 @@ publish.workspace = true
 # The size tests' threads run in the class of the thread that packs.
 background-thread = { path = "../background-thread" }
 bigdecimal = "0.4"
-# The packer's size test: an int or sep stream against its parts at quality 9.
+# The packer's size test: an int or sep stream against its parts at quality 5.
 brotli = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 hex = "0.4.3"

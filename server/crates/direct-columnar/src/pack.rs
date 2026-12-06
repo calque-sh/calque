@@ -25,12 +25,10 @@ const SEPARATOR: u8 = 0xff;
 const INT_LIMIT: i64 = 1 << 51;
 /// The most bytes a zigzag delta of two such values takes.
 const MAX_INT_WIDTH: u8 = 7;
-/// The size test's brotli parameters. A column whose two forms are each no
-/// longer than [`SIZE_TEST_CHUNK_BYTES`] has both measured whole at
-/// [`SIZE_TEST_QUALITY`]. A column with a longer form has both measured in
-/// runs at [`SIZE_TEST_RUN_QUALITY`]: those runs are most of a pack's time.
-const SIZE_TEST_QUALITY: i32 = 9;
-const SIZE_TEST_RUN_QUALITY: i32 = 5;
+/// The size test's brotli parameters. Every form is measured at quality 5,
+/// whole when it is no longer than [`SIZE_TEST_CHUNK_BYTES`] and in runs of
+/// that length otherwise: the size tests are most of a pack's time.
+const SIZE_TEST_QUALITY: i32 = 5;
 const SIZE_TEST_LGWIN: i32 = 24;
 /// The most size tests that run at once, each on a thread of its own. They
 /// are most of a pack's time, and each holds about 50 MiB of encoder state.
@@ -371,7 +369,7 @@ fn pack_with(artifact: &[u8], rule: Rule, cancel: &Cancel) -> Result<Packed, Pac
         }
     }
     // Each `int` and `sep` candidate's two size tests, which the rule
-    // compares, all at once, both of a column's at one quality.
+    // compares, all at once.
     let tested: Vec<[Vec<&[u8]>; 2]> = considered
         .iter()
         .filter_map(|(_, _, _, candidate)| {
@@ -385,17 +383,7 @@ fn pack_with(artifact: &[u8], rule: Rule, cancel: &Cancel) -> Result<Packed, Pac
             }
         })
         .collect();
-    let mut sizes = size_tests(
-        tested
-            .iter()
-            .flat_map(|forms| {
-                let quality = size_test_quality(forms);
-                forms.iter().map(move |form| (form, quality))
-            })
-            .collect(),
-        cancel,
-    )?
-    .into_iter();
+    let mut sizes = size_tests(tested.iter().flatten().collect(), cancel)?.into_iter();
     drop(tested);
 
     let mut choices = Vec::new();
@@ -1696,41 +1684,21 @@ fn int_stream(values: &[i64]) -> (Vec<u8>, u8) {
     (stream, width as u8)
 }
 
-/// The quality both of a column's `forms` are measured at:
-/// [`SIZE_TEST_QUALITY`], or the run quality when either is longer than
-/// [`SIZE_TEST_CHUNK_BYTES`].
-fn size_test_quality(forms: &[Vec<&[u8]>]) -> i32 {
-    let longest = forms
-        .iter()
-        .map(|form| form.iter().map(|piece| piece.len()).sum::<usize>())
-        .max()
-        .unwrap_or(0);
-    if longest > SIZE_TEST_CHUNK_BYTES {
-        SIZE_TEST_RUN_QUALITY
-    } else {
-        SIZE_TEST_QUALITY
-    }
-}
-
 /// The size test of each of `inputs`, each the pieces of one stream end to
-/// end and the quality to measure them at, in their order. An input longer
-/// than [`SIZE_TEST_CHUNK_BYTES`] is measured as consecutive runs of that
-/// length, each a stream of its own, and its size is their sum. Up to
-/// [`SIZE_TEST_THREADS`] runs are measured at once, the longest first, so the
-/// pack waits about as long as its longest run.
-fn size_tests(inputs: Vec<(&Vec<&[u8]>, i32)>, cancel: &Cancel) -> Result<Vec<u64>, PackError> {
-    let runs: Vec<(usize, i32, Vec<&[u8]>)> = inputs
+/// end, in their order. An input longer than [`SIZE_TEST_CHUNK_BYTES`] is
+/// measured as consecutive runs of that length, each a stream of its own, and
+/// its size is their sum. Up to [`SIZE_TEST_THREADS`] runs are measured at
+/// once, the longest first, so the pack waits about as long as its longest
+/// run.
+fn size_tests(inputs: Vec<&Vec<&[u8]>>, cancel: &Cancel) -> Result<Vec<u64>, PackError> {
+    let runs: Vec<(usize, Vec<&[u8]>)> = inputs
         .iter()
         .enumerate()
-        .flat_map(|(input, (pieces, quality))| {
-            runs_of(pieces)
-                .into_iter()
-                .map(move |run| (input, *quality, run))
-        })
+        .flat_map(|(input, pieces)| runs_of(pieces).into_iter().map(move |run| (input, run)))
         .collect();
     let length = |run: &Vec<&[u8]>| run.iter().map(|piece| piece.len()).sum::<usize>();
     let mut order: Vec<usize> = (0..runs.len()).collect();
-    order.sort_by_key(|&index| std::cmp::Reverse(length(&runs[index].2)));
+    order.sort_by_key(|&index| std::cmp::Reverse(length(&runs[index].1)));
     let threads = std::thread::available_parallelism()
         .map_or(1, NonZeroUsize::get)
         .min(SIZE_TEST_THREADS)
@@ -1746,8 +1714,7 @@ fn size_tests(inputs: Vec<(&Vec<&[u8]>, i32)>, cancel: &Cancel) -> Result<Vec<u6
         let Some(&index) = order.get(next.fetch_add(1, Ordering::Relaxed)) else {
             return;
         };
-        let (_, quality, run) = &runs[index];
-        let size = size_test_bytes(run.iter().copied(), *quality, cancel);
+        let size = size_test_bytes(runs[index].1.iter().copied(), cancel);
         let error = size.is_err();
         *sizes[index].lock().unwrap_or_else(PoisonError::into_inner) = Some(size);
         if error {
@@ -1770,7 +1737,7 @@ fn size_tests(inputs: Vec<(&Vec<&[u8]>, i32)>, cancel: &Cancel) -> Result<Vec<u6
     // thread reached count as cancelled, unless a test failed.
     let mut tested = vec![0; inputs.len()];
     let mut cancelled = false;
-    for ((input, _, _), size) in runs.iter().zip(sizes) {
+    for ((input, _), size) in runs.iter().zip(sizes) {
         match size.into_inner().unwrap_or_else(PoisonError::into_inner) {
             Some(Ok(size)) => tested[*input] += size,
             Some(Err(PackError::Cancelled)) | None => cancelled = true,
@@ -1807,11 +1774,9 @@ fn runs_of<'a>(pieces: &[&'a [u8]]) -> Vec<Vec<&'a [u8]>> {
     runs
 }
 
-/// The length of `pieces`, end to end, as the size test's brotli stream at
-/// `quality`.
+/// The length of `pieces`, end to end, as the size test's brotli stream.
 fn size_test_bytes<'a>(
     pieces: impl IntoIterator<Item = &'a [u8]>,
-    quality: i32,
     cancel: &Cancel,
 ) -> Result<u64, PackError> {
     struct Count(u64);
@@ -1845,7 +1810,7 @@ fn size_test_bytes<'a>(
     }
     let pieces: Vec<&[u8]> = pieces.into_iter().collect();
     let params = BrotliEncoderParams {
-        quality,
+        quality: SIZE_TEST_QUALITY,
         lgwin: SIZE_TEST_LGWIN,
         size_hint: pieces.iter().map(|piece| piece.len()).sum(),
         ..BrotliEncoderParams::default()
