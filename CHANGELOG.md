@@ -5,6 +5,108 @@ Every `@calque` package, the `calque` binary and the
 covers all of them. Calque is alpha: a minor version may break
 configurations, stored state and APIs, and its section says how.
 
+## 0.6.0 (2026-12-06)
+
+### Breaking
+
+- A `MutationStatus` has `rows` in place of `collection` and `key`, because a
+  command may change several. For a row write, read `status.rows[0]?.collection`
+  and `status.rows[0]?.key`.
+
+### Added
+
+- A page can have your backend execute a command: `client.execute` shows the rows
+  its `optimistic` callback writes, sends the command through `commandExecutor`,
+  and confirms it on the stored rows. Declare it in `calque.config.json` as
+  `{ "id": "close-issue", "kind": "backend" }`, start `calque serve` or
+  `calque dev` with `--command-role`, the role your backend connects as, and run
+  it with `executeCommand` from `@calque/grant/commands`. The commands a backend
+  refuses carry their code in `MutationSubmissionError.rejectionCode`. See
+  `docs/backend-commands.md`.
+- `calque serve --change-readers` and `calque dev --change-readers` set how many
+  PostgreSQL connections read changes for browsers further behind than the
+  server keeps in memory, 8 by default. With 1, a source-wide server needs 23
+  connections instead of 30, so it starts on a database plan with fewer, and a
+  start refused for connections now says how many change readers would fit.
+- An insert may leave a column to its PostgreSQL default. List the column under
+  its command's `databaseDefaults` in `calque.config.json`, which `calque init`
+  does for every column that has a default or an identity, and pass
+  `databaseDefault(placeholder)` from `@calque/client` for it. The page shows the
+  placeholder until the stored row arrives. `calque serve` refuses to start when
+  a listed column has no default (`E_SERVE_COMMAND_COLUMN_WITHOUT_DEFAULT`). A
+  primary-key column is always sent.
+- A collection may be read-only: leave its command out of `calque.config.json`,
+  or leave `commands` empty. Its bindings have no write methods and no grant can
+  write its table. With no command at all, `calque serve` mounts no mutation
+  route, opens no connection to write through and prints `mutations=none`.
+  `calque init` writes a collection without a command for a table whose key it
+  cannot write by, where it used to refuse.
+- A table can be keyed by a unique index made its replica identity, as with
+  `ALTER TABLE tasks REPLICA IDENTITY USING INDEX tasks_by_tenant_id`, and then
+  needs no primary key. A tenant's table whose primary key is `id` alone is
+  served one tenant at a time this way: `calque init --tenant-column` and
+  `calque dev --tenant-column` print the statements that create such an index
+  for a table whose key does not lead with the tenant column. Enrollment now
+  refuses only `REPLICA IDENTITY NOTHING` (`REPLICA_IDENTITY_INSUFFICIENT`), and
+  an index identity whose index is gone with `REPLICA_IDENTITY_INDEX_UNUSABLE`;
+  `CUSTOM_REPLICA_IDENTITY_UNSUPPORTED` is no longer reported.
+- `contains`, `startsWith` and `ilike` from `@calque/client` search a text
+  column on the page, as PostgreSQL's `strpos`, `starts_with` and `ILIKE` do:
+  `contains("title", search, { ignoreCase: true })` takes what a search box
+  holds with nothing to escape. A NULL column matches neither the predicate nor
+  its `not`. Lower case follows the Unicode simple lower case, which PostgreSQL
+  gives under a libc UTF-8 collation and `pg_c_utf8`; under ICU collations a few
+  letters differ, and under `C` every letter outside ASCII, as
+  `docs/postgresql.md` lists.
+
+### Changed
+
+- Under steady writes, `calque serve` and `calque dev` no longer start a
+  re-cut's brotli encode when the next re-cut is due before it would end and
+  would cancel it, so the server stops spending CPU on encodes it then throws
+  away. A skipped encode starts once writes slow enough for it to end first.
+  The log says `brotli encode deferred` when one is skipped and
+  `deferred brotli encode started` when it starts later.
+- `calque dev --metrics-port` listens on `--bind-address`, as the HTTP listener
+  does, so `calque dev` in a container whose ports the host publishes on its
+  loopback address serves `/metrics` there too.
+- Calque's acknowledgements to a source's replication slot no longer wait for a
+  WAL flush of their own, so the source database flushes its WAL less often for
+  each transaction Calque replicates.
+- A page keeps each live change stream open for 30 s instead of 1 s, so it
+  sends a change request about every 30 s instead of every second. A change
+  that commits while the page reopens its stream, and so waits for the next
+  one, happens about a thirtieth as often.
+- Under a partitioned scope, a page whose bindings name fewer tables than its
+  tenant's artifact holds now downloads only those tables from its tenant's
+  second such page on, as a source-wide scope's pages already did. The first
+  such page after each of the tenant's refreshes still downloads every table.
+
+### Fixed
+
+- Realtime changes no longer slow down while Calque's log grows in a database
+  Calque has just been set up on. PostgreSQL kept the plans it made while the
+  log was nearly empty, so each append, and after an early analyze each read
+  that delivers changes, went through the whole log until autovacuum next
+  analyzed it, often a minute or more later.
+- A snapshot build no longer fails with `snapshot build status has an invalid or
+  regressing timestamp` when the host's wall clock steps back, as NTP or a
+  Docker VM's time sync can do while `calque dev` or `calque serve` prepares a
+  table.
+- A preparation no longer leaves `FATAL: connection to client lost` in the
+  PostgreSQL log when it closes its temporary snapshot slot while PostgreSQL is
+  still sending on it.
+- `calque dev` and `calque serve` act on a SIGTERM at once while they move to the
+  next schema generation with PostgreSQL not answering, instead of exiting up to
+  19 s later with status 0. The 10 s stop bound starts at the signal, and a stop
+  that could not release the retired generation's lease exits with status 1.
+- `calque serve` and `calque dev` stop at once on SIGTERM while a page holds a
+  change stream open, such as the catch-up a page runs after a fence, instead of
+  waiting out the 10 s stop bound and exiting with status 1.
+- A request with a body that `calque serve` or `calque dev` refuses while its
+  source is not connected now gets the 503 answer. The connection used to be
+  reset, which a reverse proxy such as Caddy reported as a 502.
+
 ## 0.5.0 (2026-11-29)
 
 ### Breaking
