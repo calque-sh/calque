@@ -1505,15 +1505,15 @@ export function storedArtifactOf(
   };
 }
 
-/** Whether two stored artifacts are equal in every field, as the store asks. */
-function sameFields(left: StoredArtifact, right: StoredArtifact): boolean {
-  const fields = Object.entries(left);
+/** Whether two stored artifacts are equal in every field the store compares. */
+function sameArtifact(left: StoredArtifact, right: StoredArtifact): boolean {
   return (
-    fields.length === Object.keys(right).length &&
-    fields.every(
-      ([name, value]) =>
-        JSON.stringify(value) ===
-        JSON.stringify((right as unknown as Record<string, unknown>)[name]),
+    left.decodedSha256 === right.decodedSha256 &&
+    left.decodedBytes === right.decodedBytes &&
+    left.chunkBytes === right.chunkBytes &&
+    left.chunkSha256.length === right.chunkSha256.length &&
+    left.chunkSha256.every(
+      (digest, index) => digest === right.chunkSha256[index],
     )
   );
 }
@@ -1630,7 +1630,7 @@ export class FakeRowStore implements RowStore {
     if (
       !stored ||
       stored.keyId !== key.keyId ||
-      !sameFields(stored.artifact, artifact)
+      !sameArtifact(stored.artifact, artifact)
     )
       return Promise.resolve(undefined);
     this.held += 1;

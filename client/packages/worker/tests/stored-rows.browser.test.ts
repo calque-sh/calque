@@ -300,18 +300,10 @@ describe("the stored copy", () => {
     const root = await navigator.storage.getDirectory();
     const directory = await root.getDirectoryHandle(STORED_ROWS_DIRECTORY);
     const handle = await directory.getFileHandle(STORED_ROWS_RECORD);
-    const { version, keyId, dataFile, ...stored } = JSON.parse(
-      await (await handle.getFile()).text(),
-    ) as Record<string, unknown>;
+    const stored = JSON.parse(await (await handle.getFile()).text()) as object;
     const writable = await handle.createWritable();
     await writable.write(
-      JSON.stringify({
-        version,
-        keyId,
-        dataFile,
-        artifactId: "artifact-a",
-        ...stored,
-      }),
+      JSON.stringify({ ...stored, artifactId: "artifact-a" }),
     );
     await writable.close();
 
