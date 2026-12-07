@@ -674,11 +674,12 @@ single canonical cursor stops being single.
   listener does. Clients see a dropped connection and reconnect. Nothing waits
   for them.
 - **TLS behind the edge.** Caddy terminates the browser's TLS. The server
-  speaks plaintext HTTP and binds `0.0.0.0` inside the composition, and the
-  hops behind the edge are plaintext (see "How the server reaches PostgreSQL,
-  and why it is not by name"). A proxy other than Caddy has to forward exactly
-  the `Host` the server expects: the check stays one byte-equal comparison,
-  so anything else is refused on purpose.
+  speaks plaintext HTTP/1.1 and binds `0.0.0.0` inside the composition, and
+  the hops behind the edge are plaintext (see "How the server reaches
+  PostgreSQL, and why it is not by name"). A proxy other than Caddy has to
+  reach it over HTTP/1.1, since it does not answer HTTP/2, and forward exactly
+  the `Host` the server expects: the check stays one byte-equal comparison, so
+  anything else is refused on purpose.
 - **Secret management.** Credentials come from the environment. Where that
   environment comes from — a secret manager, a file with mode 0600, an
   operator's shell — is the deployment's problem and not this file's. The
@@ -1386,7 +1387,8 @@ cost grows with the writes: at 100k rows the median cold load after a
 and 760.7 ms with no tail. A re-cut at 1/32 brought them to 750.6 ms and
 755.1 ms.
 
-Live updates pay for it. At normal priority each re-cut took about 41 s
+Live updates pay for it. In those runs, made before the brotli encode ran
+in parts on several threads, each re-cut at normal priority took about 41 s
 of calque's CPU, most of it in the zstd-19 and brotli encodes, and with
 re-cuts back to back the page's median commit to stable paint rose from
 15.8 ms to 20.3 ms. In the background class, with a re-cut every 30 s, it
