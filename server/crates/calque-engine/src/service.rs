@@ -467,6 +467,7 @@ pub fn metrics_router(metrics: OperationsMetrics, binding: HttpBinding) -> Route
             },
             enforce_metrics_host,
         ))
+        .layer(middleware::map_response(declare_nosniff))
 }
 
 async fn enforce_metrics_host(
@@ -510,10 +511,24 @@ fn protect_local_router(
         request_permits: Arc::new(Semaphore::new(max_inflight_requests)),
         body_bound,
     };
-    router.layer(middleware::from_fn_with_state(
-        policy,
-        enforce_local_request,
-    ))
+    router
+        .layer(middleware::from_fn_with_state(
+            policy,
+            enforce_local_request,
+        ))
+        .layer(middleware::map_response(declare_nosniff))
+}
+
+/// Calque can be served under the application's own origin, where a response
+/// a browser sniffed as HTML would run as the application's page. Every
+/// response declares `nosniff`, including axum's own `404` and `405` and the
+/// routes that set no headers of their own.
+async fn declare_nosniff(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .entry("x-content-type-options")
+        .or_insert(HeaderValue::from_static("nosniff"));
+    response
 }
 
 async fn enforce_local_request(
@@ -852,6 +867,181 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Served under the application's origin, an answer a browser read as
+    /// HTML would run as the application's page: every answer, whichever
+    /// layer or route made it, declares `nosniff`, and none is HTML.
+    #[tokio::test]
+    async fn every_answer_declares_nosniff_and_none_is_html() {
+        let routes = control_router(
+            LocalSourceHealth::for_test(true),
+            OperationsMetrics::new(),
+            Arc::new(|| Ok(())),
+        )
+        // A route that sets no header of its own, as the fence and tenant
+        // routes answer.
+        .route(
+            "/v1/bare",
+            get(|| async { axum::Json(serde_json::json!({ "code": "BARE" })) }),
+        );
+        let app = protect_local_router(
+            routes,
+            LocalSourceHealth::for_test(true),
+            HttpBinding::loopback(8787).unwrap(),
+            [AllowedOrigin::parse("http://127.0.0.1:5173").unwrap()],
+            DEFAULT_MAX_INFLIGHT_REQUESTS,
+        );
+        let host = "127.0.0.1:8787";
+        let allowed = Some("http://127.0.0.1:5173");
+        let cases = [
+            (Method::GET, "/v1/bare", host, None, StatusCode::OK),
+            (Method::GET, "/readyz", host, None, StatusCode::NO_CONTENT),
+            (Method::GET, "/nowhere", host, None, StatusCode::NOT_FOUND),
+            (
+                Method::POST,
+                "/readyz",
+                host,
+                None,
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            (
+                Method::GET,
+                "/readyz",
+                "localhost:8787",
+                None,
+                StatusCode::MISDIRECTED_REQUEST,
+            ),
+            (
+                Method::GET,
+                "/readyz",
+                host,
+                Some("https://elsewhere.example"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Method::OPTIONS,
+                "/v1/bare",
+                host,
+                allowed,
+                StatusCode::NO_CONTENT,
+            ),
+            (Method::GET, "/v1/bare", host, allowed, StatusCode::OK),
+        ];
+        for (method, path, host, origin, status) in cases {
+            let mut request = axum::http::Request::builder()
+                .method(method.clone())
+                .uri(path)
+                .header(header::HOST, host);
+            if let Some(origin) = origin {
+                request = request.header(header::ORIGIN, origin);
+            }
+            if method == Method::OPTIONS {
+                request = request.header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST");
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{method} {path} from {origin:?}");
+            assert_declares_nosniff_and_is_not_html(
+                &response,
+                &format!("{method} {path} from {origin:?}"),
+            );
+        }
+        // The metrics listener is never on the application's origin, but it
+        // declares the same, its own 404 and 405 included.
+        let cases = [
+            (Method::GET, "/metrics", "127.0.0.1:8788", StatusCode::OK),
+            (
+                Method::GET,
+                "/nowhere",
+                "127.0.0.1:8788",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                Method::POST,
+                "/metrics",
+                "127.0.0.1:8788",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            (
+                Method::GET,
+                "/metrics",
+                "localhost:8788",
+                StatusCode::MISDIRECTED_REQUEST,
+            ),
+        ];
+        for (method, path, host, status) in cases {
+            let response = metrics_listener()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(method.clone())
+                        .uri(path)
+                        .header(header::HOST, host)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                status,
+                "metrics {method} {path} at {host}"
+            );
+            assert_declares_nosniff_and_is_not_html(
+                &response,
+                &format!("metrics {method} {path} at {host}"),
+            );
+        }
+        // Through the entry point `calque serve` and `calque dev` use, with
+        // the routes between generations swapped in.
+        let token = crate::SecretToken::generate().unwrap();
+        let routes = GenerationRoutes::new(moving_routes(MovingBackend::new(
+            crate::LocalCredentialPolicy::DevelopmentSharedBearer {
+                token: *token.as_bytes(),
+                principal: authz::Principal::new(
+                    crate::LOCAL_DEVELOPMENT_SUBJECT,
+                    std::collections::BTreeMap::new(),
+                )
+                .unwrap(),
+            },
+            1,
+            crate::BetweenGenerations::Preparing,
+        )));
+        let switched = switched_local_router(
+            routes,
+            HttpBinding::loopback(8787).unwrap(),
+            [AllowedOrigin::parse("http://127.0.0.1:5173").unwrap()],
+            DEFAULT_MAX_INFLIGHT_REQUESTS,
+        );
+        for (path, status) in [
+            ("/healthz", StatusCode::NO_CONTENT),
+            ("/readyz", StatusCode::SERVICE_UNAVAILABLE),
+            ("/v1/tenants", StatusCode::SERVICE_UNAVAILABLE),
+            ("/elsewhere", StatusCode::NOT_FOUND),
+        ] {
+            let response = switched.clone().oneshot(request(path)).await.unwrap();
+            assert_eq!(response.status(), status, "switched {path}");
+            assert_declares_nosniff_and_is_not_html(&response, &format!("switched {path}"));
+        }
+    }
+
+    fn assert_declares_nosniff_and_is_not_html(response: &Response, label: &str) {
+        assert_eq!(
+            response.headers().get("x-content-type-options"),
+            Some(&HeaderValue::from_static("nosniff")),
+            "{label}"
+        );
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .map(|value| value.to_str().unwrap().to_ascii_lowercase());
+        assert!(
+            !content_type.as_deref().unwrap_or_default().contains("html"),
+            "{label} answered {content_type:?}"
+        );
     }
 
     async fn refused_over_tcp(declared: usize, body: &[u8]) -> (bool, String) {

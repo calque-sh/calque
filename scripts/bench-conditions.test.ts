@@ -109,7 +109,7 @@ test("every sample record names its dataset, network profile and page", () => {
         binarySha256: CADDY.binarySha256,
         protocols: ["h1", "h2"],
         syncEncode: false,
-        sameOrigin: false,
+        sameOrigin: true,
       },
     },
   });
@@ -157,7 +157,7 @@ test("a cold sample's own network ledger survives its conditions", () => {
         binarySha256: CADDY.binarySha256,
         protocols: ["h1", "h2"],
         syncEncode: false,
-        sameOrigin: false,
+        sameOrigin: true,
       },
     },
   });

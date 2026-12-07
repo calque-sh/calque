@@ -8,7 +8,8 @@ All commands keep PostgreSQL credentials out of argv.
 
 `docker-compose.selfhost.yml` is the deployment: PostgreSQL 18, an
 S3-compatible object store, `calque serve` from the repository's
-`Dockerfile`, and Caddy terminating TLS in front of it. The other compose file,
+`Dockerfile`, and Caddy terminating TLS in front of it and of the application,
+which serve on one origin with Calque under `/_calque/`. The other compose file,
 `docker-compose.yml`, is the development one: one PostgreSQL for `pnpm demo`,
 no server, a committed password. It is not a deployment and may not be turned
 into one, because it would put a committed secret on the deployment path.
@@ -21,7 +22,7 @@ into one, because it would put a committed secret on the deployment path.
 | `objectstore` | MinIO (`pgsty/minio`), digest-pinned | The S3-compatible provider the published artifacts live in, on the `objectstore-data` volume. This is why the deployment does not use the filesystem store: artifact bytes have to outlive every container in the file. |
 | `objectstore-init` | the same image | Creates the bucket with `mc mb --ignore-existing` and exits. `calque serve` never creates a bucket: provisioning storage is an operator action, and a server that creates its own bucket answers a mistyped bucket name by starting somewhere empty. |
 | `calque` | built from `Dockerfile` | `calque serve`, reading the manifest mounted at `/etc/calque/calque.config.json` and keeping its private state on the `calque-state` volume. Recovery units go on the `calque-recovery` volume, at `/recovery`: see "Backup and restore against the composition". |
-| `caddy` | Caddy 2.11.4, digest-pinned | The TLS edge, and the only way a browser reaches the server: see "TLS at the edge". Its certificates and local CA are on the `caddy-data` volume. |
+| `caddy` | Caddy 2.11.4, digest-pinned | The TLS edge, and the only way a browser reaches the server: it forwards `/_calque/` to the server and every other path to the application, `CALQUE_SELFHOST_APP_UPSTREAM`. See "TLS at the edge". Its certificates and local CA are on the `caddy-data` volume. |
 
 #### How the server reaches PostgreSQL, and why it is not by name
 
@@ -120,7 +121,7 @@ auth_method = 'trust'` returning no rows is the check.
 | `CALQUE_SELFHOST_DB_ROLE` | `calque_sync` | The least-privilege `LOGIN REPLICATION` role the server connects as, created by `docker/selfhost-postgres-init`. |
 | `CALQUE_SELFHOST_DB_PASSWORD` | *required* | Its password, quoted into SQL by `format()`'s `%L`. It is also interpolated into a URL query value, so it must be URL-safe: hexadecimal is the safe shape, as for the object-store keys. |
 | `CALQUE_SELFHOST_POSTGRES_PORT` | `25452` | Published on `127.0.0.1` for the operator: enrollment inspection, seeding, backup. |
-| `CALQUE_SELFHOST_PUBLIC_HOST` | `localhost` | The one name browsers use. Caddy serves only this name and takes its certificate for it; the server answers exactly this `Host` and builds every artifact and change URL on `https://<it>:<HTTPS port>/`. |
+| `CALQUE_SELFHOST_PUBLIC_HOST` | `localhost` | The one name browsers use. Caddy serves only this name and takes its certificate for it; the server answers exactly this `Host` and builds every artifact and change URL on `https://<it>:<HTTPS port>/_calque/`. |
 | `CALQUE_SELFHOST_HTTPS_PORT` | `8443` | The edge's published port. A real host uses `443`. |
 | `CALQUE_SELFHOST_HTTPS_ADDRESS` | `127.0.0.1` | The interface the edge is published on. A real host uses `0.0.0.0`. |
 | `CALQUE_SELFHOST_HTTP_PORT` | `8787` | The server's own plaintext listener, published on `127.0.0.1` for the operator's probes. A probe there sends `Host: <public host>`; a browser sent there is refused with `421`. |
@@ -130,7 +131,9 @@ auth_method = 'trust'` returning no rows is the check.
 | `CALQUE_SELFHOST_CONFIG` | *required* | Absolute path to the `calque.config.json` that `calque init` produced. Its `sources[].databaseUrlEnv` must be `CALQUE_DATABASE_URL`, which is `init`'s default. |
 | `CALQUE_SELFHOST_GRANT_AUDIENCE` | *required* | The audience every dataset grant must carry. |
 | `CALQUE_SELFHOST_GRANT_VERIFICATION_KEY` | *required* | The JSON verification-key object. `calque serve` verifies grants and mints none; the application backend that issues them owns the private half. |
-| `CALQUE_SELFHOST_ALLOWED_ORIGIN` | `http://127.0.0.1:5173` | The one browser origin allowed to call the server: an HTTPS origin, or a loopback one over HTTP. `calque serve` refuses to start on a plaintext origin elsewhere. |
+| `CALQUE_SELFHOST_APP_UPSTREAM` | `app:8080` | Where the edge forwards every path outside `/_calque/`: the application's own server, as a Caddy upstream address. The default is a service named `app` on the composition's network, which the operator adds; until it exists those paths answer `502`. |
+| `CALQUE_SELFHOST_ALLOWED_ORIGIN` | `https://<public host>:<HTTPS port>` | The one browser origin allowed to call the server, the edge's own by default: an HTTPS origin, or a loopback one over HTTP. `calque serve` refuses to start on a plaintext origin elsewhere. Chrome sends `Origin` on a same-origin `POST`, so the application's origin is listed even when it is the edge's. |
+| `CALQUE_SELFHOST_PUBLIC_BASE_URL` | `https://<public host>:<HTTPS port>/_calque/` | The server's `--public-base-url`, on which it builds every artifact and change URL. Set it only when the page is served from somewhere other than the edge, as the self-host walk's dev server is. |
 | `CALQUE_SELFHOST_IMAGE` | `calque:selfhost` | The tag the built image gets. |
 | `CALQUE_S3_BUCKET` | `calque-artifacts` | The bucket. |
 | `CALQUE_S3_PREFIX` | `calque` | The key prefix inside it, so one bucket can hold more than one deployment. |
@@ -196,13 +199,56 @@ it.
 ### TLS at the edge
 
 Every browser request — bootstrap, artifact objects, the change stream and
-mutations — goes to `https://<CALQUE_SELFHOST_PUBLIC_HOST>:<CALQUE_SELFHOST_HTTPS_PORT>/`,
-where the `caddy` service terminates TLS and forwards it to `calque serve` on
-the compose network. The compose file passes that address to the server as
-`--public-base-url`, so every artifact and change URL a plan carries names the
-edge, and the startup line `Calque serve is ready at https://localhost:8443/`
-says which address it is. `calque serve` refuses a public base URL that is
-plaintext anywhere but `127.0.0.1`, because those URLs carry a capability.
+mutations — goes to `https://<CALQUE_SELFHOST_PUBLIC_HOST>:<CALQUE_SELFHOST_HTTPS_PORT>/_calque/`,
+where the `caddy` service terminates TLS, strips `/_calque`, and forwards it to
+`calque serve` on the compose network. Every other path on that origin goes to
+the application, `CALQUE_SELFHOST_APP_UPSTREAM`. The compose file passes
+`/_calque/` on the edge to the server as `--public-base-url`, so every artifact
+and change URL a plan carries names it, and the startup line
+`Calque serve is ready at https://localhost:8443/_calque/` says which address
+it is. `calque serve` refuses a public base URL that is plaintext anywhere but
+`127.0.0.1`, because those URLs carry a capability.
+
+The page and Calque share one origin so the browser fetches the artifact over
+the connection that brought the page instead of opening a second one, and sends
+no CORS preflight before the change stream. Any edge can do what the
+composition's Caddy does (`docker/selfhost-caddy/Caddyfile`):
+
+- Forward the path prefix `/_calque/` to `calque serve` over HTTP/1.1 with
+  the prefix stripped, and the client's `endpoint` is `"/_calque/"`.
+- Drop the `Cookie` header. The application's cookies are sent to every path
+  of its origin; `calque serve` reads none, and they have no reason to reach
+  it.
+- Send the public host as `Host`, without a port; see below.
+- Pass calque's responses back unmodified: every response header,
+  `X-Calque-Registers-Writes` among them, which lets a page write without
+  reopening its change stream, and the change stream's body unbuffered, as
+  its `X-Accel-Buffering: no` asks.
+- Keep the `cap` query parameter out of every log under `/_calque/`, the
+  error log included. An artifact URL carries its capability there, so a log
+  line that holds it holds a working capability until it expires. Caddy logs
+  no access unless a `log` directive asks for it, but its error log records
+  the request of a response it could not proxy, such as a `502` while the
+  server restarts. The composition's Caddyfile deletes `cap` from what Caddy's
+  default logger records. A site's own `log` directive, the usual way to add
+  an access log, has an encoder of its own, and needs the same filter:
+
+  ```caddyfile
+  log {
+  	format filter {
+  		request>uri query {
+  			delete cap
+  		}
+  	}
+  }
+  ```
+- List the application's origin in `--allow-origin`. Chrome sends `Origin` on
+  a same-origin `POST`, and the server refuses an unlisted one with `403`.
+
+Every response `calque serve` sends carries `X-Content-Type-Options: nosniff`,
+and none is HTML, so nothing it answers on the application's origin can be
+read by a browser as a page or a script. The one response without the header
+is the empty refusal of a request head that cannot be parsed.
 
 Caddy picks the certificate from the name (`docker/selfhost-caddy/Caddyfile`):
 
@@ -213,7 +259,7 @@ Caddy picks the certificate from the name (`docker/selfhost-caddy/Caddyfile`):
   ```sh
   docker compose -f docker-compose.selfhost.yml exec -T caddy \
     cat /data/caddy/pki/authorities/local/root.crt > caddy-root.crt
-  curl --cacert caddy-root.crt "https://localhost:${CALQUE_SELFHOST_HTTPS_PORT:-8443}/readyz"
+  curl --cacert caddy-root.crt "https://localhost:${CALQUE_SELFHOST_HTTPS_PORT:-8443}/_calque/readyz"
   ```
 
   Import `caddy-root.crt` as a trusted root into the store the browser reads:
@@ -236,6 +282,14 @@ Neither the edge nor that listener serves `/metrics`: the scrape is on the
 metrics listener's own loopback port, `CALQUE_SELFHOST_METRICS_PORT`.
 The application's origin, `CALQUE_SELFHOST_ALLOWED_ORIGIN`, has to be HTTPS
 unless it is loopback.
+
+Calque can still run on a host of its own, with the application served
+elsewhere: keep `CALQUE_SELFHOST_PUBLIC_BASE_URL` at its default, set
+`CALQUE_SELFHOST_ALLOWED_ORIGIN` to the application's origin, and point the
+client's `endpoint` at `https://<public host>/_calque/`. The browser then opens
+a second connection for the artifact and sends a CORS preflight before its
+first change-stream request. A page whose `endpoint` is still the edge's root
+reaches the application's upstream and gets `502`.
 
 ### Object store
 
@@ -482,9 +536,10 @@ docker compose -f docker-compose.selfhost.yml logs calque   # object_store=s3, r
 
 Then fetch the edge's root and check the edge, as "TLS at the edge" shows.
 
-The end-to-end that does all of this from a clean state, drives a
-headless-Chromium page through `createSyncClient` against the containerized
-server over the HTTPS edge, applies a source change, watches the page
+The end-to-end that does all of this from a clean state, serves a page of its
+own as the `app` service behind the edge, drives it in headless Chromium
+through `createSyncClient` against the containerized server under the page's
+origin, applies a source change, watches the page
 advance, writes a row through the generated facade and waits for its CDC
 echo, and tears everything down, is:
 
@@ -496,8 +551,8 @@ It fails loudly rather than passing on a filesystem fallback: it asserts
 `object_store=s3` in the startup contract, that the composition's bucket holds
 objects under the configured prefix, and that the container's own
 `state/objects` tree holds none. It asserts that every request the browser
-sent for the page went to the edge, and that a grant without the write
-capability gets a 404. Its own requests to the edge trust only
+sent for the page went to the edge's one origin, every artifact under
+`/_calque/`, and that a grant without the write capability gets a 404. Its own requests to the edge trust only
 Caddy's local root and check the name. Its Chromium trusts that root through a
 private NSS database on Linux. On macOS, where trusting a root means changing
 the login keychain, it verifies the chain the edge presents against the root
@@ -680,6 +735,10 @@ single canonical cursor stops being single.
   reach it over HTTP/1.1, since it does not answer HTTP/2, and forward exactly
   the `Host` the server expects: the check stays one byte-equal comparison, so
   anything else is refused on purpose.
+- **The application.** The edge forwards to it and serves nothing of its own.
+  The application, its backend that issues grants, and their deployment are
+  the operator's; the composition names them only through
+  `CALQUE_SELFHOST_APP_UPSTREAM`.
 - **Secret management.** Credentials come from the environment. Where that
   environment comes from — a secret manager, a file with mode 0600, an
   operator's shell — is the deployment's problem and not this file's. The

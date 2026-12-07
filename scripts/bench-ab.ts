@@ -319,6 +319,26 @@ function samplesOf(
   }
 }
 
+/** The bench arguments that choose where the sync server is served. */
+const TOPOLOGY_ARGUMENTS: readonly string[] = [
+  "--no-edge",
+  "--own-origin",
+  "--same-origin",
+];
+
+/**
+ * Where a run served the sync server, as its summary's edge record says: a
+ * record without `sameOrigin` predates the page's origin as the default, and
+ * gave the sync server its own.
+ */
+function topology(directory: string): string {
+  const edge = field(json(join(directory, "summary.json")), "plan", "edge");
+  if (edge === null || edge === undefined) return "no edge";
+  return field(edge, "sameOrigin") === true
+    ? "the page's origin"
+    : "its own origin";
+}
+
 /** Whether a run's preparations read a first complete set (`--first-set`). */
 function readsFirstSet(directory: string): boolean {
   const first = sampleRecord(directory, "prepare-0");
@@ -454,8 +474,8 @@ export function engagementMissed(
   if (cold.some(({ sample }) => field(sample, "milestones", "readyAt") == null))
     missed.push("a judged sample recorded no coldLoad.readyAt");
   const pageOrigin = field(summary, "result", "candidate", "pageOrigin");
-  // The sync server's base URL, which under --same-origin is a path on the
-  // page's origin; a run recorded before that names only its origin.
+  // The sync server's base URL, a path on the page's origin unless the run
+  // took --own-origin; a run recorded before the base names only its origin.
   const base = String(
     field(summary, "result", "candidate", "syncBase") ??
       field(summary, "result", "candidate", "syncOrigin"),
@@ -1080,6 +1100,7 @@ export function judgeAb(
   const byArm = perArm<number[][]>(() => []);
   const rates = perArm<number[]>(() => []);
   const invalids = new Map<string, number>();
+  const topologies = perArm<Set<string>>(() => new Set());
   const rerunAs = new Map(
     record.blocks.flatMap((block, index) =>
       block.replaces === undefined ? [] : [[block.replaces, index + 1]],
@@ -1115,6 +1136,7 @@ export function judgeAb(
     const samples = metricSamples(block.run, metric, record.samples);
     const values = samples.map((sample) => sample.value);
     byArm.get(block.arm)?.push(values);
+    topologies.get(block.arm)?.add(topology(block.run));
     const rate = writerRate(block.run);
     if (rate !== null) rates.get(block.arm)?.push(rate);
     const notPass = samples.filter(
@@ -1162,6 +1184,31 @@ export function judgeAb(
   ) {
     line("B against A: no reading, an arm has no result");
     return `${lines.join("\n")}\n`;
+  }
+  // Calque under the page's origin paints a shaped first visit about 119 ms
+  // sooner than on its own. Arms that differ there without asking to would
+  // credit that to the build.
+  const servedAt = (arm: string) =>
+    [...(topologies.get(arm) ?? [])].join(" and ");
+  const asked = (arm: "A" | "B") =>
+    (argvOf.get(arm) ?? [])
+      .filter((argument) => TOPOLOGY_ARGUMENTS.includes(argument))
+      .sort()
+      .join(" ");
+  if (
+    new Set([...(topologies.get("A") ?? []), ...(topologies.get("B") ?? [])])
+      .size > 1
+  ) {
+    const places = `(A: ${servedAt("A")}, B: ${servedAt("B")})`;
+    if (asked("A") === asked("B")) {
+      line(
+        `B against A: no reading, the arms served the sync server at different places their arguments do not ask for ${places}`,
+      );
+      return `${lines.join("\n")}\n`;
+    }
+    line(
+      `The arms served the sync server at different places, as their arguments ask ${places}.`,
+    );
   }
   const reading = compareBlocks(byArm.get("A") ?? [], byArm.get("B") ?? []);
   line(

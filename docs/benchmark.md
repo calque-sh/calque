@@ -5,7 +5,8 @@ content-v1, a cut of the incident-operations fixture whose text columns hold dra
 rather than padding, and has a release `calque dev` prepare its seven tables.
 Chrome for Testing then loads the incident-operations page under Chrome's
 emulation of a 100 Mbit/s link with 30 ms of latency, reaching `calque dev`
-through Caddy over TLS and HTTP/2, the edge the self-hosted composition uses.
+through Caddy over TLS and HTTP/2 under the page's own origin, at `/_calque/`,
+as the self-hosted composition's edge serves `calque serve`.
 `calque serve`'s grant verification and S3 store are not in the measured path.
 Each cold sample is a new browser process with an empty cache, and ends at the
 first presented frame that matches the reference picture of the complete page
@@ -29,7 +30,11 @@ round trip (`--network shaped:100/30`), also directional. Of the 335 ms
 between them, about 75 ms is the page's own connection setup, 73 ms a second
 cold connection, to calque's origin, for the artifact, and about 186 ms slow
 start, with the page's scripts sharing the link. The artifact's decode ended
-within 3 ms of its last byte under both.
+within 3 ms of its last byte under both. Those runs, and the published run
+below, gave calque an origin of its own. Under the page's origin the artifact
+comes over the page's connection, already warm: on the same laptop the
+shaped first visit then painted about 119 ms sooner at the median, also
+directional, and the bench has served calque there by default since.
 
 ## The published run
 
@@ -162,7 +167,7 @@ verdict.
 | `--network off` | No emulation. |
 | `--network shaped:<Mbit/s>/<RTT ms>` | Shape loopback in the kernel through `calque-netshape` instead, and emulate nothing in Chrome. The page server then renders no bootstrap plan into the page, since its own request to calque would cross the shaped link; `renderedPlan` in `conditions` and in the summary's `plan` records which it did. |
 | `--no-edge` | Reach the page and calque over plain HTTP/1.1, without Caddy. |
-| `--same-origin` | Serve calque under the page's origin, at `/_calque/` on the edge's page site, as the Vite plugin serves `calque dev`, so the browser reaches the page and calque over one connection. Calque then has no edge port of its own, and the shaper shapes the page's alone. |
+| `--own-origin` | Give the sync server an edge port, and an origin, of its own, instead of serving calque at `/_calque/` on the edge's page site. The browser then opens a second connection for the artifact and sends a CORS preflight before its first change request, and the shaper shapes both ports. A run of another sync server takes it, and a comparison passes it to every system's run, calque's included. |
 | `--diagnostic` | Traced samples also record `blink.user_timing`, which carries the engine worker's marks, and V8's sampling profiler, and save their raw trace as `samples/traced-<n>.trace.json`; the state's `objects/` is copied into the run's directory after the last preparation. The realtime session traces its first 10 judged probes the same way into `samples/realtime.trace.json`, with the page built with source maps, and `pnpm bench:profile <run directory>` reads it: where the page's threads spent their time, and each probe's steps from its commit to its frame. |
 | `--realtime-only` | One preparation and the realtime session, without cold samples. |
 | `--background-clients <n>` | With `--realtime-only`: once the page has painted, n clients each bootstrap a plan and follow the change stream while the load and the probes run, on calque's default bounds. The session's record keeps their report. On macOS the session is void, and the clients stop, if the host denies a request for network memory or has half its mbuf pool in use. |
@@ -180,13 +185,13 @@ verdict.
 | `--postgres-bin <dir>` | Run PostgreSQL 18 from the binaries in `dir`, in a temporary cluster with the container's superuser, database, flags and `docker/postgres-init`, for a host whose Docker does not answer. |
 
 A run under `--diagnostic`, `--network shaped:…`, `--realtime-only`,
-`--postgres-bin`, `--no-edge`, `--same-origin`, `--background-clients`,
+`--postgres-bin`, `--no-edge`, `--own-origin`, `--background-clients`,
 `--background-qos`, `--load-rate`, `--tail`, `--recut-tail-ratio`,
 `--recut-min-interval`, `--recut-keep-ratio`, `--no-stored-rows`,
 `--returning`, `--between-visits` or `--schema-change` is never judged: its
 `passes` is false whatever its rows say, its summary is labeled directional
 with the reasons, and its run id carries a suffix for each (`-diagnostic`,
-`-shaped`, `-realtime`, `-native-postgres`, `-no-edge`, `-same-origin`,
+`-shaped`, `-realtime`, `-native-postgres`, `-no-edge`, `-own-origin`,
 `-background-<n>`, `-utility`, `-load-<tx/s>`, `-tail-<transactions>`,
 `-recut-ratio-<ratio>`, `-recut-interval-<seconds>`, `-keep-ratio-<ratio>`,
 `-no-stored-rows`, `-returning`, `-between-<transactions>`, `-schema-<case>`).

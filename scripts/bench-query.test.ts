@@ -176,7 +176,7 @@ test("wire bytes are filed by the route a request asked", () => {
       total: 10_240,
     },
   );
-  // Under --same-origin the candidate's base is the page's origin at
+  // By default the candidate's base is the page's origin at
   // /_calque, and the page's own requests stay the page's.
   assert.deepEqual(
     wireByPurpose(

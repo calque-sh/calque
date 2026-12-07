@@ -10,10 +10,11 @@
  * those ports, so every byte the browser moves crosses TLS, HTTP/2 and the
  * shaped link, while the hops from the edge to the page server and to
  * calque stay on unshaped loopback, as they stay on the composition's own
- * network. Under `--same-origin` calque has no port of its own: the page's
- * site serves it under `SAME_ORIGIN_PATH`, as the Vite plugin serves
- * `calque dev`, so the browser reaches both over one connection. The Caddy
- * binary is the pinned release `bench-caddy.ts` fetches.
+ * network. By default calque has no port of its own: the page's site serves
+ * it under `SAME_ORIGIN_PATH`, as the Vite plugin serves `calque dev` and a
+ * production edge serves `calque serve`, so the browser reaches both over one
+ * connection. Under `--own-origin` the sync server has a port of its own. The
+ * Caddy binary is the pinned release `bench-caddy.ts` fetches.
  */
 import { execFileSync } from "node:child_process";
 import { createHash, X509Certificate } from "node:crypto";
@@ -27,7 +28,7 @@ import { delay } from "./demo-process.ts";
 /** HTTP/1.1 and HTTP/2, as Caddy names them. */
 const EDGE_PROTOCOLS = ["h1", "h2"] as const;
 
-/** The path the page's site serves calque under, `--same-origin`'s. */
+/** The path the page's site serves calque under, unless `--own-origin`. */
 export const SAME_ORIGIN_PATH = "/_calque";
 
 /** The edge a run's records name, as `conditions.edge` and the plan's `edge`. */

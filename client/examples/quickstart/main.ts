@@ -2,7 +2,9 @@ import { createSyncClient } from "@calque/client";
 import { schema } from "./calque.generated.js";
 
 const client = createSyncClient({
-  endpoint: "https://localhost:8443/",
+  // Calque under the page's own origin: the dev server forwards /_calque/ to
+  // the composition's edge, as the application's edge does in production.
+  endpoint: "/_calque/",
   // The dev server serves the grant `calque-grant mint` wrote. In production,
   // your backend issues it.
   auth: async () => {

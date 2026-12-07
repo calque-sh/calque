@@ -317,5 +317,12 @@ Ed25519 key, serves a database over TLS that verifies its name, and runs
 behind HTTPS. It reads the publication its configuration names, so its role
 needs to own no table: the tables' owner creates the publication and grants
 the role the rows ([The role](postgresql.md#the-role)).
-[Self-hosting](self-host.md) walks it from a clean checkout, and
+
+Serve it the way the plugin does in development: under `/_calque/` on your
+application's own origin. Your edge forwards that path to `calque serve` with
+the prefix stripped, and the page's `endpoint` stays `"/_calque/"`. On one
+origin the browser fetches the working set over the connection that brought
+the page, and sends no CORS preflight.
+[TLS at the edge](design/operations.md#tls-at-the-edge) lists what the edge
+has to do. [Self-hosting](self-host.md) walks it from a clean checkout, and
 [operations](design/operations.md) lists every setting.

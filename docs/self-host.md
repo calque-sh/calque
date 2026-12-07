@@ -3,14 +3,17 @@
 
 `docker-compose.selfhost.yml` runs PostgreSQL 18, an S3-compatible object
 store (MinIO), `calque serve` built from this repository's `Dockerfile`, and
-Caddy terminating TLS in front of it. The browser reaches Calque only through
-Caddy, over HTTPS.
+Caddy terminating TLS in front of it. Calque answers under `/_calque/` on the
+application's own origin: Caddy forwards that path to the server and every
+other path to the application, so the page loads Calque's data over the
+connection that brought the page, with no cross-origin request. In this walk
+the example page's dev server stands in for the application's edge and
+forwards `/_calque/` to Caddy.
 
 ## What you need
 
 You need what [Try it](../README.md#try-it) lists, plus
-`openssl` and `curl`, and on Linux NSS's `certutil` (`libnss3-tools` on Debian
-and Ubuntu). `calque inspect` and `calque init` below build with Rust, so you also need the
+`openssl` and `curl`. `calque inspect` and `calque init` below build with Rust, so you also need the
 Rust toolchain through rustup, a C compiler, and libpq with `pg_config` on
 `PATH` ([Building calque from source](development.md#building-calque-from-source)).
 Run everything from the repository root.
@@ -54,8 +57,14 @@ export CALQUE_SELFHOST_POSTGRES_SUPERUSER_PASSWORD="$(openssl rand -hex 16)" \
        CALQUE_S3_SECRET_KEY="$(openssl rand -hex 24)" \
        CALQUE_SELFHOST_GRANT_AUDIENCE=quickstart.example \
        CALQUE_SELFHOST_GRANT_VERIFICATION_KEY="$(node -p 'JSON.stringify(require("./grant.json").verificationKeyEnvironment)')" \
-       CALQUE_SELFHOST_CONFIG="$PWD/calque.config.json"
+       CALQUE_SELFHOST_CONFIG="$PWD/calque.config.json" \
+       CALQUE_SELFHOST_ALLOWED_ORIGIN=http://127.0.0.1:5173 \
+       CALQUE_SELFHOST_PUBLIC_BASE_URL=http://127.0.0.1:5173/_calque/
 ```
+
+The last two name the example page's origin. A deployment leaves them unset:
+they default to the edge's own origin, which serves the application, and
+`/_calque/` on it.
 
 ## The database
 
@@ -122,31 +131,30 @@ server is not ready.
 
 The plaintext port listens on loopback for the operator's probes and refuses
 a browser with 421; `/metrics` is served only on the metrics port,
-`curl http://127.0.0.1:8788/metrics`. The browser uses
-`https://localhost:8443/`, whose certificate comes from Caddy's own local CA.
-Take that CA's root out of the container and check the edge against it:
+`curl http://127.0.0.1:8788/metrics`. The edge is `https://localhost:8443/`,
+whose certificate comes from Caddy's own local CA, and Calque answers under
+its `/_calque/`. Take that CA's root out of the container and check the edge
+against it:
 
 ```sh
 docker compose -f docker-compose.selfhost.yml exec -T caddy \
   cat /data/caddy/pki/authorities/local/root.crt > caddy-root.crt
-curl --cacert caddy-root.crt -i "https://localhost:${CALQUE_SELFHOST_HTTPS_PORT:-8443}/readyz"
+curl --cacert caddy-root.crt -i "https://localhost:${CALQUE_SELFHOST_HTTPS_PORT:-8443}/_calque/readyz"
 ```
 
-A browser refuses the edge until it trusts `caddy-root.crt`. On macOS, add it
-to your login keychain as a trusted root, which asks for your password:
-`security add-trusted-cert -r trustRoot -k ~/Library/Keychains/login.keychain-db caddy-root.crt`.
-On Linux, add it to the NSS database Chrome reads, which Chrome creates on its
-first start:
-`certutil -d sql:$HOME/.pki/nssdb -A -t "C,," -n calque-quickstart -i caddy-root.crt`.
+The page's dev server verifies the edge against the same `caddy-root.crt`.
+Every other path on the edge goes to the application, `app:8080` unless
+`CALQUE_SELFHOST_APP_UPSTREAM` names another, and answers 502 until one runs
+there.
 
 ## The page
 
 The page's origin must be the one allowed origin,
-`CALQUE_SELFHOST_ALLOWED_ORIGIN` (`http://127.0.0.1:5173` unless you set it; an
-HTTP origin is accepted only on `localhost` or a loopback IP address, and any
-other host needs HTTPS). The example page in `client/examples/quickstart` is
-served from that origin. Build the packages and render the typed bindings for
-your tables into it:
+`CALQUE_SELFHOST_ALLOWED_ORIGIN`, which the settings above set to
+`http://127.0.0.1:5173` (an HTTP origin is accepted only on `localhost` or a
+loopback IP address, and any other host needs HTTPS). The example page in
+`client/examples/quickstart` is served from that origin. Build the packages and
+render the typed bindings for your tables into it:
 
 ```sh
 pnpm install && pnpm -r build
@@ -172,16 +180,15 @@ pnpm exec calque-grant mint --key-file grant-key.pem --key-id quickstart \
 
 Start the page. Its dev server serves the repository root's `grant.json` at
 `/grant.json` and reads it again on every request, so a grant minted later
-reaches the page without a restart. The page's endpoint is fixed at
-`https://localhost:8443/`, the edge's address with the default
-`CALQUE_SELFHOST_HTTPS_PORT`:
+reaches the page without a restart. The page's endpoint is `/_calque/` on its
+own origin, which the dev server forwards to `https://localhost:8443/_calque/`,
+the edge with the default `CALQUE_SELFHOST_HTTPS_PORT`:
 
 ```sh
 pnpm --filter @calque/quickstart dev
 ```
 
-Once your browser trusts `caddy-root.crt`, open `http://127.0.0.1:5173` in
-Chrome. The page shows the client's status and subscribes one live query to
+Open `http://127.0.0.1:5173` in Chrome. The page shows the client's status and subscribes one live query to
 every task, redrawing the list whenever its rows change, so a task written in
 PostgreSQL appears without a reload. Create the client the way the page's
 `main.ts` does, with your backend's grant in `auth`:
@@ -191,7 +198,8 @@ import { createSyncClient } from "@calque/client";
 import { schema } from "./calque.generated.js";
 
 const client = createSyncClient({
-  endpoint: "https://localhost:8443/",
+  // Calque under the page's own origin.
+  endpoint: "/_calque/",
   // The dev server serves the grant `calque-grant mint` wrote. In production,
   // your backend issues it.
   auth: async () => {
@@ -216,19 +224,20 @@ cases.
 `docker compose -p calque-selfhost down -v` removes the containers and every
 volume, including Caddy's CA; the next start makes a new root. It names the
 composition's project rather than its file, so it works in a shell without the
-exports above. Stop trusting the old root before the next walk overwrites
-`caddy-root.crt`: on macOS, `security remove-trusted-cert caddy-root.crt`,
-which withdraws the trust and leaves the certificate in the login keychain,
-untrusted; on Linux, `certutil -d sql:$HOME/.pki/nssdb -D -n calque-quickstart`.
+exports above.
 
 ## On a public server
 
 On a server with a public name, set `CALQUE_SELFHOST_PUBLIC_HOST` to it and
 publish the edge with `CALQUE_SELFHOST_HTTPS_ADDRESS=0.0.0.0
 CALQUE_SELFHOST_HTTPS_PORT=443`. Caddy then requests a certificate from a
-public ACME CA; that path has not been run yet.
+public ACME CA; that path has not been run yet. Add the application to the
+composition as a service named `app` listening on 8080, or name its address
+in `CALQUE_SELFHOST_APP_UPSTREAM`, and leave `CALQUE_SELFHOST_ALLOWED_ORIGIN`
+and `CALQUE_SELFHOST_PUBLIC_BASE_URL` unset: the edge then serves the
+application and Calque on one origin.
 [`docs/design/operations.md`](design/operations.md) has every variable,
 the TLS edge, backup and restore under the S3 store, and what the composition
 does not provide. `pnpm selfhost:e2e` brings the same composition up
-unattended from a clean state and drives a page of its own in headless Chromium
-through the edge.
+unattended from a clean state, with a page of its own as the `app` service, and
+drives it in headless Chromium through the edge.

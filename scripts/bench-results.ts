@@ -557,8 +557,8 @@ function originOf(url: string): string | null {
 }
 
 /**
- * Whether a URL's href lies under the sync server's base URL: the candidate's
- * own origin, or under `--same-origin` a path on the page's origin.
+ * Whether a URL's href lies under the sync server's base URL: a path on the
+ * page's origin, or under `--own-origin` the candidate's own origin.
  */
 export function underSyncBase(
   syncBase: string | null,

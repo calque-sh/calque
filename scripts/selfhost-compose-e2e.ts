@@ -10,13 +10,15 @@
  * upgraded server and holds PostgreSQL's rows. The published release, started
  * again, must refuse the state this tree wrote when the two record different
  * state formats. A headless-Chromium page then drives `createSyncClient`
- * against the Caddy TLS edge: a source change reaches the page, and a write
- * through the generated facade is confirmed by its CDC echo. It then recreates
- * `postgres` under the running server, stops, recreates and kills the server,
- * and backs the deployment up and restores it under the S3 store. Every browser
- * request must go through the edge, the artifact objects must be in the bucket
- * and not the container's filesystem, and the page must read them through the
- * edge. It prints one JSON outcome and exits non-zero on any failure.
+ * against the Caddy TLS edge, which serves the page itself from an `app`
+ * service and Calque under `/_calque/` on the same origin: a source change
+ * reaches the page, and a write through the generated facade is confirmed by
+ * its CDC echo. It then recreates `postgres` under the running server, stops,
+ * recreates and kills the server, and backs the deployment up and restores it
+ * under the S3 store. Every browser request must go to the edge's one origin,
+ * the artifact objects must be in the bucket and not the container's
+ * filesystem, and the page must read them under `/_calque/`. It prints one
+ * JSON outcome and exits non-zero on any failure.
  *
  * Usage: `pnpm selfhost:e2e`. Requires Docker, a Rust toolchain, npm and the
  * registries the published image and client come from, and on Linux NSS's
@@ -30,7 +32,7 @@ import {
   randomUUID,
   X509Certificate,
 } from "node:crypto";
-import { createServer, request as httpRequest } from "node:http";
+import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { connect as tlsConnect, type DetailedPeerCertificate } from "node:tls";
 import {
@@ -43,11 +45,11 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, extname, join, normalize, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import type { Browser, Page } from "playwright";
-import { MIME, run } from "./lib/serve-e2e.ts";
+import { run } from "./lib/serve-e2e.ts";
 import { CARGO_TARGET_ARGUMENTS } from "./lib/cargo-target.ts";
 import { reservedPort } from "./lib/ports.ts";
 
@@ -82,6 +84,11 @@ const composeFile = join(root, "docker-compose.selfhost.yml");
 const pageRoot = join(root, "target/client-selfhost-compose");
 const runId = randomUUID().replaceAll("-", "").slice(0, 12);
 const workDirectory = join(root, "target/selfhost-compose", runId);
+/**
+ * The run's application: the `app` service the composition's edge forwards
+ * every path outside `/_calque/` to, serving the built pages.
+ */
+const appComposeFile = join(workDirectory, "app.yml");
 const project = `calque-selfhost-e2e-${runId}`;
 const READY_TIMEOUT_MS = 300_000;
 const CHANGE_TIMEOUT_MS = 60_000;
@@ -108,6 +115,7 @@ interface RunOutcome {
   readonly edge: string;
   readonly browserTrust: BrowserTrust["mode"];
   readonly browserOrigins: readonly string[];
+  readonly registeringStreams: number;
   readonly plaintextListenerBrowserHostStatus: number;
   readonly objectStore: "s3";
   readonly bucketObjects: number;
@@ -143,8 +151,53 @@ const projectEnvironment = {
 };
 let environment: Record<string, string> = { ...projectEnvironment };
 
+/** The composition's file, and the run's `app` once it is written. */
+function composeFiles(): string[] {
+  return [
+    "-f",
+    composeFile,
+    ...(existsSync(appComposeFile) ? ["-f", appComposeFile] : []),
+  ];
+}
+
+/**
+ * The `app` service: a file server in the edge's own pinned Caddy image over
+ * the built pages, on the composition's network, so the edge reaches it on
+ * Linux, Docker Desktop and Colima alike.
+ */
+function writeAppComposeFile(): void {
+  const image = /^ {2}caddy:\n {4}image: (\S+)$/mu.exec(
+    readFileSync(composeFile, "utf8"),
+  )?.[1];
+  if (image === undefined)
+    throw new Error(`${composeFile} names no image for its caddy service`);
+  writeFileSync(
+    appComposeFile,
+    `${JSON.stringify(
+      {
+        services: {
+          app: {
+            image,
+            command: [
+              "caddy",
+              "file-server",
+              "--root",
+              "/srv",
+              "--listen",
+              ":8080",
+            ],
+            volumes: [`${pageRoot}:/srv:ro`],
+          },
+        },
+      },
+      null,
+      2,
+    )}\n`,
+  );
+}
+
 function compose(...args: readonly string[]): string {
-  return run("docker", ["compose", "-f", composeFile, ...args], {
+  return run("docker", ["compose", ...composeFiles(), ...args], {
     env: environment,
   });
 }
@@ -159,13 +212,13 @@ function composeWithSecrets(
   secrets: Record<string, string>,
   ...args: readonly string[]
 ): string {
-  return run("docker", ["compose", "-f", composeFile, ...args], {
+  return run("docker", ["compose", ...composeFiles(), ...args], {
     env: { ...environment, ...secrets },
   });
 }
 
 function composeQuiet(...args: readonly string[]): void {
-  spawnSync("docker", ["compose", "-f", composeFile, ...args], {
+  spawnSync("docker", ["compose", ...composeFiles(), ...args], {
     cwd: root,
     encoding: "utf8",
     env: { ...process.env, ...environment },
@@ -228,8 +281,7 @@ function calqueRecovery(...args: readonly string[]): {
     "docker",
     [
       "compose",
-      "-f",
-      composeFile,
+      ...composeFiles(),
       "run",
       "--rm",
       "--no-deps",
@@ -267,8 +319,7 @@ function recoveryTar(args: readonly string[], input?: Buffer): Buffer {
     "docker",
     [
       "compose",
-      "-f",
-      composeFile,
+      ...composeFiles(),
       "run",
       "--rm",
       "--no-deps",
@@ -588,42 +639,6 @@ function byId<T extends readonly [number, ...unknown[]]>(
   return [...rows].sort((left, right) => left[0] - right[0]);
 }
 
-/**
- * The page's own origin, a plain static server rather than a proxy, so every
- * Calque request the page makes is cross-origin to the container, as in a
- * deployment.
- */
-function servePage(port: number): { close: () => Promise<void> } {
-  const server = createServer((request, response) => {
-    const requested = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
-    const relative = normalize(requested === "/" ? "/index.html" : requested);
-    const file = join(pageRoot, relative);
-    if (!file.startsWith(pageRoot)) {
-      response.writeHead(403).end();
-      return;
-    }
-    try {
-      const body = readFileSync(file);
-      // No COOP/COEP: the client needs no cross-origin isolation, and
-      // `require-corp` would only add a way for the cross-origin artifact
-      // fetch to fail for a reason the deployment does not have.
-      response.writeHead(200, {
-        "content-type": MIME[extname(file)] ?? "application/octet-stream",
-      });
-      response.end(body);
-    } catch {
-      response.writeHead(404).end();
-    }
-  });
-  server.listen(port, "127.0.0.1");
-  return {
-    close: () =>
-      new Promise<void>((done) => {
-        server.close(() => done());
-      }),
-  };
-}
-
 async function waitFor(
   what: string,
   timeoutMs: number,
@@ -656,6 +671,31 @@ interface EdgeResponse {
  * and the name `localhost`. It connects to the published loopback port and
  * sends the `Host` a browser would.
  */
+interface ReverseProxy {
+  readonly handler: "reverse_proxy";
+  readonly upstreams?: readonly { readonly dial?: string }[];
+  readonly headers?: { readonly request?: { readonly delete?: string[] } };
+}
+
+/** Every `reverse_proxy` handler in Caddy's JSON configuration that dials `upstream`. */
+function reverseProxiesTo(config: unknown, upstream: string): ReverseProxy[] {
+  const found: ReverseProxy[] = [];
+  const visit = (node: unknown): void => {
+    if (node === null || typeof node !== "object") return;
+    const values = Array.isArray(node) ? node : Object.values(node);
+    const proxy = node as Partial<ReverseProxy>;
+    if (
+      proxy.handler === "reverse_proxy" &&
+      proxy.upstreams?.some((target) => target.dial === upstream) === true
+    ) {
+      found.push(proxy as ReverseProxy);
+    }
+    values.forEach(visit);
+  };
+  visit(config);
+  return found;
+}
+
 async function edge(
   root: string,
   port: number,
@@ -823,10 +863,10 @@ async function main(): Promise<RunOutcome> {
   const httpsPort = await reservedPort();
   const postgresPort = await reservedPort();
   const s3Port = await reservedPort();
-  const pagePort = await reservedPort();
-  const pageOrigin = `http://127.0.0.1:${String(pagePort)}`;
   // What the browser addresses: the edge, never the server's own listener.
-  const serverBase = `https://${PUBLIC_HOST}:${String(httpsPort)}`;
+  // It serves the page, and Calque under /_calque/ on the page's origin.
+  const pageOrigin = `https://${PUBLIC_HOST}:${String(httpsPort)}`;
+  const calqueBase = `${pageOrigin}/_calque`;
 
   // The shared binding fixture, with the one field a deployment owns
   // rewritten: the environment variable that holds the connection string.
@@ -890,7 +930,6 @@ async function main(): Promise<RunOutcome> {
     CALQUE_S3_SECRET_KEY: hex(24),
     CALQUE_SELFHOST_CONFIG: manifestPath,
     CALQUE_SELFHOST_GRANT_AUDIENCE: "selfhost.e2e",
-    CALQUE_SELFHOST_ALLOWED_ORIGIN: pageOrigin,
     CALQUE_SELFHOST_IMAGE: `calque:selfhost-e2e-${runId}`,
     // Replaced below, once the grant key exists. Compose interpolates the
     // whole file for every command, so it has to be set from the first one.
@@ -960,9 +999,34 @@ async function main(): Promise<RunOutcome> {
     return caddyRoot.includes("BEGIN CERTIFICATE");
   });
   const caddyContainer = compose("ps", "-q", "caddy").trim();
+  // The application's cookies stop at the edge: every route to calque drops
+  // them, read from the configuration Caddy makes of the mounted Caddyfile.
+  const toCalque = reverseProxiesTo(
+    JSON.parse(
+      compose(
+        "exec",
+        "-T",
+        "caddy",
+        "caddy",
+        "adapt",
+        "--config",
+        "/etc/caddy/Caddyfile",
+        "--adapter",
+        "caddyfile",
+      ),
+    ),
+    "calque:8787",
+  );
+  assert.ok(toCalque.length > 0, "the edge has no route to calque:8787");
+  for (const proxy of toCalque) {
+    assert.ok(
+      proxy.headers?.request?.delete?.includes("Cookie") === true,
+      "the edge forwards the application's Cookie header to calque",
+    );
+  }
   const probe = async (path: string): Promise<number | "unreachable"> => {
     try {
-      return (await edge(caddyRoot, httpsPort, path)).status;
+      return (await edge(caddyRoot, httpsPort, `/_calque${path}`)).status;
     } catch {
       return "unreachable";
     }
@@ -974,7 +1038,10 @@ async function main(): Promise<RunOutcome> {
   run("pnpm", ["--filter", "@calque/client", "selfhost:build"]);
   const published = lastPublishedRelease();
   buildPreviousPage(published.version, publishedManifestPath);
-  const pageServer = servePage(pagePort);
+  // Started once the pages exist: Docker would create a missing bind source
+  // as root, which a later build could not write into.
+  writeAppComposeFile();
+  compose("up", "-d", "app");
   const requireFromClient = createRequire(
     join(root, "client/packages/client/package.json"),
   );
@@ -993,14 +1060,15 @@ async function main(): Promise<RunOutcome> {
     browser = launched;
     // Each page gets a context of its own, so nothing one page mounted is
     // served to the next out of its storage. The context records the origin
-    // of every request sent anywhere but the page's own origin, including
-    // the ones a worker sends, which the page's fetch wrapper cannot see.
+    // of every request, including the ones a worker sends, which the page's
+    // fetch wrapper cannot see.
     const openPage = async (
       path = "/",
     ): Promise<{
       readonly page: Page;
       readonly errors: string[];
       readonly origins: Set<string>;
+      readonly registeringStreams: string[];
       readonly failedRequests: string[];
     }> => {
       const context = await launched.newContext({
@@ -1009,11 +1077,18 @@ async function main(): Promise<RunOutcome> {
       const origins = new Set<string>();
       context.on("request", (request) => {
         const url = new URL(request.url());
-        if (
-          (url.protocol === "http:" || url.protocol === "https:") &&
-          url.origin !== pageOrigin
-        )
+        if (url.protocol === "http:" || url.protocol === "https:")
           origins.add(url.origin);
+      });
+      // A change stream that answers with the write-register header lets the
+      // page write without reopening it, so the edge must hand it back.
+      const registeringStreams: string[] = [];
+      context.on("response", (response) => {
+        if (
+          new URL(response.url()).pathname === "/_calque/v1/changes" &&
+          response.headers()["x-calque-registers-writes"] === "1"
+        )
+          registeringStreams.push(response.url());
       });
       // What the browser's network stack said about a request the page only
       // sees as a thrown fetch: a certificate or CORS refusal names itself.
@@ -1032,13 +1107,19 @@ async function main(): Promise<RunOutcome> {
             value: { endpoint, grant },
           });
         },
-        [`${serverBase}/`, minted.token] as const,
+        [`${calqueBase}/`, minted.token] as const,
       );
       await opened.goto(`${pageOrigin}${path}`, {
         waitUntil: "load",
         timeout: 60_000,
       });
-      return { page: opened, errors, origins, failedRequests };
+      return {
+        page: opened,
+        errors,
+        origins,
+        registeringStreams,
+        failedRequests,
+      };
     };
     // ---- An upgrade from the last published release ----
     //
@@ -1259,7 +1340,7 @@ async function main(): Promise<RunOutcome> {
     const startupMillis = Number(contract.get("startup_millis"));
     assert.ok(Number.isFinite(startupMillis));
     assert.ok(
-      startupLines.includes(`Calque serve is ready at ${serverBase}/`),
+      startupLines.includes(`Calque serve is ready at ${calqueBase}/`),
       `the server must name the edge as its public address; got ${JSON.stringify(startupLines)}`,
     );
 
@@ -1271,7 +1352,10 @@ async function main(): Promise<RunOutcome> {
     // Nothing the edge forwards to serves the scrape: the HTTP listener has no
     // `/metrics`, and the metrics listener answers only on its loopback port,
     // to the `Host` that port carries.
-    assert.equal((await edge(caddyRoot, httpsPort, "/metrics")).status, 404);
+    assert.equal(
+      (await edge(caddyRoot, httpsPort, "/_calque/metrics")).status,
+      404,
+    );
     assert.equal(await plaintext(httpPort, "/metrics", PUBLIC_HOST), 404);
     const scrape = await plaintextResponse(
       metricsPort,
@@ -1360,17 +1444,17 @@ async function main(): Promise<RunOutcome> {
     );
     for (const url of mounted.artifactRequests) {
       assert.ok(
-        url.startsWith(`${serverBase}/v1/artifact-objects/`),
+        url.startsWith(`${calqueBase}/v1/artifact-objects/`),
         `the page fetched an artifact from ${url}, not the containerized server through the edge`,
       );
     }
     // Bootstrap and the change stream went to the edge too, and nothing the
-    // browser sent on the page's behalf went anywhere else.
-    assert.deepEqual(mounted.fetchOrigins, [serverBase]);
+    // browser sent on the page's behalf went anywhere but its own origin.
+    assert.deepEqual(mounted.fetchOrigins, [pageOrigin]);
     assert.deepEqual(
       [...first.origins],
-      [serverBase],
-      `the browser sent requests outside the HTTPS edge: ${[...first.origins].join(", ")}`,
+      [pageOrigin],
+      `the browser sent requests off the page's origin: ${[...first.origins].join(", ")}`,
     );
 
     // A source change applied to PostgreSQL must reach the page through the
@@ -1447,7 +1531,7 @@ async function main(): Promise<RunOutcome> {
     // A grant with no command capability has no write surface at all: the
     // route answers as an unmounted one would.
     const mutationRouteStatusWithoutCommand = (
-      await edge(caddyRoot, httpsPort, "/v1/mutations", {
+      await edge(caddyRoot, httpsPort, "/_calque/v1/mutations", {
         method: "POST",
         headers: {
           authorization: `Bearer ${readOnly.token}`,
@@ -1464,8 +1548,12 @@ async function main(): Promise<RunOutcome> {
     );
     assert.deepEqual(
       [...first.origins],
-      [serverBase],
-      `the write sent requests outside the HTTPS edge: ${[...first.origins].join(", ")}`,
+      [pageOrigin],
+      `the write sent requests off the page's origin: ${[...first.origins].join(", ")}`,
+    );
+    assert.ok(
+      first.registeringStreams.length > 0,
+      "no change stream reached the page through the edge with X-Calque-Registers-Writes",
     );
 
     // ---- The two services are independent ----
@@ -1584,6 +1672,26 @@ async function main(): Promise<RunOutcome> {
       sourceHold(),
       /^active,unexpired,/,
       "the killed server's lease was not still held; the restart below would not have to wait for it",
+    );
+    // With the server down the edge answers an artifact request with 502 and
+    // logs it as an error. The log keeps the request's path but not its
+    // capability.
+    const loggedCapability = "edge-log-probe-capability";
+    assert.equal(
+      await probe(
+        `/v1/artifact-objects/edge-log-probe?cap=${loggedCapability}`,
+      ),
+      502,
+      "the edge did not answer 502 for an artifact while the server was down",
+    );
+    const edgeLog = compose("logs", "--no-log-prefix", "caddy");
+    assert.ok(
+      edgeLog.includes("/_calque/v1/artifact-objects/edge-log-probe"),
+      "the edge did not log the artifact request it could not forward",
+    );
+    assert.ok(
+      !edgeLog.includes(loggedCapability),
+      "the edge's log holds an artifact URL's capability",
     );
     compose("up", "-d", "--force-recreate", "calque");
     assert.notEqual(
@@ -1736,8 +1844,8 @@ async function main(): Promise<RunOutcome> {
     assert.deepEqual(second.errors, []);
     assert.deepEqual(
       [...second.origins],
-      [serverBase],
-      `the restored page sent requests outside the HTTPS edge: ${[...second.origins].join(", ")}`,
+      [pageOrigin],
+      `the restored page sent requests off the page's origin: ${[...second.origins].join(", ")}`,
     );
     assert.ok(
       restored.artifactRequests.length > 0,
@@ -1745,7 +1853,7 @@ async function main(): Promise<RunOutcome> {
     );
     for (const url of restored.artifactRequests) {
       assert.ok(
-        url.startsWith(`${serverBase}/v1/artifact-objects/`),
+        url.startsWith(`${calqueBase}/v1/artifact-objects/`),
         `the page fetched an artifact from ${url}, not the restored server`,
       );
     }
@@ -1804,9 +1912,10 @@ async function main(): Promise<RunOutcome> {
       result: "PASS",
       project,
       upgrade,
-      edge: serverBase,
+      edge: pageOrigin,
       browserTrust: trust.mode,
       browserOrigins: [...new Set([...first.origins, ...second.origins])],
+      registeringStreams: first.registeringStreams.length,
       plaintextListenerBrowserHostStatus,
       objectStore: "s3",
       bucketObjects: listing.length,
@@ -1829,7 +1938,6 @@ async function main(): Promise<RunOutcome> {
     };
   } finally {
     await browser?.close();
-    await pageServer.close();
   }
   return outcome;
 }

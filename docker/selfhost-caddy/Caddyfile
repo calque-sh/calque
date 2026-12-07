@@ -1,7 +1,12 @@
-# The TLS edge of docker-compose.selfhost.yml: every browser request to Calque
-# -- bootstrap, artifacts, the change stream and mutations -- arrives here over
-# HTTPS and is forwarded to `calque serve`, which speaks plaintext HTTP on the
-# composition's own network.
+# The TLS edge of docker-compose.selfhost.yml, and the application's own:
+# the browser reaches the application and Calque on one origin, over HTTPS.
+# Calque answers under /_calque/ -- bootstrap, artifacts, the change stream
+# and mutations -- and the edge forwards those requests, with the prefix
+# stripped, to `calque serve`, which speaks plaintext HTTP on the
+# composition's own network. Every other path goes to the application,
+# CALQUE_APP_UPSTREAM. On one origin the browser fetches the artifact over the
+# connection that carried the page, rather than opening a second one, and
+# sends no CORS preflight.
 #
 # CALQUE_PUBLIC_HOST is the only name this site answers. Caddy picks the
 # certificate from it: `localhost`, `*.localhost`, `*.internal` and IP
@@ -11,19 +16,44 @@
 # from the internet. The local CA's root is
 # /data/caddy/pki/authorities/local/root.crt, on the `caddy-data` volume; a
 # browser has to trust it before it will talk to the local site.
+#
+# An artifact URL carries its capability in its `cap` query parameter, so a
+# log line that records it holds a working capability until it expires. Caddy
+# keeps no access log unless a `log` directive asks for one, but its error
+# log records the request of every response it could not proxy, such as a 502
+# while the server restarts; the filter below deletes `cap` from every request
+# the default logger records. A site's own `log` directive, the usual way to
+# add an access log, writes through an encoder of its own that this filter
+# does not reach, so it needs the same `format filter` block.
 {
 	# Caddy would otherwise try to add its local root to this container's own
 	# trust store, which nothing reads.
 	skip_install_trust
+
+	log {
+		format filter {
+			request>uri query {
+				delete cap
+			}
+		}
+	}
 }
 
 {$CALQUE_PUBLIC_HOST} {
-	reverse_proxy calque:8787 {
-		# `calque serve` compares Host byte for byte against --expected-host.
-		# A browser sends the port only when it is not 443, so the public
-		# host is forwarded without it and the comparison has one value on
-		# every port. Caddy has already matched the name to this site, and the
-		# certificate binds it.
-		header_up Host {host}
+	handle_path /_calque/* {
+		reverse_proxy calque:8787 {
+			# `calque serve` compares Host byte for byte against
+			# --expected-host. A browser sends the port only when it is not
+			# 443, so the public host is forwarded without it and the
+			# comparison has one value on every port. Caddy has already
+			# matched the name to this site, and the certificate binds it.
+			header_up Host {host}
+			# The application's cookies are sent to every path of its
+			# origin. Calque reads none, so they stop here.
+			header_up -Cookie
+		}
+	}
+	handle {
+		reverse_proxy {$CALQUE_APP_UPSTREAM}
 	}
 }

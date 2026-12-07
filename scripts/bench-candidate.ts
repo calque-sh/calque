@@ -53,9 +53,9 @@ export interface CandidateRun {
    */
   readonly syncPort: number;
   /**
-   * The sync server's base URL as the browser reaches it: the edge's origin
-   * for it when there is one, or under `--same-origin` the page's origin at
-   * `SAME_ORIGIN_PATH`.
+   * The sync server's base URL as the browser reaches it: the page's origin
+   * at `SAME_ORIGIN_PATH` for calque under the edge's default, or the edge's
+   * origin for the sync server under `--own-origin`.
    */
   readonly syncOrigin: string;
   /** The page's origin as the browser reaches it. */

@@ -48,9 +48,11 @@ export interface BenchOptions {
    */
   readonly edge: boolean;
   /**
-   * `--same-origin`: the edge serves calque under the page's origin, at
+   * Whether the edge serves calque under the page's origin, at
    * `SAME_ORIGIN_PATH` on the page's site, so the browser reaches the page
-   * and calque over one connection (`bench-edge.ts`).
+   * and calque over one connection (`bench-edge.ts`): the production default,
+   * whenever the edge runs. `--own-origin` gives the sync server an edge port
+   * of its own instead, which a comparison passes to every system's run.
    */
   readonly sameOrigin?: true;
   /**
@@ -234,6 +236,27 @@ export function parseNetwork(
   return { megabitsPerSecond: Number(match[1]), latencyMs: Number(match[2]) };
 }
 
+/**
+ * Refuses another sync server under the page's origin, once the run has
+ * loaded its candidate: the edge serves only calque there, and a comparison
+ * gives every system the same topology by passing `--own-origin` to each.
+ */
+export function checkOrigin(
+  options: Pick<BenchOptions, "sameOrigin" | "candidate">,
+): void {
+  if (options.sameOrigin === true && options.candidate?.service === true)
+    throw new Error(
+      "the edge serves only calque under the page's origin, so another sync server's run takes --own-origin, and a comparison passes it to every system's run",
+    );
+}
+
+/** Whether the run gives the sync server an edge port, and origin, of its own. */
+export function hasOwnOrigin(
+  options: Pick<BenchOptions, "edge" | "sameOrigin">,
+): boolean {
+  return options.edge && options.sameOrigin !== true;
+}
+
 /** The reasons a run is never judged; each also labels it directional. */
 export function unjudgedReasons(options: BenchOptions): string[] {
   return [
@@ -271,7 +294,7 @@ export function unjudgedReasons(options: BenchOptions): string[] {
       ? []
       : [`page writing every ${String(options.pageWrites)} ms`]),
     ...(options.probeSplit ? ["probes split by a tap"] : []),
-    ...(options.sameOrigin ? ["calque under the page's origin"] : []),
+    ...(hasOwnOrigin(options) ? ["sync server on its own origin"] : []),
     ...(options.earlyVisits === undefined
       ? []
       : [
@@ -348,7 +371,7 @@ export function rendersPlan(
 }
 
 const USAGE =
-  "usage: pnpm bench [-- --smoke] [--calque <path>] [--dataset <content-v1|v1>] [--network <off|Mbit/s/latency ms|shaped:Mbit/s/RTT ms>] [--diagnostic] [--hold-until-logged <text>] [--realtime-only] [--postgres-bin <dir>] [--no-edge] [--same-origin] [--background-clients <n>] [--background-qos utility] [--load-rate <tx/s>] [--bootstrap-probe <narrow sets>] [--cold-under-load] [--probe-split] [--burst <first visits>] [--tail <transactions>] [--recut-tail-ratio <ratio>] [--recut-min-interval <seconds>] [--recut-keep-ratio <ratio>] [--no-stored-rows] [--no-compacted-catch-up] [--returning] [--between-visits <transactions>] [--schema-change <config-add|rewrite-whole|rename-suspend>] [--candidate <module>] [--judged <n>] [--probes <n>] [--empty-pages <n>] [--preparations <n>] [--plant-delay <ms>] [--oracle <digest|full|check>] [--first-set] [--page-writes <ms>] [--early-visits <n>]";
+  "usage: pnpm bench [-- --smoke] [--calque <path>] [--dataset <content-v1|v1>] [--network <off|Mbit/s/latency ms|shaped:Mbit/s/RTT ms>] [--diagnostic] [--hold-until-logged <text>] [--realtime-only] [--postgres-bin <dir>] [--no-edge] [--own-origin] [--background-clients <n>] [--background-qos utility] [--load-rate <tx/s>] [--bootstrap-probe <narrow sets>] [--cold-under-load] [--probe-split] [--burst <first visits>] [--tail <transactions>] [--recut-tail-ratio <ratio>] [--recut-min-interval <seconds>] [--recut-keep-ratio <ratio>] [--no-stored-rows] [--no-compacted-catch-up] [--returning] [--between-visits <transactions>] [--schema-change <config-add|rewrite-whole|rename-suspend>] [--candidate <module>] [--judged <n>] [--probes <n>] [--empty-pages <n>] [--preparations <n>] [--plant-delay <ms>] [--oracle <digest|full|check>] [--first-set] [--page-writes <ms>] [--early-visits <n>]";
 
 export function parseBenchArguments(
   arguments_: readonly string[],
@@ -363,7 +386,7 @@ export function parseBenchArguments(
   let realtimeOnly = false;
   let postgresBin: string | null = null;
   let edge = true;
-  let sameOrigin = false;
+  let ownOrigin = false;
   let backgroundClients: number | null = null;
   let backgroundQos: BackgroundQos | null = null;
   let loadRate: number | null = null;
@@ -423,7 +446,7 @@ export function parseBenchArguments(
       postgresBin = resolve(value(index));
       index += 1;
     } else if (argument === "--no-edge" && edge) edge = false;
-    else if (argument === "--same-origin" && !sameOrigin) sameOrigin = true;
+    else if (argument === "--own-origin" && !ownOrigin) ownOrigin = true;
     else if (
       argument === "--background-clients" &&
       backgroundClients === null
@@ -541,9 +564,9 @@ export function parseBenchArguments(
     throw new Error(
       "--tail is caught up by the cold samples, so it takes no --realtime-only",
     );
-  if (sameOrigin && !edge)
+  if (ownOrigin && !edge)
     throw new Error(
-      "--same-origin serves calque under the edge's page site, so it needs the edge",
+      "--own-origin gives the sync server an edge port of its own, so it needs the edge",
     );
   if (probeSplit && (!edge || (dataset ?? DEFAULT_DATASET) !== "content-v1"))
     throw new Error(
@@ -619,7 +642,7 @@ export function parseBenchArguments(
     realtimeOnly,
     postgresBin,
     edge,
-    ...(sameOrigin ? { sameOrigin: true as const } : {}),
+    ...(edge && !ownOrigin ? { sameOrigin: true as const } : {}),
     ...(backgroundClients === null ? {} : { backgroundClients }),
     ...(backgroundQos === null ? {} : { backgroundQos }),
     ...(loadRate === null ? {} : { loadRate }),

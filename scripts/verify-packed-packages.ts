@@ -187,7 +187,7 @@ import { createRoot } from "react-dom/client";
 import { schema } from "./calque.generated.js";
 
 const client = createSyncClient({
-  endpoint: "https://localhost:8443/",
+  endpoint: "/_calque/",
   auth: async () => ({ bearerToken: "token" }),
   schema,
 });

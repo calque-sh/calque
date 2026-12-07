@@ -11,10 +11,11 @@ import { schema } from "../demo/calque.generated.js";
 
 /**
  * The page `scripts/selfhost-compose-e2e.ts` drives against the containerized
- * server, on the public client surface only. Unlike the manual demo
- * dashboard, which reaches `calque dev` through a same-origin Vite proxy, it
- * addresses the composition's HTTPS edge with a signed dataset grant, so the
- * run covers TLS, the cross-origin allowlist and the forwarded `Host`.
+ * server, on the public client surface only. The composition's HTTPS edge
+ * serves it as the application and forwards `/_calque/` to the server, so the
+ * page reaches calque on its own origin with a signed dataset grant, and the
+ * run covers TLS, the prefix the edge strips, the origin allowlist and the
+ * forwarded `Host`.
  */
 
 /** What the harness injects before any page script runs. */

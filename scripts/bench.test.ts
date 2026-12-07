@@ -221,6 +221,7 @@ test("bench arguments take --smoke, --calque, --diagnostic, --hold-until-logged,
     realtimeOnly: false,
     postgresBin: null,
     edge: true,
+    sameOrigin: true,
   });
   assert.deepEqual(
     parseBenchArguments(["--", "--smoke", "--calque", "bin/calque"]),
@@ -233,6 +234,7 @@ test("bench arguments take --smoke, --calque, --diagnostic, --hold-until-logged,
       realtimeOnly: false,
       postgresBin: null,
       edge: true,
+      sameOrigin: true,
     },
   );
   assert.deepEqual(parseBenchArguments(["--", "--smoke", "--diagnostic"]), {
@@ -244,6 +246,7 @@ test("bench arguments take --smoke, --calque, --diagnostic, --hold-until-logged,
     realtimeOnly: false,
     postgresBin: null,
     edge: true,
+    sameOrigin: true,
   });
   assert.deepEqual(parseBenchArguments(["--", "--realtime-only"]), {
     smoke: false,
@@ -254,6 +257,7 @@ test("bench arguments take --smoke, --calque, --diagnostic, --hold-until-logged,
     realtimeOnly: true,
     postgresBin: null,
     edge: true,
+    sameOrigin: true,
   });
   assert.equal(
     parseBenchArguments(["--hold-until-logged", "artifact published"])
@@ -2010,7 +2014,7 @@ test("the page coding witness reads every page response of every judged cold sam
   );
   assert.equal(judgePageCoding(page, []).reason, "no judged cold sample");
 
-  // Under --same-origin calque's responses share the page's origin and are
+  // With calque under the page's origin its responses share that origin and are
   // still not the page's.
   const calque = `${page}/_calque`;
   const sameOrigin = judgePageCoding(

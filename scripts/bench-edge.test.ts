@@ -5,7 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { parseBenchArguments } from "./bench-conditions.ts";
+import {
+  checkOrigin,
+  hasOwnOrigin,
+  parseBenchArguments,
+} from "./bench-conditions.ts";
 import {
   calquePath,
   edgeCaddyfile,
@@ -65,7 +69,7 @@ test("syncEncode puts encode on the sync site alone", () => {
   );
 });
 
-test("under --same-origin the page's site sends /_calque/ to calque, prefix stripped, and the rest to the page", () => {
+test("by default the page's site sends /_calque/ to calque, prefix stripped, and the rest to the page", () => {
   const ports = { ...PORTS, calqueEdge: null, syncEncode: true };
   const caddyfile = edgeCaddyfile(ports, "/c/edge.crt", "/c/edge.key");
   assert.match(
@@ -79,7 +83,7 @@ test("under --same-origin the page's site sends /_calque/ to calque, prefix stri
   );
 });
 
-test("under --same-origin calque's base URL is the page's origin at /_calque, on one shaped port", (t) => {
+test("by default calque's base URL is the page's origin at /_calque, on one shaped port", (t) => {
   const directory = mkdtempSync(join(tmpdir(), "calque-edge-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const plan = planEdge(directory, { ...PORTS, calqueEdge: null });
@@ -106,17 +110,35 @@ test("calque serves a plan's URL at its path less the same-origin prefix", () =>
   );
 });
 
-test("--same-origin needs the edge, and the edge record names it", () => {
-  assert.equal(parseBenchArguments(["--same-origin"]).sameOrigin, true);
-  assert.equal(parseBenchArguments([]).sameOrigin, undefined);
+test("calque is under the page's origin wherever the edge runs, --own-origin needs the edge, and the edge record names it", () => {
+  assert.equal(parseBenchArguments([]).sameOrigin, true);
+  assert.equal(parseBenchArguments(["--own-origin"]).sameOrigin, undefined);
+  assert.equal(parseBenchArguments(["--no-edge"]).sameOrigin, undefined);
   assert.throws(
-    () => parseBenchArguments(["--same-origin", "--no-edge"]),
+    () => parseBenchArguments(["--own-origin", "--no-edge"]),
     /needs the edge/,
   );
   assert.throws(
-    () => parseBenchArguments(["--same-origin", "--same-origin"]),
+    () => parseBenchArguments(["--own-origin", "--own-origin"]),
     /usage: pnpm bench/,
   );
+  assert.throws(
+    () => parseBenchArguments(["--same-origin"]),
+    /usage: pnpm bench/,
+  );
+  const service = { module: "candidates/other.ts", service: true };
+  assert.throws(
+    () => checkOrigin({ ...parseBenchArguments([]), candidate: service }),
+    /another sync server's run takes --own-origin/,
+  );
+  checkOrigin({ ...parseBenchArguments(["--own-origin"]), candidate: service });
+  checkOrigin({
+    ...parseBenchArguments([]),
+    candidate: { module: "candidates/calque.ts", service: false },
+  });
+  assert.equal(hasOwnOrigin(parseBenchArguments([])), false);
+  assert.equal(hasOwnOrigin(parseBenchArguments(["--own-origin"])), true);
+  assert.equal(hasOwnOrigin(parseBenchArguments(["--no-edge"])), false);
   assert.equal(edgeRecord(true, false, true)?.sameOrigin, true);
   assert.equal(edgeRecord(true)?.sameOrigin, false);
 });

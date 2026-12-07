@@ -482,6 +482,61 @@ test("the read-out labels its scope and refuses a reading over a failed block", 
   assert.match(lost, /block 4 has no run/u);
 });
 
+test("the read-out gives no reading when the arms served the sync server at different places", () => {
+  const root = mkdtempSync(join(tmpdir(), "bench-ab-"));
+  const at = (name: string, paints: readonly number[], edge: object | null) => {
+    const directory = run(root, name, paints);
+    write(
+      directory,
+      "summary.json",
+      summary({}, { plan: edge === null ? {} : { edge } }),
+    );
+    return directory;
+  };
+  let blocksRead = 0;
+  const page = { syncEncode: false, sameOrigin: true };
+  const own = { syncEncode: false };
+  const blocks = (a: object | null, b: object | null) => [
+    block("A", at(`a1-${String(blocksRead)}`, around(1100, SPREAD), a)),
+    block("B", at(`b1-${String(blocksRead)}`, around(1156, SPREAD), b)),
+    block("A", at(`a2-${String(blocksRead)}`, around(1102, SPREAD), a)),
+    block("B", at(`b2-${String(blocksRead++)}`, around(1157, SPREAD), b)),
+  ];
+  const mixed = judgeAb({
+    metric: "M2",
+    samples: 8,
+    arms,
+    blocks: blocks(own, page),
+  });
+  assert.match(
+    mixed,
+    /no reading, the arms served the sync server at different places their arguments do not ask for \(A: its own origin, B: the page's origin\)/u,
+  );
+  assert.doesNotMatch(mixed, /B is slower/u);
+  assert.match(
+    judgeAb({ metric: "M2", samples: 8, arms, blocks: blocks(page, null) }),
+    /\(A: the page's origin, B: no edge\)/u,
+  );
+  assert.match(
+    judgeAb({ metric: "M2", samples: 8, arms, blocks: blocks(page, page) }),
+    /B is slower on this host/u,
+  );
+  // An A/B whose arguments ask for the difference is read.
+  const asked = judgeAb({
+    metric: "M2",
+    samples: 8,
+    arms: arms.map((arm) =>
+      arm.name === "A" ? { ...arm, arguments: ["--own-origin"] } : arm,
+    ),
+    blocks: blocks(own, page),
+  });
+  assert.match(
+    asked,
+    /different places, as their arguments ask \(A: its own origin, B: the page's origin\)/u,
+  );
+  assert.match(asked, /B is slower on this host/u);
+});
+
 /** A run whose summary records `dockerEvents` and, where given, a shaper failure. */
 function withEvents(
   root: string,
@@ -826,7 +881,7 @@ test("the comparisons' engagement clauses for calque hold a block to its regime"
     ),
   );
 
-  // Under --same-origin calque is a path on the page's origin, so the
+  // With calque under the page's origin it is a path on that origin, so the
   // clauses read its base URL, not its origin.
   const same = run(root, "same-origin", [1, 2]);
   const calque = `${PAGE}/_calque`;

@@ -28,7 +28,9 @@ import {
 import {
   type BenchOptions,
   benchPlan,
+  checkOrigin,
   emulatedNetwork,
+  hasOwnOrigin,
   NETWORK_CAVEAT,
   parseBenchArguments,
   rendersPlan,
@@ -148,10 +150,7 @@ async function main(arguments_: readonly string[]): Promise<void> {
             edgeEncode: loaded.candidate.edgeEncode === true,
           },
         };
-  if (options.sameOrigin && options.candidate?.service === true)
-    throw new Error(
-      "--same-origin serves calque under the page's origin, so it takes no other sync server",
-    );
+  checkOrigin(options);
   const shaper =
     options.network !== null && "shaper" in options.network
       ? new KernelShaper(
@@ -182,7 +181,7 @@ async function main(arguments_: readonly string[]): Promise<void> {
     process.env.CALQUE_BENCH_POSTGRES_PORT ?? DEFAULT_POSTGRES_PORT,
     "CALQUE_BENCH_POSTGRES_PORT",
   );
-  const id = `${new Date().toISOString().replace(/[:.]/gu, "-")}${options.smoke ? "-smoke" : ""}${options.diagnostic ? "-diagnostic" : ""}${options.realtimeOnly ? "-realtime" : ""}${options.coldUnderLoad ? "-under-load" : ""}${options.burst === undefined ? "" : `-burst-${String(options.burst)}`}${shaper ? "-shaped" : ""}${options.postgresBin === null ? "" : "-native-postgres"}${options.edge ? "" : "-no-edge"}${options.sameOrigin ? "-same-origin" : ""}${options.backgroundClients === undefined ? "" : `-background-${String(options.backgroundClients)}`}${options.backgroundQos === undefined ? "" : `-${options.backgroundQos}`}${options.loadRate === undefined ? "" : `-load-${String(options.loadRate)}`}${options.tail === undefined ? "" : `-tail-${String(options.tail)}`}${options.recutTailRatio === undefined ? "" : `-recut-ratio-${String(options.recutTailRatio)}`}${options.recutMinIntervalSeconds === undefined ? "" : `-recut-interval-${String(options.recutMinIntervalSeconds)}`}${options.recutKeepRatio === undefined ? "" : `-keep-ratio-${String(options.recutKeepRatio)}`}${options.storedRows ? "" : "-no-stored-rows"}${options.compactedCatchUp ? "" : "-no-compacted"}${options.returning ? "-returning" : ""}${options.betweenVisits === undefined ? "" : `-between-${String(options.betweenVisits)}`}${options.schemaChange === undefined ? "" : `-schema-${options.schemaChange}`}${loaded === null ? "" : `-${loaded.candidate.arm.toLowerCase()}`}${options.judged === undefined ? "" : `-judged-${String(options.judged)}`}${options.probes === undefined ? "" : `-probes-${String(options.probes)}`}${options.firstSet ? "-first-set" : ""}${options.oracle === undefined || options.oracle === "full" ? "" : `-oracle-${options.oracle}`}${options.plantDelay === undefined ? "" : `-plant-${String(options.plantDelay)}`}${options.pageWrites === undefined ? "" : `-page-writes-${String(options.pageWrites)}`}${options.earlyVisits === undefined ? "" : `-early-${String(options.earlyVisits)}`}`;
+  const id = `${new Date().toISOString().replace(/[:.]/gu, "-")}${options.smoke ? "-smoke" : ""}${options.diagnostic ? "-diagnostic" : ""}${options.realtimeOnly ? "-realtime" : ""}${options.coldUnderLoad ? "-under-load" : ""}${options.burst === undefined ? "" : `-burst-${String(options.burst)}`}${shaper ? "-shaped" : ""}${options.postgresBin === null ? "" : "-native-postgres"}${options.edge ? "" : "-no-edge"}${hasOwnOrigin(options) ? "-own-origin" : ""}${options.backgroundClients === undefined ? "" : `-background-${String(options.backgroundClients)}`}${options.backgroundQos === undefined ? "" : `-${options.backgroundQos}`}${options.loadRate === undefined ? "" : `-load-${String(options.loadRate)}`}${options.tail === undefined ? "" : `-tail-${String(options.tail)}`}${options.recutTailRatio === undefined ? "" : `-recut-ratio-${String(options.recutTailRatio)}`}${options.recutMinIntervalSeconds === undefined ? "" : `-recut-interval-${String(options.recutMinIntervalSeconds)}`}${options.recutKeepRatio === undefined ? "" : `-keep-ratio-${String(options.recutKeepRatio)}`}${options.storedRows ? "" : "-no-stored-rows"}${options.compactedCatchUp ? "" : "-no-compacted"}${options.returning ? "-returning" : ""}${options.betweenVisits === undefined ? "" : `-between-${String(options.betweenVisits)}`}${options.schemaChange === undefined ? "" : `-schema-${options.schemaChange}`}${loaded === null ? "" : `-${loaded.candidate.arm.toLowerCase()}`}${options.judged === undefined ? "" : `-judged-${String(options.judged)}`}${options.probes === undefined ? "" : `-probes-${String(options.probes)}`}${options.firstSet ? "-first-set" : ""}${options.oracle === undefined || options.oracle === "full" ? "" : `-oracle-${options.oracle}`}${options.plantDelay === undefined ? "" : `-plant-${String(options.plantDelay)}`}${options.pageWrites === undefined ? "" : `-page-writes-${String(options.pageWrites)}`}${options.earlyVisits === undefined ? "" : `-early-${String(options.earlyVisits)}`}`;
   const directory = join(root, "target/bench", id);
   mkdirSync(join(directory, "samples"), { recursive: true });
   mkdirSync(join(directory, "logs"), { recursive: true });

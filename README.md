@@ -32,8 +32,9 @@ recording.</sub>
 Measured over an emulated 100 Mbit/s link with 30 ms of latency, every sample
 checked row by row against PostgreSQL. The emulation leaves out connection
 setup and TCP slow start: on 2026-12-07, over a kernel-shaped link at the same
-rate and latency, the same laptop read the first visit at about 1,085 ms. The
-laptop was busy in both runs, so the numbers are directional.
+rate and latency, the same laptop read the first visit at about 1,085 ms,
+with calque served from an origin of its own rather than under the page's.
+The laptop was busy in both runs, so the numbers are directional.
 [How they were measured](docs/benchmark.md).
 
 > [!NOTE]

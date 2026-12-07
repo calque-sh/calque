@@ -10,7 +10,9 @@
  * exactly `pnpm --filter @calque/quickstart dev`; it runs in the background.
  * The run then checks that the Docker build context carries none of the walk's
  * files, that the page paints the seeded row and follows an INSERT, an UPDATE
- * and a DELETE without a reload or a failed request, that the rendered bindings
+ * and a DELETE without a reload or a failed request, that every request the
+ * page sends stays on its own origin, Calque's under `/_calque/`, that the
+ * rendered bindings
  * and start module equal the committed ones, and that PostgreSQL logged no
  * `FATAL` beyond the startup probe's. Teardown fails the run if anything the
  * walk created is left.
@@ -21,7 +23,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync, type ChildProcess } from "node:child_process";
-import { createHash, randomUUID, X509Certificate } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
@@ -32,7 +34,6 @@ import {
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import process from "node:process";
-import { connect as tlsConnect, type DetailedPeerCertificate } from "node:tls";
 import type { Browser } from "playwright";
 
 import { expectTasks, watchRequests } from "./lib/doc-walk-browser.ts";
@@ -51,18 +52,17 @@ import {
 const COMPOSE_FILE = "docker-compose.selfhost.yml";
 const STOP = "## Tearing it down";
 const PAGE_START = "pnpm --filter @calque/quickstart dev";
-// Where the page is served and where it looks for the edge: both fixed in
-// client/examples/quickstart (vite.config.ts and main.ts).
+// Where the page is served, fixed in client/examples/quickstart's
+// vite.config.ts, which also forwards /_calque/ to the edge on 8443.
 const PAGE_ORIGIN = "http://127.0.0.1:5173";
 const PAGE_PORT = 5173;
 const PAGE_TITLE = "<title>Calque quickstart</title>";
-const EDGE_HOST = "localhost";
-const EDGE_PORT = 8443;
+const CALQUE_PATH = "/_calque/";
 const BINDINGS = "client/examples/quickstart/calque.generated.ts";
 const START_MODULE = "client/examples/quickstart/calque.start.generated.ts";
 /**
  * The host ports a run may move when something on this machine holds the
- * default. The HTTPS edge is not one: the page looks for it on EDGE_PORT.
+ * default. The HTTPS edge is not one: the page's dev server forwards to 8443.
  */
 const PORT_OVERRIDES = [
   "CALQUE_SELFHOST_POSTGRES_PORT",
@@ -104,7 +104,7 @@ interface RunOutcome {
   readonly doc: string;
   readonly blocks: number;
   readonly walkSeconds: number;
-  readonly edgeChainKeys: number;
+  readonly calqueRequests: number;
   readonly pageSteps: readonly string[];
   readonly streamedReadsEndedCanceledExempted: number;
   readonly postgresStartupRefusalsExempted: number;
@@ -340,70 +340,27 @@ async function waitForPage(): Promise<void> {
   );
 }
 
-/**
- * The SPKI hash, as Chromium's allowlist spells it, of every certificate in
- * the chain the edge presents, once that chain has verified against `caddy`
- * and the edge's name. Caddy never sends its root, so the root's key alone
- * would not match.
- */
-async function verifiedEdgeChainKeys(caddy: string): Promise<string[]> {
-  const chain = await new Promise<DetailedPeerCertificate>(
-    (resolveChain, rejectChain) => {
-      const socket = tlsConnect(
-        {
-          host: "127.0.0.1",
-          port: EDGE_PORT,
-          servername: EDGE_HOST,
-          ca: caddy,
-        },
-        () => {
-          const peer = socket.getPeerCertificate(true);
-          socket.end();
-          resolveChain(peer);
-        },
-      );
-      socket.on("error", rejectChain);
-    },
-  );
-  const keys = new Set<string>();
-  const seen = new Set<string>();
-  for (
-    let certificate: DetailedPeerCertificate | undefined = chain;
-    certificate !== undefined && !seen.has(certificate.fingerprint256);
-    certificate = certificate.issuerCertificate
-  ) {
-    seen.add(certificate.fingerprint256);
-    keys.add(
-      createHash("sha256")
-        .update(
-          new X509Certificate(certificate.raw).publicKey.export({
-            type: "spki",
-            format: "der",
-          }),
-        )
-        .digest("base64"),
-    );
-  }
-  return [...keys];
-}
-
 async function drivePage(exported: Record<string, string>): Promise<{
-  readonly chainKeys: number;
+  readonly calqueRequests: number;
   readonly steps: string[];
   readonly streamedReadsEndedCanceled: number;
 }> {
-  const keys = await verifiedEdgeChainKeys(
-    readFileSync(join(root, "caddy-root.crt"), "utf8"),
-  );
   const { chromium } = createRequire(
     join(root, "client/packages/client/package.json"),
   )("playwright") as typeof import("playwright");
-  browser = await chromium.launch({
-    headless: true,
-    args: [`--ignore-certificate-errors-spki-list=${keys.join(",")}`],
-  });
+  // The browser never addresses the edge: Calque answers under the page's
+  // own origin, so the edge's certificate is the dev server's to verify.
+  browser = await chromium.launch({ headless: true });
   const context = await browser.newContext();
   const requests = watchRequests(context);
+  const elsewhere = new Set<string>();
+  let calqueRequests = 0;
+  context.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.protocol !== "http:" && url.protocol !== "https:") return;
+    if (url.origin !== PAGE_ORIGIN) elsewhere.add(url.origin);
+    else if (url.pathname.startsWith(CALQUE_PATH)) calqueRequests += 1;
+  });
   const opened = await context.newPage();
   const pageErrors: string[] = [];
   opened.on("pageerror", (error) => pageErrors.push(String(error)));
@@ -476,8 +433,14 @@ async function drivePage(exported: Record<string, string>): Promise<{
     1,
     "the page did not ask for its plan exactly once",
   );
+  assert.deepEqual(
+    [...elsewhere],
+    [],
+    "the page sent a request off its own origin",
+  );
+  assert.ok(calqueRequests > 0, `no request went to ${CALQUE_PATH}`);
   return {
-    chainKeys: keys.length,
+    calqueRequests,
     steps: steps.map(([step]) => step),
     streamedReadsEndedCanceled: requests.streamedReadsEndedCanceled(),
   };
@@ -606,7 +569,7 @@ async function main(doc: string): Promise<RunOutcome> {
     doc,
     blocks: blocks.length,
     walkSeconds,
-    edgeChainKeys: driven.chainKeys,
+    calqueRequests: driven.calqueRequests,
     pageSteps: driven.steps,
     streamedReadsEndedCanceledExempted: driven.streamedReadsEndedCanceled,
     postgresStartupRefusalsExempted: postgresLog.startupRefusals,

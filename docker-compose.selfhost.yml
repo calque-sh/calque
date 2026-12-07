@@ -235,8 +235,12 @@ services:
       - "${CALQUE_SELFHOST_GRANT_AUDIENCE:?the dataset-grant audience this deployment requires is required}"
       - "--grant-verification-key-env"
       - "CALQUE_GRANT_VERIFICATION_KEY"
+      # The application's origin, the edge's own unless the application is
+      # served elsewhere: Chrome sends Origin on a same-origin POST, and a
+      # request whose Origin is not listed is refused with 403 before any
+      # grant is read.
       - "--allow-origin"
-      - "${CALQUE_SELFHOST_ALLOWED_ORIGIN:-http://127.0.0.1:5173}"
+      - "${CALQUE_SELFHOST_ALLOWED_ORIGIN:-https://${CALQUE_SELFHOST_PUBLIC_HOST:-localhost}:${CALQUE_SELFHOST_HTTPS_PORT:-8443}}"
       - "--bind-address"
       - "0.0.0.0"
       - "--port"
@@ -254,10 +258,12 @@ services:
       - "0.0.0.0:8788"
       - "--metrics-expected-host"
       - "127.0.0.1:${CALQUE_SELFHOST_METRICS_PORT:-8788}"
-      # What the browser addresses. Artifact and change URLs in every plan are
-      # built on it, so they name the HTTPS edge and never this listener.
+      # What the browser addresses: /_calque/ on the application's origin,
+      # which the edge strips before it forwards. Artifact and change URLs in
+      # every plan are built on it, so they name that origin and never this
+      # listener.
       - "--public-base-url"
-      - "https://${CALQUE_SELFHOST_PUBLIC_HOST:-localhost}:${CALQUE_SELFHOST_HTTPS_PORT:-8443}/"
+      - "${CALQUE_SELFHOST_PUBLIC_BASE_URL:-https://${CALQUE_SELFHOST_PUBLIC_HOST:-localhost}:${CALQUE_SELFHOST_HTTPS_PORT:-8443}/_calque/}"
     # An orderly stop drains HTTP, ends the CDC loop, waits for PostgreSQL to
     # let go of the slot and releases the source lease, which took 1-2 s in
     # the self-host e2e with a page long-polling. Killed before that, the
@@ -268,9 +274,11 @@ services:
     stop_grace_period: 30s
     restart: "no"
 
-  # The TLS edge: the only way a browser reaches `calque serve`. It depends on
-  # nothing, so recreating the server behind it leaves it up, answering 502
-  # until the server is back, and the certificate and local CA it keeps on
+  # The TLS edge, and the application's: the only way a browser reaches
+  # `calque serve`, at /_calque/ on the application's origin, while every
+  # other path goes to the application. It depends on nothing, so recreating
+  # the server behind it leaves it up, answering 502 under /_calque/ until
+  # the server is back, and the certificate and local CA it keeps on
   # `caddy-data` survive both.
   #
   # Caddy 2.11.4 (`caddy:2.11.4-alpine`), pinned by the digest of its
@@ -282,6 +290,11 @@ services:
       # `localhost`, gets one from Caddy's local CA; a public domain whose DNS
       # points at this host gets one from a public ACME CA.
       CALQUE_PUBLIC_HOST: ${CALQUE_SELFHOST_PUBLIC_HOST:-localhost}
+      # Where the edge sends every path outside /_calque/: the application's
+      # own server, by default a service named `app` listening on 8080 that
+      # the operator adds to the composition. Until it exists those paths
+      # answer 502.
+      CALQUE_APP_UPSTREAM: ${CALQUE_SELFHOST_APP_UPSTREAM:-app:8080}
     ports:
       # Loopback by default. A real host publishes 443 on every interface:
       # CALQUE_SELFHOST_HTTPS_ADDRESS=0.0.0.0 CALQUE_SELFHOST_HTTPS_PORT=443.

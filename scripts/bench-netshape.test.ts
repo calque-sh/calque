@@ -67,7 +67,7 @@ test("--network shaped: is the kernel shaper, and Chrome emulates nothing under 
         binarySha256: CADDY.binarySha256,
         protocols: ["h1", "h2"],
         syncEncode: false,
-        sameOrigin: false,
+        sameOrigin: true,
       },
     },
   });
@@ -100,6 +100,7 @@ test("a shaped run is never judged, as a diagnostic run or one on a native Postg
     "PostgreSQL outside its container",
   ]);
   assert.deepEqual(reasons("--no-edge"), ["no production edge"]);
+  assert.deepEqual(reasons("--own-origin"), ["sync server on its own origin"]);
   // The rows alone would pass; the reason is what makes the run not pass.
   assert.equal(runPasses([], false, false), true);
   assert.equal(
