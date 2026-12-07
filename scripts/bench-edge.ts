@@ -10,8 +10,10 @@
  * those ports, so every byte the browser moves crosses TLS, HTTP/2 and the
  * shaped link, while the hops from the edge to the page server and to
  * calque stay on unshaped loopback, as they stay on the composition's own
- * network. The Caddy binary is the pinned release `bench-caddy.ts`
- * fetches.
+ * network. Under `--same-origin` calque has no port of its own: the page's
+ * site serves it under `SAME_ORIGIN_PATH`, as the Vite plugin serves
+ * `calque dev`, so the browser reaches both over one connection. The Caddy
+ * binary is the pinned release `bench-caddy.ts` fetches.
  */
 import { execFileSync } from "node:child_process";
 import { createHash, X509Certificate } from "node:crypto";
@@ -25,18 +27,23 @@ import { delay } from "./demo-process.ts";
 /** HTTP/1.1 and HTTP/2, as Caddy names them. */
 const EDGE_PROTOCOLS = ["h1", "h2"] as const;
 
+/** The path the page's site serves calque under, `--same-origin`'s. */
+export const SAME_ORIGIN_PATH = "/_calque";
+
 /** The edge a run's records name, as `conditions.edge` and the plan's `edge`. */
 interface EdgeRecord {
   readonly caddy: string;
   readonly binarySha256: string;
   readonly protocols: readonly string[];
   readonly syncEncode: boolean;
+  readonly sameOrigin: boolean;
 }
 
 /** The pinned edge's record, or null for a run without the edge. */
 export function edgeRecord(
   edge: boolean,
   syncEncode = false,
+  sameOrigin = false,
 ): EdgeRecord | null {
   return edge
     ? {
@@ -44,6 +51,7 @@ export function edgeRecord(
         binarySha256: CADDY.binarySha256,
         protocols: [...EDGE_PROTOCOLS],
         syncEncode,
+        sameOrigin,
       }
     : null;
 }
@@ -55,8 +63,11 @@ interface EdgePorts {
   readonly calque: number;
   /** The edge's port for the page origin, which the shaper shapes. */
   readonly pageEdge: number;
-  /** The edge's port for calque, which the shaper shapes. */
-  readonly calqueEdge: number;
+  /**
+   * The edge's port for calque, which the shaper shapes, or null to serve
+   * calque under the page's site at `SAME_ORIGIN_PATH`.
+   */
+  readonly calqueEdge: number | null;
   /** `--probe-split`'s tap in front of calque's port, which the edge reaches calque through. */
   readonly calqueTap?: number;
   readonly syncEncode?: boolean;
@@ -78,14 +89,16 @@ export interface EdgePlan {
  * own loopback address, so the calque site forwards that, as the self-host
  * site forwards the public host. The page's site has no `encode` directive,
  * and the calque site has one only under `syncEncode`, so otherwise the edge
- * sends each response in the coding its upstream chose.
+ * sends each response in the coding its upstream chose. With no calque port
+ * the page's site sends `SAME_ORIGIN_PATH` and every path below it to calque
+ * with that prefix stripped, and every other path to the page server.
  */
 export function edgeCaddyfile(
   ports: EdgePorts,
   certificate: string,
   key: string,
 ): string {
-  return `{
+  const global = `{
 \tadmin off
 \tauto_https disable_redirects
 \tskip_install_trust
@@ -93,19 +106,41 @@ export function edgeCaddyfile(
 \t\tprotocols ${EDGE_PROTOCOLS.join(" ")}
 \t}
 }
-
+`;
+  const tls = `\ttls ${certificate} ${key}\n`;
+  const page = (indent: string) =>
+    `${indent}reverse_proxy 127.0.0.1:${String(ports.page)}\n`;
+  const calque = (indent: string) =>
+    `${ports.syncEncode === true ? `${indent}encode\n` : ""}${indent}reverse_proxy 127.0.0.1:${String(ports.calqueTap ?? ports.calque)} {
+${indent}\theader_up Host 127.0.0.1:${String(ports.calque)}
+${indent}}
+`;
+  if (ports.calqueEdge === null)
+    return `${global}
 https://127.0.0.1:${String(ports.pageEdge)} {
-\ttls ${certificate} ${key}
-\treverse_proxy 127.0.0.1:${String(ports.page)}
-}
-
-https://127.0.0.1:${String(ports.calqueEdge)} {
-\ttls ${certificate} ${key}
-${ports.syncEncode === true ? "\tencode\n" : ""}\treverse_proxy 127.0.0.1:${String(ports.calqueTap ?? ports.calque)} {
-\t\theader_up Host 127.0.0.1:${String(ports.calque)}
-\t}
+${tls}\thandle_path ${SAME_ORIGIN_PATH}/* {
+${calque("\t\t")}\t}
+\thandle {
+${page("\t\t")}\t}
 }
 `;
+  return `${global}
+https://127.0.0.1:${String(ports.pageEdge)} {
+${tls}${page("\t")}}
+
+https://127.0.0.1:${String(ports.calqueEdge)} {
+${tls}${calque("\t")}}
+`;
+}
+
+/**
+ * The path calque serves a URL the plan names for the browser at: the
+ * same-origin site strips `SAME_ORIGIN_PATH` before it forwards.
+ */
+export function calquePath(url: URL): string {
+  return url.pathname.startsWith(`${SAME_ORIGIN_PATH}/`)
+    ? url.pathname.slice(SAME_ORIGIN_PATH.length)
+    : url.pathname;
 }
 
 /**
@@ -154,7 +189,10 @@ export function planEdge(directory: string, ports: EdgePorts): EdgePlan {
   return {
     caddyfile,
     pageOrigin: `https://127.0.0.1:${String(ports.pageEdge)}`,
-    calqueBaseUrl: `https://127.0.0.1:${String(ports.calqueEdge)}`,
+    calqueBaseUrl:
+      ports.calqueEdge === null
+        ? `https://127.0.0.1:${String(ports.pageEdge)}${SAME_ORIGIN_PATH}`
+        : `https://127.0.0.1:${String(ports.calqueEdge)}`,
     chromeArgs: [`--ignore-certificate-errors-spki-list=${spki}`],
     // Caddy keeps its storage under the run, not the user's home.
     environment: {
@@ -163,6 +201,17 @@ export function planEdge(directory: string, ports: EdgePorts): EdgePlan {
       XDG_CONFIG_HOME: join(directory, "config"),
     },
   };
+}
+
+/** The edge's ports the browser connects to, each once. */
+export function edgePorts(plan: EdgePlan): number[] {
+  return [
+    ...new Set(
+      [plan.pageOrigin, plan.calqueBaseUrl].map((url) =>
+        Number(new URL(url).port),
+      ),
+    ),
+  ];
 }
 
 /** The Caddy binary's version line, for the run's log on stdout. */

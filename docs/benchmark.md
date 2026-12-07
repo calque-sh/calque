@@ -162,6 +162,7 @@ verdict.
 | `--network off` | No emulation. |
 | `--network shaped:<Mbit/s>/<RTT ms>` | Shape loopback in the kernel through `calque-netshape` instead, and emulate nothing in Chrome. The page server then renders no bootstrap plan into the page, since its own request to calque would cross the shaped link; `renderedPlan` in `conditions` and in the summary's `plan` records which it did. |
 | `--no-edge` | Reach the page and calque over plain HTTP/1.1, without Caddy. |
+| `--same-origin` | Serve calque under the page's origin, at `/_calque/` on the edge's page site, as the Vite plugin serves `calque dev`, so the browser reaches the page and calque over one connection. Calque then has no edge port of its own, and the shaper shapes the page's alone. |
 | `--diagnostic` | Traced samples also record `blink.user_timing`, which carries the engine worker's marks, and V8's sampling profiler, and save their raw trace as `samples/traced-<n>.trace.json`; the state's `objects/` is copied into the run's directory after the last preparation. The realtime session traces its first 10 judged probes the same way into `samples/realtime.trace.json`, with the page built with source maps, and `pnpm bench:profile <run directory>` reads it: where the page's threads spent their time, and each probe's steps from its commit to its frame. |
 | `--realtime-only` | One preparation and the realtime session, without cold samples. |
 | `--background-clients <n>` | With `--realtime-only`: once the page has painted, n clients each bootstrap a plan and follow the change stream while the load and the probes run, on calque's default bounds. The session's record keeps their report. On macOS the session is void, and the clients stop, if the host denies a request for network memory or has half its mbuf pool in use. |
@@ -179,16 +180,16 @@ verdict.
 | `--postgres-bin <dir>` | Run PostgreSQL 18 from the binaries in `dir`, in a temporary cluster with the container's superuser, database, flags and `docker/postgres-init`, for a host whose Docker does not answer. |
 
 A run under `--diagnostic`, `--network shaped:…`, `--realtime-only`,
-`--postgres-bin`, `--no-edge`, `--background-clients`, `--background-qos`,
-`--load-rate`, `--tail`, `--recut-tail-ratio`, `--recut-min-interval`,
-`--recut-keep-ratio`, `--no-stored-rows`, `--returning`, `--between-visits`
-or `--schema-change` is never judged: its `passes` is false whatever its rows
-say, its summary is labeled directional with the reasons, and its run id
-carries a suffix for each (`-diagnostic`, `-shaped`, `-realtime`,
-`-native-postgres`, `-no-edge`, `-background-<n>`, `-utility`,
-`-load-<tx/s>`, `-tail-<transactions>`, `-recut-ratio-<ratio>`,
-`-recut-interval-<seconds>`, `-keep-ratio-<ratio>`, `-no-stored-rows`,
-`-returning`, `-between-<transactions>`, `-schema-<case>`).
+`--postgres-bin`, `--no-edge`, `--same-origin`, `--background-clients`,
+`--background-qos`, `--load-rate`, `--tail`, `--recut-tail-ratio`,
+`--recut-min-interval`, `--recut-keep-ratio`, `--no-stored-rows`,
+`--returning`, `--between-visits` or `--schema-change` is never judged: its
+`passes` is false whatever its rows say, its summary is labeled directional
+with the reasons, and its run id carries a suffix for each (`-diagnostic`,
+`-shaped`, `-realtime`, `-native-postgres`, `-no-edge`, `-same-origin`,
+`-background-<n>`, `-utility`, `-load-<tx/s>`, `-tail-<transactions>`,
+`-recut-ratio-<ratio>`, `-recut-interval-<seconds>`, `-keep-ratio-<ratio>`,
+`-no-stored-rows`, `-returning`, `-between-<transactions>`, `-schema-<case>`).
 
 ## Returning visits
 

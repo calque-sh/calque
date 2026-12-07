@@ -2009,6 +2009,33 @@ test("the page coding witness reads every page response of every judged cold sam
     "1 of 2 judged cold samples' ledgers show no page response",
   );
   assert.equal(judgePageCoding(page, []).reason, "no judged cold sample");
+
+  // Under --same-origin calque's responses share the page's origin and are
+  // still not the page's.
+  const calque = `${page}/_calque`;
+  const sameOrigin = judgePageCoding(
+    page,
+    [
+      {
+        name: "cold-0",
+        requests: [
+          ...ledger("br"),
+          { url: `${calque}/v1/bootstrap`, status: 200, contentEncoding: null },
+          {
+            url: `${calque}/v1/artifact-objects/a`,
+            status: 200,
+            contentEncoding: null,
+          },
+        ],
+      },
+    ],
+    calque,
+  );
+  assert.equal(sameOrigin.brotli, true);
+  assert.deepEqual(
+    sameOrigin.samples.map((sample) => sample.responses),
+    [2],
+  );
 });
 
 test("the edge protocol witness reads every response of every judged cold sample", () => {
@@ -3596,6 +3623,7 @@ test("the network ledger counts each request's wire bytes once, by the route its
     response: {
       status: 200,
       protocol: "h2",
+      connectionId: 7,
       headers: { "Content-Length": "1000", "Cache-Control": "no-store" },
     },
   });
@@ -3715,6 +3743,7 @@ test("the network ledger counts each request's wire bytes once, by the route its
       initiator: "other",
       status: 200,
       protocol: "h2",
+      connectionId: 7,
       contentEncoding: null,
       contentLength: 1_000,
       encoded: 1_200,
@@ -3734,6 +3763,7 @@ test("the network ledger counts each request's wire bytes once, by the route its
       initiator: "parser",
       status: 200,
       protocol: "http/1.1",
+      connectionId: null,
       contentEncoding: "zstd",
       contentLength: 21_000,
       encoded: 21_350,
@@ -3753,6 +3783,7 @@ test("the network ledger counts each request's wire bytes once, by the route its
       initiator: "script",
       status: 200,
       protocol: null,
+      connectionId: null,
       contentEncoding: null,
       contentLength: null,
       encoded: 0,
@@ -3772,6 +3803,7 @@ test("the network ledger counts each request's wire bytes once, by the route its
       initiator: "parser",
       status: 200,
       protocol: null,
+      connectionId: null,
       contentEncoding: null,
       contentLength: null,
       encoded: 0,
@@ -3791,6 +3823,7 @@ test("the network ledger counts each request's wire bytes once, by the route its
       initiator: "script",
       status: 200,
       protocol: null,
+      connectionId: null,
       contentEncoding: "zstd",
       contentLength: 9_000,
       encoded: 0,

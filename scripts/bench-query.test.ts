@@ -176,6 +176,26 @@ test("wire bytes are filed by the route a request asked", () => {
       total: 10_240,
     },
   );
+  // Under --same-origin the candidate's base is the page's origin at
+  // /_calque, and the page's own requests stay the page's.
+  assert.deepEqual(
+    wireByPurpose(
+      [
+        request(`${origin}/`, 1_200),
+        request(`${origin}/_calque/v1/mutations`, 300),
+        request(`${origin}/_calque/v1/artifact-objects/sha256:abc`, 9_000),
+      ],
+      `${origin}/_calque`,
+    ),
+    {
+      plan: 0,
+      artifact: 9_000,
+      catchUp: 0,
+      page: 1_200,
+      sync: 300,
+      total: 10_500,
+    },
+  );
   // A WebSocket's received payloads count by its origin, wss as https.
   assert.deepEqual(
     wireByPurpose([request(`${origin}/`, 1_200)], sync, [

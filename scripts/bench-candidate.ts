@@ -15,6 +15,7 @@ import { request } from "node:http";
 import { isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { BROWSER_ACCEPT_ENCODING } from "./bench-brotli.ts";
+import { calquePath } from "./bench-edge.ts";
 import { hrtimeMs } from "./bench-host.ts";
 import { BENCH_LABEL, runSql } from "./bench-postgres.ts";
 import { delay } from "./demo-process.ts";
@@ -51,7 +52,11 @@ export interface CandidateRun {
    * edge proxies the browser's shaped port to it.
    */
   readonly syncPort: number;
-  /** The sync server's origin as the browser reaches it: the edge's, when there is one. */
+  /**
+   * The sync server's base URL as the browser reaches it: the edge's origin
+   * for it when there is one, or under `--same-origin` the page's origin at
+   * `SAME_ORIGIN_PATH`.
+   */
   readonly syncOrigin: string;
   /** The page's origin as the browser reaches it. */
   readonly pageOrigin: string;
@@ -565,7 +570,7 @@ export async function readCalquePlan(
     const { downloadUrl, encodedBytes } = artifact.selectedRepresentation;
     const parsed = new URL(downloadUrl);
     const bytes = await downloadedBytes(
-      new URL(`${parsed.pathname}${parsed.search}`, endpoint).href,
+      new URL(`${calquePath(parsed)}${parsed.search}`, endpoint).href,
     );
     if (bytes !== encodedBytes)
       throw new Error(

@@ -556,17 +556,33 @@ function originOf(url: string): string | null {
   }
 }
 
+/**
+ * Whether a URL's href lies under the sync server's base URL: the candidate's
+ * own origin, or under `--same-origin` a path on the page's origin.
+ */
+export function underSyncBase(
+  syncBase: string | null,
+): (href: string) => boolean {
+  const base =
+    syncBase === null || syncBase.endsWith("/") ? syncBase : `${syncBase}/`;
+  return (href) => base !== null && href.startsWith(base);
+}
+
 export function judgePageCoding(
   pageOrigin: string,
   samples: readonly {
     readonly name: string;
     readonly requests: readonly CodedRequest[];
   }[],
+  syncBase: string | null = null,
 ): PageCodingWitness {
+  const isSync = underSyncBase(syncBase);
   const read = samples.map((sample) => {
     const responses = sample.requests.filter(
       (request) =>
-        request.status === 200 && originOf(request.url) === pageOrigin,
+        request.status === 200 &&
+        originOf(request.url) === pageOrigin &&
+        !isSync(request.url),
     );
     return {
       name: sample.name,
@@ -785,8 +801,8 @@ export interface WireByPurpose {
   /** Everything else: the page, its scripts, the decoder. */
   readonly page: number;
   /**
-   * Under `--candidate`, every other request to the candidate's origin: its
-   * sync traffic. Absent otherwise.
+   * Under `--candidate`, every other request below the candidate's base URL:
+   * its sync traffic. Absent otherwise.
    */
   readonly sync?: number;
   readonly total: number;
@@ -810,19 +826,20 @@ export function wireByPurpose(
     readonly status: number | null;
     readonly contentLength: number | null;
   }[],
-  syncOrigin: string | null = null,
+  syncBase: string | null = null,
   webSockets: readonly {
     readonly url: string;
     readonly payloadBytesReceived: number;
   }[] = [],
 ): WireByPurpose {
   const bytes = { plan: 0, artifact: 0, catchUp: 0, page: 0, sync: 0 };
+  const underBase = underSyncBase(syncBase);
+  const isSync = (url: URL) => underBase(url.href);
   // A WebSocket has no wire bytes in CDP: its received frames' payloads count.
   for (const socket of webSockets) {
     const url = new URL(socket.url);
     url.protocol = url.protocol === "wss:" ? "https:" : "http:";
-    bytes[syncOrigin !== null && url.origin === syncOrigin ? "sync" : "page"] +=
-      socket.payloadBytesReceived;
+    bytes[isSync(url) ? "sync" : "page"] += socket.payloadBytesReceived;
   }
   for (const request of requests) {
     const url = new URL(request.url);
@@ -833,7 +850,7 @@ export function wireByPurpose(
         ? "artifact"
         : path.endsWith("/v1/changes")
           ? "catchUp"
-          : syncOrigin !== null && url.origin === syncOrigin
+          : isSync(url)
             ? "sync"
             : "page";
     bytes[purpose] +=
@@ -846,7 +863,7 @@ export function wireByPurpose(
   const { sync, ...rest } = bytes;
   return {
     ...rest,
-    ...(syncOrigin === null ? {} : { sync }),
+    ...(syncBase === null ? {} : { sync }),
     total: bytes.plan + bytes.artifact + bytes.catchUp + bytes.page + sync,
   };
 }

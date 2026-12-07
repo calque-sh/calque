@@ -226,6 +226,11 @@ export interface RequestRecord {
    * `protocol`: `h2` or `http/1.1` here.
    */
   protocol: string | null;
+  /**
+   * `Network.Response`'s `connectionId`: requests Chrome sent over one
+   * connection share it.
+   */
+  connectionId: number | null;
   /** The response's `Content-Encoding` and `Content-Length` headers. */
   contentEncoding: string | null;
   contentLength: number | null;
@@ -311,6 +316,7 @@ export class NetworkLedger {
         initiator: payload.initiator.type,
         status: null,
         protocol: null,
+        connectionId: null,
         contentEncoding: null,
         contentLength: null,
         encoded: 0,
@@ -341,6 +347,7 @@ export class NetworkLedger {
       const length = headerValue(headers, "content-length");
       request.status = status;
       request.protocol = payload.response.protocol ?? null;
+      request.connectionId = payload.response.connectionId ?? null;
       request.respondedMs = payload.timestamp * 1_000;
       if (payload.requestId === this.#documentRequestId)
         this.documentCacheControl = headerValue(headers, "cache-control");

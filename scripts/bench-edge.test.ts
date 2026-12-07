@@ -6,7 +6,13 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { parseBenchArguments } from "./bench-conditions.ts";
-import { edgeCaddyfile, planEdge } from "./bench-edge.ts";
+import {
+  calquePath,
+  edgeCaddyfile,
+  edgePorts,
+  edgeRecord,
+  planEdge,
+} from "./bench-edge.ts";
 
 const PORTS = {
   page: 41001,
@@ -57,6 +63,62 @@ test("syncEncode puts encode on the sync site alone", () => {
     edgeCaddyfile(PORTS, "/c/edge.crt", "/c/edge.key"),
     /encode/,
   );
+});
+
+test("under --same-origin the page's site sends /_calque/ to calque, prefix stripped, and the rest to the page", () => {
+  const ports = { ...PORTS, calqueEdge: null, syncEncode: true };
+  const caddyfile = edgeCaddyfile(ports, "/c/edge.crt", "/c/edge.key");
+  assert.match(
+    caddyfile,
+    /^https:\/\/127\.0\.0\.1:45601 \{\n\ttls \/c\/edge\.crt \/c\/edge\.key\n\thandle_path \/_calque\/\* \{\n\t\tencode\n\t\treverse_proxy 127\.0\.0\.1:41002 \{\n\t\t\theader_up Host 127\.0\.0\.1:41002\n\t\t\}\n\t\}\n\thandle \{\n\t\treverse_proxy 127\.0\.0\.1:41001\n\t\}\n\}$/m,
+  );
+  assert.equal(caddyfile.match(/^https:/gm)?.length, 1);
+  assert.match(
+    edgeCaddyfile({ ...ports, calqueTap: 41003 }, "/c/edge.crt", "/c/edge.key"),
+    /^\t\treverse_proxy 127\.0\.0\.1:41003 \{\n\t\t\theader_up Host 127\.0\.0\.1:41002$/m,
+  );
+});
+
+test("under --same-origin calque's base URL is the page's origin at /_calque, on one shaped port", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "calque-edge-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const plan = planEdge(directory, { ...PORTS, calqueEdge: null });
+  assert.equal(plan.pageOrigin, "https://127.0.0.1:45601");
+  assert.equal(plan.calqueBaseUrl, "https://127.0.0.1:45601/_calque");
+  assert.deepEqual(edgePorts(plan), [45601]);
+  assert.deepEqual(edgePorts(planEdge(directory, PORTS)), [45601, 45602]);
+});
+
+test("calque serves a plan's URL at its path less the same-origin prefix", () => {
+  assert.equal(
+    calquePath(
+      new URL("https://127.0.0.1:45601/_calque/v1/artifact-objects/a?cap=b"),
+    ),
+    "/v1/artifact-objects/a",
+  );
+  assert.equal(
+    calquePath(new URL("https://127.0.0.1:45602/v1/changes")),
+    "/v1/changes",
+  );
+  assert.equal(
+    calquePath(new URL("https://127.0.0.1:45601/_calquex/v1/changes")),
+    "/_calquex/v1/changes",
+  );
+});
+
+test("--same-origin needs the edge, and the edge record names it", () => {
+  assert.equal(parseBenchArguments(["--same-origin"]).sameOrigin, true);
+  assert.equal(parseBenchArguments([]).sameOrigin, undefined);
+  assert.throws(
+    () => parseBenchArguments(["--same-origin", "--no-edge"]),
+    /needs the edge/,
+  );
+  assert.throws(
+    () => parseBenchArguments(["--same-origin", "--same-origin"]),
+    /usage: pnpm bench/,
+  );
+  assert.equal(edgeRecord(true, false, true)?.sameOrigin, true);
+  assert.equal(edgeRecord(true)?.sameOrigin, false);
 });
 
 test("--probe-split needs the edge and content-v1", () => {

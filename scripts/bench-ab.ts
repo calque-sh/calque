@@ -394,12 +394,13 @@ const total = (values: readonly unknown[]) =>
 const list = (value: unknown): unknown[] =>
   Array.isArray(value) ? (value as unknown[]) : [];
 
-function originOf(url: unknown): string | null {
+/** An HTTP or WebSocket URL as its HTTP equivalent, or null for any other. */
+function httpUrl(url: unknown): URL | null {
   try {
     const parsed = new URL(String(url));
     if (parsed.protocol === "ws:") parsed.protocol = "http:";
     if (parsed.protocol === "wss:") parsed.protocol = "https:";
-    return parsed.protocol.startsWith("http") ? parsed.origin : null;
+    return parsed.protocol.startsWith("http") ? parsed : null;
   } catch {
     return null;
   }
@@ -453,17 +454,23 @@ export function engagementMissed(
   if (cold.some(({ sample }) => field(sample, "milestones", "readyAt") == null))
     missed.push("a judged sample recorded no coldLoad.readyAt");
   const pageOrigin = field(summary, "result", "candidate", "pageOrigin");
-  const syncOrigin = field(summary, "result", "candidate", "syncOrigin");
+  // The sync server's base URL, which under --same-origin is a path on the
+  // page's origin; a run recorded before that names only its origin.
+  const base = String(
+    field(summary, "result", "candidate", "syncBase") ??
+      field(summary, "result", "candidate", "syncOrigin"),
+  ).replace(/\/?$/u, "/");
+  const isSync = (url: URL) => url.href.startsWith(base);
   for (const { name, sample } of cold) {
     for (const request of list(field(sample, "network", "byRequest"))) {
-      const origin = originOf(field(request, "url"));
-      if (origin === null) continue;
-      if (origin !== pageOrigin && origin !== syncOrigin) {
-        missed.push(`${name} requested ${origin}, outside the edge`);
+      const url = httpUrl(field(request, "url"));
+      if (url === null) continue;
+      if (url.origin !== pageOrigin && !isSync(url)) {
+        missed.push(`${name} requested ${url.origin}, outside the edge`);
         break;
       }
       if (
-        origin === syncOrigin &&
+        isSync(url) &&
         field(request, "state") === "finished" &&
         field(request, "protocol") !== "h2"
       ) {
@@ -473,12 +480,12 @@ export function engagementMissed(
         break;
       }
     }
-    const socket = list(field(sample, "network", "webSockets")).find(
-      (entry) => originOf(field(entry, "url")) !== syncOrigin,
-    );
+    const socket = list(field(sample, "network", "webSockets"))
+      .map((entry) => httpUrl(field(entry, "url")))
+      .find((url) => url === null || !isSync(url));
     if (socket !== undefined)
       missed.push(
-        `${name}'s WebSocket went to ${String(originOf(field(socket, "url")))}, outside the edge`,
+        `${name}'s WebSocket went to ${String(socket?.origin ?? null)}, outside the edge`,
       );
     const workers = field(sample, "sharedWorkers", "failure");
     if (workers) missed.push(`${name}: ${String(workers)}`);

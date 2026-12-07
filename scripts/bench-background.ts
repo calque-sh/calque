@@ -23,6 +23,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { BROWSER_ACCEPT_ENCODING } from "./bench-brotli.ts";
+import { calquePath } from "./bench-edge.ts";
 import {
   NetworkMemoryGuard,
   NetworkMemoryVoid,
@@ -164,13 +165,14 @@ export function lastFramePayload(batch: Uint8Array): Uint8Array {
 }
 
 /**
- * `url`'s path on `base`'s origin. The plan names the browser's change URL,
- * behind the edge when there is one, and the edge forwards it to calque
- * unchanged, so the clients ask calque's loopback address for the same path.
+ * `url`'s path on `base`'s origin, as calque serves it. The plan names the
+ * browser's change URL, behind the edge when there is one, and the edge
+ * forwards it to calque under the path `calquePath` gives, so the clients ask
+ * calque's loopback address for that path.
  */
 export function onOrigin(url: string, base: string): string {
   const parsed = new URL(url);
-  return new URL(`${parsed.pathname}${parsed.search}`, base).href;
+  return new URL(`${calquePath(parsed)}${parsed.search}`, base).href;
 }
 
 /** Which of `clients` observe: `observers` of them, spread evenly by index. */

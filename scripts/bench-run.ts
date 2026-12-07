@@ -669,9 +669,11 @@ async function measure(run: Run) {
     cold.map((sample) => ({ name: sample.name, requests: sample.requests })),
   );
   if (run.shaper) log(preflightLine(preflight));
+  const syncBase = run.candidate === null ? null : run.candidate.run.syncOrigin;
   const pageCoding = judgePageCoding(
     run.pageOrigin,
     cold.map((sample) => ({ name: sample.name, requests: sample.requests })),
+    syncBase,
   );
   log(pageCodingLine(pageCoding));
   const edgeProtocol = judgeEdgeProtocol(
@@ -739,13 +741,9 @@ async function measure(run: Run) {
       valueMs: sample.query?.queryMs ?? null,
     }),
   );
-  // A candidate's other requests to its own origin are its sync traffic.
-  const syncOrigin =
-    run.candidate === null
-      ? null
-      : new URL(run.candidate.run.syncOrigin).origin;
+  // A candidate's other requests below its base URL are its sync traffic.
   const wire = passedCold.map((sample) =>
-    wireByPurpose(sample.requests, syncOrigin, sample.webSockets),
+    wireByPurpose(sample.requests, syncBase, sample.webSockets),
   );
   // The link's rate where the run set one, in Chrome's emulation or the
   // kernel shaper; `above_wire_ms` is null where it did not.
@@ -755,11 +753,8 @@ async function measure(run: Run) {
       {
         verdict: sample.verdict,
         valueMs: sample.coldMs,
-        totalBytes: wireByPurpose(
-          sample.requests,
-          syncOrigin,
-          sample.webSockets,
-        ).total,
+        totalBytes: wireByPurpose(sample.requests, syncBase, sample.webSockets)
+          .total,
       },
       linkMegabitsPerSecond,
     ),
@@ -831,6 +826,7 @@ async function measure(run: Run) {
             arm: run.candidate.candidate.arm,
             pageOrigin: new URL(run.candidate.run.pageOrigin).origin,
             syncOrigin: new URL(run.candidate.run.syncOrigin).origin,
+            syncBase: run.candidate.run.syncOrigin,
             preparation: preparationSummary(completeSets),
           },
         }),
@@ -883,7 +879,7 @@ async function measure(run: Run) {
         artifact: distribution(wire.map((bytes) => bytes.artifact)),
         catchUp: distribution(wire.map((bytes) => bytes.catchUp)),
         page: distribution(wire.map((bytes) => bytes.page)),
-        ...(syncOrigin === null
+        ...(syncBase === null
           ? {}
           : { sync: distribution(wire.map((bytes) => bytes.sync ?? 0)) }),
         total: distribution(wire.map((bytes) => bytes.total)),

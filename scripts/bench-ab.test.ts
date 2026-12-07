@@ -826,6 +826,51 @@ test("the comparisons' engagement clauses for calque hold a block to its regime"
     ),
   );
 
+  // Under --same-origin calque is a path on the page's origin, so the
+  // clauses read its base URL, not its origin.
+  const same = run(root, "same-origin", [1, 2]);
+  const calque = `${PAGE}/_calque`;
+  write(
+    same,
+    "summary.json",
+    summary({
+      candidate: { pageOrigin: PAGE, syncOrigin: PAGE, syncBase: calque },
+    }),
+  );
+  for (const name of ["cold-0.json", "cold-1.json"])
+    write(join(same, "samples"), name, {
+      verdict: "PASS",
+      milestones: { readyAt: 1 },
+      network: {
+        byRequest: [
+          { url: `${PAGE}/`, state: "finished", protocol: "http/1.1" },
+          { url: `${calque}/v1/bootstrap`, state: "finished", protocol: "h2" },
+        ],
+        webSockets: [{ url: "wss://127.0.0.1:45601/_calque/live" }],
+      },
+      storedRows: { hit: true },
+    });
+  assert.deepEqual(engagementMissed(same, m2), []);
+  write(join(same, "samples"), "cold-0.json", {
+    verdict: "PASS",
+    milestones: { readyAt: 1 },
+    network: {
+      byRequest: [
+        {
+          url: `${calque}/v1/bootstrap`,
+          state: "finished",
+          protocol: "http/1.1",
+        },
+      ],
+      webSockets: [{ url: "wss://127.0.0.1:45601/live" }],
+    },
+    storedRows: { hit: true },
+  });
+  assert.deepEqual(engagementMissed(same, m2), [
+    "cold-0's sync request went over http/1.1",
+    "cold-0's WebSocket went to https://127.0.0.1:45601, outside the edge",
+  ]);
+
   const text = judgeAb({
     metric: "M2",
     samples: 2,

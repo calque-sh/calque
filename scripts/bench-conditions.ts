@@ -48,6 +48,12 @@ export interface BenchOptions {
    */
   readonly edge: boolean;
   /**
+   * `--same-origin`: the edge serves calque under the page's origin, at
+   * `SAME_ORIGIN_PATH` on the page's site, so the browser reaches the page
+   * and calque over one connection (`bench-edge.ts`).
+   */
+  readonly sameOrigin?: true;
+  /**
    * `--background-clients <n>`: n clients, each holding a plan and following
    * the change stream through the realtime session.
    */
@@ -265,6 +271,7 @@ export function unjudgedReasons(options: BenchOptions): string[] {
       ? []
       : [`page writing every ${String(options.pageWrites)} ms`]),
     ...(options.probeSplit ? ["probes split by a tap"] : []),
+    ...(options.sameOrigin ? ["calque under the page's origin"] : []),
     ...(options.earlyVisits === undefined
       ? []
       : [
@@ -341,7 +348,7 @@ export function rendersPlan(
 }
 
 const USAGE =
-  "usage: pnpm bench [-- --smoke] [--calque <path>] [--dataset <content-v1|v1>] [--network <off|Mbit/s/latency ms|shaped:Mbit/s/RTT ms>] [--diagnostic] [--hold-until-logged <text>] [--realtime-only] [--postgres-bin <dir>] [--no-edge] [--background-clients <n>] [--background-qos utility] [--load-rate <tx/s>] [--bootstrap-probe <narrow sets>] [--cold-under-load] [--probe-split] [--burst <first visits>] [--tail <transactions>] [--recut-tail-ratio <ratio>] [--recut-min-interval <seconds>] [--recut-keep-ratio <ratio>] [--no-stored-rows] [--no-compacted-catch-up] [--returning] [--between-visits <transactions>] [--schema-change <config-add|rewrite-whole|rename-suspend>] [--candidate <module>] [--judged <n>] [--probes <n>] [--empty-pages <n>] [--preparations <n>] [--plant-delay <ms>] [--oracle <digest|full|check>] [--first-set] [--page-writes <ms>] [--early-visits <n>]";
+  "usage: pnpm bench [-- --smoke] [--calque <path>] [--dataset <content-v1|v1>] [--network <off|Mbit/s/latency ms|shaped:Mbit/s/RTT ms>] [--diagnostic] [--hold-until-logged <text>] [--realtime-only] [--postgres-bin <dir>] [--no-edge] [--same-origin] [--background-clients <n>] [--background-qos utility] [--load-rate <tx/s>] [--bootstrap-probe <narrow sets>] [--cold-under-load] [--probe-split] [--burst <first visits>] [--tail <transactions>] [--recut-tail-ratio <ratio>] [--recut-min-interval <seconds>] [--recut-keep-ratio <ratio>] [--no-stored-rows] [--no-compacted-catch-up] [--returning] [--between-visits <transactions>] [--schema-change <config-add|rewrite-whole|rename-suspend>] [--candidate <module>] [--judged <n>] [--probes <n>] [--empty-pages <n>] [--preparations <n>] [--plant-delay <ms>] [--oracle <digest|full|check>] [--first-set] [--page-writes <ms>] [--early-visits <n>]";
 
 export function parseBenchArguments(
   arguments_: readonly string[],
@@ -356,6 +363,7 @@ export function parseBenchArguments(
   let realtimeOnly = false;
   let postgresBin: string | null = null;
   let edge = true;
+  let sameOrigin = false;
   let backgroundClients: number | null = null;
   let backgroundQos: BackgroundQos | null = null;
   let loadRate: number | null = null;
@@ -415,6 +423,7 @@ export function parseBenchArguments(
       postgresBin = resolve(value(index));
       index += 1;
     } else if (argument === "--no-edge" && edge) edge = false;
+    else if (argument === "--same-origin" && !sameOrigin) sameOrigin = true;
     else if (
       argument === "--background-clients" &&
       backgroundClients === null
@@ -532,6 +541,10 @@ export function parseBenchArguments(
     throw new Error(
       "--tail is caught up by the cold samples, so it takes no --realtime-only",
     );
+  if (sameOrigin && !edge)
+    throw new Error(
+      "--same-origin serves calque under the edge's page site, so it needs the edge",
+    );
   if (probeSplit && (!edge || (dataset ?? DEFAULT_DATASET) !== "content-v1"))
     throw new Error(
       "--probe-split taps the edge's sync site and finds a probe by its content-v1 message, so it needs the edge and content-v1",
@@ -606,6 +619,7 @@ export function parseBenchArguments(
     realtimeOnly,
     postgresBin,
     edge,
+    ...(sameOrigin ? { sameOrigin: true as const } : {}),
     ...(backgroundClients === null ? {} : { backgroundClients }),
     ...(backgroundQos === null ? {} : { backgroundQos }),
     ...(loadRate === null ? {} : { loadRate }),
@@ -907,7 +921,7 @@ export function benchPlan(
  */
 export function withConditions(
   options: Pick<BenchOptions, "dataset" | "network" | "edge"> &
-    Partial<Pick<BenchOptions, "candidate">>,
+    Partial<Pick<BenchOptions, "candidate" | "sameOrigin">>,
   record: object,
 ): object {
   return {
@@ -916,7 +930,11 @@ export function withConditions(
       dataset: options.dataset,
       network: options.network,
       renderedPlan: rendersPlan(options),
-      edge: edgeRecord(options.edge, options.candidate?.edgeEncode === true),
+      edge: edgeRecord(
+        options.edge,
+        options.candidate?.edgeEncode === true,
+        options.sameOrigin === true,
+      ),
     },
   };
 }

@@ -75,13 +75,17 @@ test("the last frame of a batch is found by its length prefixes alone", () => {
   assert.throws(() => lastFramePayload(new Uint8Array(4)), /whole sequence/u);
 });
 
-test("a plan's change URL is asked of calque's loopback origin on the same path", () => {
+test("a plan's change URL is asked of calque's loopback origin at the path calque serves it", () => {
+  assert.equal(
+    onOrigin("https://127.0.0.1:8443/v1/changes?x=1", "http://127.0.0.1:8787/"),
+    "http://127.0.0.1:8787/v1/changes?x=1",
+  );
   assert.equal(
     onOrigin(
       "https://127.0.0.1:8443/_calque/v1/changes?x=1",
       "http://127.0.0.1:8787/",
     ),
-    "http://127.0.0.1:8787/_calque/v1/changes?x=1",
+    "http://127.0.0.1:8787/v1/changes?x=1",
   );
 });
 
