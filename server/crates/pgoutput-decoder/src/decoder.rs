@@ -2022,7 +2022,7 @@ mod tests {
             collections::BTreeMap,
             sync::mpsc,
             thread,
-            time::{Duration, SystemTime, UNIX_EPOCH},
+            time::{Duration, Instant, SystemTime, UNIX_EPOCH},
         };
 
         use pg_walstream::{parse_lsn, PgReplicationConnection};
@@ -2208,6 +2208,24 @@ mod tests {
         assert_eq!(spooled_transaction_count(&decoder), 0);
 
         drop(replication);
+        // The walsender exits after the connection closes, not with it, and a
+        // slot it still holds cannot be dropped.
+        let released_by = Instant::now() + Duration::from_secs(10);
+        while source
+            .query_one(
+                "SELECT active_pid FROM pg_catalog.pg_replication_slots WHERE slot_name = $1",
+                &[&slot],
+            )
+            .unwrap()
+            .get::<_, Option<i32>>(0)
+            .is_some()
+        {
+            assert!(
+                Instant::now() < released_by,
+                "the walsender kept {slot} for 10 s after its connection closed"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
         source
             .query_one("SELECT pg_catalog.pg_drop_replication_slot($1)", &[&slot])
             .unwrap();
