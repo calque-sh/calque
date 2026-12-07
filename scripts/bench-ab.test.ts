@@ -703,6 +703,64 @@ test("a block whose container events went unread runs once more, and no result i
   assert.match(again, /no reading, an arm has no result/u);
 });
 
+test("a block a host network change disturbed runs once more, and unread changes rerun nothing", () => {
+  const root = mkdtempSync(join(tmpdir(), "bench-ab-"));
+  const argv = blockArguments("M2", 8, []);
+  const withChanges = (name: string, networkChanges: object) => {
+    const directory = run(root, name, around(1100, SPREAD));
+    write(directory, "summary.json", summary({}, { networkChanges }));
+    return directory;
+  };
+  const changed = withChanges("changed", {
+    recorded: true,
+    changes: 4,
+    disturbed: [
+      { sample: "cold-3", changes: [1, 2] },
+      { sample: "probe-4", changes: [3] },
+    ],
+  });
+  assert.equal(
+    rerunReason(block("A", changed), "M2", argv),
+    "a network change disturbed cold-3",
+  );
+  assert.equal(
+    rerunReason(block("A", changed), "M4", blockArguments("M4", 1, [])),
+    "a network change disturbed probe-4",
+  );
+  // M5 reads the same visits, but times queries over rows already in the page.
+  assert.equal(rerunReason(block("A", changed), "M5a", argv), null);
+  const unread = withChanges("unread", {
+    recorded: false,
+    failure:
+      "network changes are read from macOS's unified log, and this host runs linux",
+  });
+  assert.equal(rerunReason(block("A", unread), "M2", argv), null);
+  const quiet = withChanges("quiet", {
+    recorded: true,
+    changes: 2,
+    disturbed: [],
+  });
+  const text = judgeAb({
+    metric: "M2",
+    samples: 8,
+    arms,
+    blocks: [
+      block("A", changed),
+      block("B", unread),
+      block("A", quiet),
+      { ...block("A", run(root, "again", around(1100, SPREAD))), replaces: 1 },
+    ],
+  });
+  assert.match(
+    text,
+    /block 1 A .*: changed a network change disturbed cold-3; read as block 4/u,
+  );
+  assert.match(text, /network changes in its samples: cold-3/u);
+  assert.match(text, /network changes unread \(.*this host runs linux\)/u);
+  assert.match(text, /no network change in its samples \(2 in the run\)/u);
+  assert.match(text, /network changes unread \(no record\)/u);
+});
+
 test("an M4 block whose writer missed 200 transactions a second runs once more, and no result if it misses again", () => {
   const root = mkdtempSync(join(tmpdir(), "bench-ab-"));
   const probes = (name: string, rate: number) => {

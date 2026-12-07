@@ -198,27 +198,35 @@ export interface DisturbedSample {
   readonly events: readonly Omit<DockerEvent, "own">[];
 }
 
-interface WrittenRecord {
+export interface WrittenRecord {
   readonly name: string;
   readonly writtenAtMs: number;
   /** Set by a preparation and the realtime session. */
   readonly startedAtMs?: number;
   readonly warmup: boolean;
+  /** A probe's commit to its paint on this host's clock, when its session's clock says. */
+  readonly spanMs?: readonly [number, number];
+}
+
+export interface JudgedWindow {
+  readonly sample: string;
+  readonly opens: number;
+  readonly closes: number;
+  /** A probe's own commit to paint, inside the session's window. */
+  readonly spanMs?: readonly [number, number];
 }
 
 /**
  * Each judged sample (a preparation, a visit, a probe that is not a warm-up)
- * with another container's disturbing events in its window: from
- * `DISTURBANCE_LEAD_MS` before the sample started, or before the run's
- * previous record was written when the record does not say, until its own
- * record was written. A probe's record is written once its realtime session
- * ends, so each probe takes the session's window.
+ * and its window: from when the sample started, or when the run's previous
+ * record was written when the record does not say, until its own record was
+ * written. A probe's record is written once its realtime session ends, so
+ * each probe takes the session's window.
  */
-export function disturbedSamples(
+export function judgedWindows(
   records: readonly WrittenRecord[],
-  events: readonly DockerEvent[],
   startMs: number,
-): DisturbedSample[] {
+): JudgedWindow[] {
   const isProbe = (name: string) => /^probe-\d+$/u.test(name);
   const ordered = [...records].sort((a, b) => a.writtenAtMs - b.writtenAtMs);
   const windows = new Map<string, readonly [number, number]>();
@@ -228,7 +236,6 @@ export function disturbedSamples(
     from = record.writtenAtMs;
   }
   const session = windows.get("realtime-0");
-  const foreign = disturbing(events);
   return ordered.flatMap((record) => {
     const probe = isProbe(record.name);
     if (!(probe ? !record.warmup : /^(?:prepare|cold)-\d+$/u.test(record.name)))
@@ -236,21 +243,47 @@ export function disturbedSamples(
     const window = probe ? session : windows.get(record.name);
     if (window === undefined) return [];
     const [opens, closes] = window;
-    const inside = foreign
-      .filter(
-        (event) =>
-          event.atMs >= opens - DISTURBANCE_LEAD_MS && event.atMs <= closes,
-      )
-      .map(({ atMs, action, container }) => ({ atMs, action, container }));
-    return inside.length === 0 ? [] : [{ sample: record.name, events: inside }];
+    return [
+      {
+        sample: record.name,
+        opens,
+        closes,
+        ...(probe && record.spanMs !== undefined
+          ? { spanMs: record.spanMs }
+          : {}),
+      },
+    ];
   });
+}
+
+/**
+ * Each judged sample with another container's disturbing events in its
+ * window or the `DISTURBANCE_LEAD_MS` before it.
+ */
+export function disturbedSamples(
+  records: readonly WrittenRecord[],
+  events: readonly DockerEvent[],
+  startMs: number,
+): DisturbedSample[] {
+  const foreign = disturbing(events);
+  return judgedWindows(records, startMs).flatMap(
+    ({ sample, opens, closes }) => {
+      const inside = foreign
+        .filter(
+          (event) =>
+            event.atMs >= opens - DISTURBANCE_LEAD_MS && event.atMs <= closes,
+        )
+        .map(({ atMs, action, container }) => ({ atMs, action, container }));
+      return inside.length === 0 ? [] : [{ sample, events: inside }];
+    },
+  );
 }
 
 function disturbing(events: readonly DockerEvent[]): DockerEvent[] {
   return events.filter((event) => !event.own && DISTURBING.has(event.action));
 }
 
-function parsed<T>(text: string): T | null {
+export function parsed<T>(text: string): T | null {
   try {
     return JSON.parse(text) as T;
   } catch {
@@ -286,30 +319,7 @@ function readSummary(
         .split("\n")
         .flatMap((line) => parsed<DockerEvent>(line) ?? [])
     : [];
-  const samples = join(directory, "samples");
-  const records = existsSync(samples)
-    ? readdirSync(samples)
-        .filter((file) => file.endsWith(".json"))
-        .flatMap((file) => {
-          const record = parsed<{
-            writtenAtMs?: unknown;
-            startedAtMs?: unknown;
-            warmup?: unknown;
-          }>(readFileSync(join(samples, file), "utf8"));
-          return typeof record?.writtenAtMs === "number"
-            ? [
-                {
-                  name: file.slice(0, -".json".length),
-                  writtenAtMs: record.writtenAtMs,
-                  ...(typeof record.startedAtMs === "number"
-                    ? { startedAtMs: record.startedAtMs }
-                    : {}),
-                  warmup: record.warmup === true,
-                },
-              ]
-            : [];
-        })
-    : [];
+  const records = readRecords(directory);
   return {
     file: DOCKER_EVENTS_FILE,
     recorded: stream?.recorded ?? false,
@@ -319,4 +329,54 @@ function readSummary(
     otherContainerEvents: disturbing(events).length,
     disturbed: disturbedSamples(records, events, startMs),
   };
+}
+
+interface SampleFile {
+  readonly writtenAtMs?: unknown;
+  readonly startedAtMs?: unknown;
+  readonly warmup?: unknown;
+  readonly tBeforeMs?: unknown;
+  readonly judgement?: { readonly matchMs?: unknown } | null;
+  readonly clock?: { readonly monotonicMinusEpochSeconds?: unknown } | null;
+}
+
+/**
+ * The run's sample records, each with when it was written. A probe whose
+ * session's record says how its monotonic clock stands to this host's also
+ * carries its commit to its paint on this host's clock.
+ */
+export function readRecords(directory: string): WrittenRecord[] {
+  const samples = join(directory, "samples");
+  if (!existsSync(samples)) return [];
+  const files = readdirSync(samples)
+    .filter((file) => file.endsWith(".json"))
+    .flatMap((file) => {
+      const record = parsed<SampleFile>(
+        readFileSync(join(samples, file), "utf8"),
+      );
+      return typeof record?.writtenAtMs === "number"
+        ? [{ name: file.slice(0, -".json".length), record }]
+        : [];
+    });
+  const offset = files.find(({ name }) => name === "realtime-0")?.record.clock
+    ?.monotonicMinusEpochSeconds;
+  return files.map(({ name, record }) => {
+    const commit = record.tBeforeMs;
+    const paint = record.judgement?.matchMs;
+    return {
+      name,
+      writtenAtMs: record.writtenAtMs as number,
+      ...(typeof record.startedAtMs === "number"
+        ? { startedAtMs: record.startedAtMs }
+        : {}),
+      warmup: record.warmup === true,
+      ...(typeof offset === "number" &&
+      typeof commit === "number" &&
+      typeof paint === "number"
+        ? {
+            spanMs: [commit - offset * 1000, paint - offset * 1000] as const,
+          }
+        : {}),
+    };
+  });
 }

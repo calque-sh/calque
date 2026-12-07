@@ -53,6 +53,11 @@ import { postgresEnvironmentFromUrl } from "./bench-fixture.ts";
 import { FrameHasher, STABLE_PAINT_RULE } from "./bench-frames.ts";
 import { type HostRecord, readHost } from "./bench-host.ts";
 import {
+  type NetworkReading,
+  networkChangesSummary,
+  readNetworkChanges,
+} from "./bench-network-changes.ts";
+import {
   type BrowserExit,
   launchTarget,
   readBrowserExit,
@@ -211,6 +216,7 @@ async function main(arguments_: readonly string[]): Promise<void> {
   const startedAt = new Date().toISOString();
   const containerEvents = watchDockerEvents(directory, Date.parse(startedAt));
   let containerReading: StreamReading | null = null;
+  let networkReading: NetworkReading | null = null;
 
   const children: ChildHandle[] = [];
   const servers = new Set<ChildHandle>();
@@ -235,6 +241,11 @@ async function main(arguments_: readonly string[]): Promise<void> {
   if (shaper) process.once("exit", shaperDown);
   const cleanup = async () => {
     containerReading ??= await containerEvents.stop();
+    networkReading ??= await readNetworkChanges(
+      directory,
+      Date.parse(startedAt),
+      Date.now(),
+    );
     shaperDown();
     await Promise.allSettled(
       [...servers, ...children].map((child) => stopChild(child)),
@@ -311,6 +322,11 @@ async function main(arguments_: readonly string[]): Promise<void> {
       directory,
       Date.parse(startedAt),
       containerReading,
+    ),
+    networkChanges: networkChangesSummary(
+      directory,
+      Date.parse(startedAt),
+      networkReading,
     ),
   });
   const stop = runStop(directory, summary, cleanup);

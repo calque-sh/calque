@@ -33,10 +33,14 @@
  * is read in its place, when another container in the Docker VM started,
  * restarted, stopped, was killed, died or ran out of memory during a sample
  * the metric reads or in the minute before it (`bench-docker-events.ts`),
- * when its container events went unread, or, for M4, when its writer ran
- * under 200 transactions a second. The run again is read as it ran, disturbed
- * or not, unless its events went unread or its writer missed the rate: then
- * its arm has no result. Both runs stay in ab.json and the read-out.
+ * when its container events went unread, for M2, M3 and M4 when the host's
+ * network changed during such a sample or in the second before it
+ * (`bench-network-changes.ts`), or, for M4, when its writer ran under 200
+ * transactions a second. The run again is read as it ran, disturbed or not,
+ * unless its events went unread or its writer missed the rate: then its arm
+ * has no result. Network changes that went unread rerun nothing, since only
+ * macOS logs them; the read-out says so. Both runs stay in ab.json and the
+ * read-out.
  * The answer is directional and holds for this host only: it says whether B
  * differs from A on this metric here, and is never a comparison's verdict nor
  * a statement about another system.
@@ -391,14 +395,41 @@ interface Disturbance {
 
 /** The samples of `metric` another container disturbed, as the run's summary.json records them. */
 function disturbances(directory: string, metric: MetricId): Disturbance[] {
+  return disturbedIn(directory, metric, "dockerEvents") as Disturbance[];
+}
+
+/**
+ * The metrics a network change can move: a visit's paint and a probe's. A
+ * preparation never reaches the browser, and M5 times queries over rows
+ * already in the page.
+ */
+const NETWORK_BOUND: ReadonlySet<MetricId> = new Set(["M2", "M3", "M4"]);
+
+/** The samples of `metric` a host network change disturbed, as the run's summary.json records them. */
+function networkDisturbances(
+  directory: string,
+  metric: MetricId,
+): { readonly sample: string }[] {
+  return NETWORK_BOUND.has(metric)
+    ? disturbedIn(directory, metric, "networkChanges")
+    : [];
+}
+
+function disturbedIn(
+  directory: string,
+  metric: MetricId,
+  record: "dockerEvents" | "networkChanges",
+): { readonly sample: string }[] {
   const disturbed = field(
     json(join(directory, "summary.json")),
-    "dockerEvents",
+    record,
     "disturbed",
   );
   const kind = new RegExp(`^${METRICS[metric].record}-\\d+$`, "u");
   return Array.isArray(disturbed)
-    ? (disturbed as Disturbance[]).filter((entry) => kind.test(entry.sample))
+    ? (disturbed as { readonly sample: string }[]).filter((entry) =>
+        kind.test(entry.sample),
+      )
     : [];
 }
 
@@ -654,8 +685,8 @@ function rateMiss(directory: string, metric: MetricId): string | null {
 
 /**
  * Why a block runs once more after the last, or null: every check held, and
- * another container disturbed a sample it reads, its container events went
- * unread, or, for M4, its writer missed the rate.
+ * another container or a host network change disturbed a sample it reads,
+ * its container events went unread, or, for M4, its writer missed the rate.
  */
 export function rerunReason(
   block: Block,
@@ -665,11 +696,14 @@ export function rerunReason(
   if (block.run === null || armFailure(block, metric, argv) !== null)
     return null;
   const disturbed = disturbances(block.run, metric);
+  const changed = networkDisturbances(block.run, metric);
   return (
     eventsUnread(block.run) ??
     (disturbed.length > 0
       ? `another container disturbed ${disturbed.map((entry) => entry.sample).join(", ")}`
-      : rateMiss(block.run, metric))
+      : changed.length > 0
+        ? `a network change disturbed ${changed.map((entry) => entry.sample).join(", ")}`
+        : rateMiss(block.run, metric))
   );
 }
 
@@ -688,6 +722,25 @@ function containersLine(directory: string, metric: MetricId): string {
   return disturbed.length === 0
     ? `no other container disturbed its samples (${String(field(events, "otherContainerEvents"))} events in the run)`
     : `other containers in its samples: ${disturbed.map((entry) => `${entry.sample} ${entry.events.map((event) => event.action).join(", ")}`).join("; ")}`;
+}
+
+/** What a block's read-out says of the host's network changes around its samples, for a metric they can move. */
+function networkLine(directory: string, metric: MetricId): string[] {
+  if (!NETWORK_BOUND.has(metric)) return [];
+  const changes = field(
+    json(join(directory, "summary.json")),
+    "networkChanges",
+  );
+  if (field(changes, "recorded") !== true)
+    return [
+      `network changes unread (${String(field(changes, "failure") ?? "no record")})`,
+    ];
+  const changed = networkDisturbances(directory, metric);
+  return [
+    changed.length === 0
+      ? `no network change in its samples (${String(field(changes, "changes"))} in the run)`
+      : `network changes in its samples: ${changed.map((entry) => entry.sample).join(", ")}`,
+  ];
 }
 
 // The rule ------------------------------------------------------------------------
@@ -1113,6 +1166,7 @@ export function judgeAb(
         `${head}: ${block.run.split("/").pop() ?? ""} ${rerunReason(block, metric, argv) ?? "ran again"}; read as block ${String(again)}`,
       );
       line(`   ${containersLine(block.run, metric)}`);
+      for (const text of networkLine(block.run, metric)) line(`   ${text}`);
       return;
     }
     if (block.run === null || !existsSync(block.run)) {
@@ -1145,6 +1199,7 @@ export function judgeAb(
       `${head}: ${block.run.split("/").pop() ?? ""} exit ${String(block.exit)} checks ${failure ?? "held"}; n ${String(values.length)} not PASS ${String(notPass)} median ${format(median(values))}${metric === "M4" ? `; writer ${format(rate)} tx/s` : ""}`,
     );
     line(`   ${containersLine(block.run, metric)}`);
+    for (const text of networkLine(block.run, metric)) line(`   ${text}`);
   });
   line();
   if (metric === "M4") {
