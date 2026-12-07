@@ -30,8 +30,11 @@ recording.</sub>
 | Filter and sort every row                |  **35 ms** | p95                                                       |
 
 Measured over an emulated 100 Mbit/s link with 30 ms of latency, every sample
-checked row by row against PostgreSQL. The laptop was busy at the time, so the
-numbers are directional. [How they were measured](docs/benchmark.md).
+checked row by row against PostgreSQL. The emulation leaves out connection
+setup and TCP slow start: on 2026-12-07, over a kernel-shaped link at the same
+rate and latency, the same laptop read the first visit at about 1,085 ms. The
+laptop was busy in both runs, so the numbers are directional.
+[How they were measured](docs/benchmark.md).
 
 > [!NOTE]
 > Calque is alpha. APIs and the protocol can still change between releases.

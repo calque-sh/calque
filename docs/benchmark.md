@@ -19,8 +19,17 @@ published run, each of 30 cold loads moved a median 7.7 MB, which takes 618 ms
 at 100 Mbit/s, and reached a complete stable paint in a median 747 ms. The
 summary's `above_wire_ms` is that difference for each sample: a median 129 ms
 and a p95 of 142 ms, spent on request round trips, digest checks, decoding,
-indexing and painting. The run was directional, and Chrome's emulation
-serializes decode with the wire, so the emulated figure errs pessimistic.
+indexing and painting. The run was directional.
+
+Chrome's emulation leaves out TCP and TLS connection setup and TCP slow
+start, so the emulated figure errs optimistic. On 2026-12-07, on the same
+laptop, the same page read a median of about 750 ms under the emulation and
+about 1,085 ms over a kernel-shaped link at the same 100 Mbit/s and 30 ms
+round trip (`--network shaped:100/30`), also directional. Of the 335 ms
+between them, about 75 ms is the page's own connection setup, 73 ms a second
+cold connection, to calque's origin, for the artifact, and about 186 ms slow
+start, with the page's scripts sharing the link. The artifact's decode ended
+within 3 ms of its last byte under both.
 
 ## The published run
 

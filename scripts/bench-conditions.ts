@@ -211,7 +211,7 @@ export const DEFAULT_NETWORK: NetworkProfile = Object.freeze({
 });
 
 export const NETWORK_CAVEAT =
-  "Chrome's network emulation serializes the browser's native decode with the wire, measured on Chromium 149; a real link keeps receiving during decode, so an emulated cold number errs pessimistic. It adds its latency before a response starts, not to a response already open, so every live batch after a streamed response's first skips the one-way time a real link adds, and an emulated realtime number errs optimistic by about half the round trip. It models no TCP slow start or loss.";
+  "Chrome's network emulation models no TCP or TLS connection setup, no TCP slow start and no loss, so an emulated cold number errs optimistic, even though it serializes the browser's native decode with the wire (measured on Chromium 149) where a real link keeps receiving. It adds its latency before a response starts, not to a response already open, so every live batch after a streamed response's first skips the one-way time a real link adds, and an emulated realtime number errs optimistic by about half the round trip.";
 
 /** `off`, `<Mbit/s>/<latency ms>`, or `shaped:<Mbit/s>/<RTT ms>`. */
 export function parseNetwork(
