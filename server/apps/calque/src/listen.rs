@@ -715,6 +715,33 @@ mod tests {
         ))
     }
 
+    /// Trickles a head that never ends into `stream`, one byte each eighth of
+    /// `bound`, and returns what [`read_until_closed`] reads from it meanwhile.
+    async fn trickled_head(
+        stream: tokio::net::TcpStream,
+        bound: Duration,
+        wait: Duration,
+    ) -> Option<(String, std::time::Instant)> {
+        use tokio::io::AsyncWriteExt as _;
+
+        let (mut answered, mut trickling) = stream.into_split();
+        let trickle = async {
+            for byte in b"GET / HTTP/1.1\r\nhost: localhost\r\nx-padding: " {
+                if trickling.write_all(&[*byte]).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(bound / 8).await;
+            }
+            std::future::pending::<()>().await;
+        };
+        // Read first, so no byte is written after the answer is in.
+        tokio::select! {
+            biased;
+            read = read_until_closed(&mut answered, wait) => read,
+            () = trickle => unreachable!(),
+        }
+    }
+
     /// A new connection whose head has not arrived whole within the bound is
     /// closed, however steadily its bytes trickle in, and so is one that sends
     /// nothing. Each close is logged with its peer's address; a peer that
@@ -732,7 +759,6 @@ mod tests {
         let started = std::time::Instant::now();
         let trickling = tokio::net::TcpStream::connect(address).await.unwrap();
         let trickling_peer = trickling.local_addr().unwrap();
-        let (mut answered, mut trickling) = trickling.into_split();
         let mut silent = tokio::net::TcpStream::connect(address).await.unwrap();
         let silent_peer = silent.local_addr().unwrap();
         let mut leaving = tokio::net::TcpStream::connect(address).await.unwrap();
@@ -742,24 +768,10 @@ mod tests {
             .await
             .unwrap();
         drop(leaving);
-        let trickled = async {
-            let trickle = async {
-                for byte in b"GET / HTTP/1.1\r\nhost: localhost\r\nx-padding: " {
-                    if trickling.write_all(&[*byte]).await.is_err() {
-                        break;
-                    }
-                    tokio::time::sleep(bound / 8).await;
-                }
-                std::future::pending::<()>().await;
-            };
-            // Read first, so no byte is written after the answer is in.
-            tokio::select! {
-                biased;
-                read = read_until_closed(&mut answered, wait) => read,
-                () = trickle => unreachable!(),
-            }
-        };
-        let (trickled, silent) = tokio::join!(trickled, read_until_closed(&mut silent, wait));
+        let (trickled, silent) = tokio::join!(
+            trickled_head(trickling, bound, wait),
+            read_until_closed(&mut silent, wait)
+        );
         for (closed, kind) in [(trickled, "trickling"), (silent, "silent")] {
             let (answer, closed) = closed.unwrap_or_else(|| panic!("a {kind} head is still read"));
             assert_eq!(answer, "", "{kind}");
@@ -826,23 +838,10 @@ mod tests {
             tokio::time::sleep(3 * bound).await;
         }
 
-        let (mut answered, mut trickling) = connection.into_split();
         let first_byte = std::time::Instant::now();
-        let trickle = async {
-            for byte in b"GET / HTTP/1.1\r\nhost: localhost\r\nx-padding: " {
-                if trickling.write_all(&[*byte]).await.is_err() {
-                    break;
-                }
-                tokio::time::sleep(bound / 8).await;
-            }
-            std::future::pending::<()>().await;
-        };
-        let (answer, closed) = tokio::select! {
-            biased;
-            read = read_until_closed(&mut answered, wait) => read,
-            () = trickle => unreachable!(),
-        }
-        .expect("a trickled head on a kept-alive connection is still read");
+        let (answer, closed) = trickled_head(connection, bound, wait)
+            .await
+            .expect("a trickled head on a kept-alive connection is still read");
         assert_eq!(answer, "");
         assert!(closed - first_byte >= bound);
         let closes = logged.head_closes(1, wait).await;

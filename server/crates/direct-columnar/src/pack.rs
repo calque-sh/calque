@@ -25,9 +25,8 @@ const SEPARATOR: u8 = 0xff;
 const INT_LIMIT: i64 = 1 << 51;
 /// The most bytes a zigzag delta of two such values takes.
 const MAX_INT_WIDTH: u8 = 7;
-/// The size test's brotli parameters. Every form is measured at quality 5,
-/// whole when it is no longer than [`SIZE_TEST_CHUNK_BYTES`] and in runs of
-/// that length otherwise: the size tests are most of a pack's time.
+/// The size test's brotli parameters, at a low quality: the size tests are
+/// most of a pack's time.
 const SIZE_TEST_QUALITY: i32 = 5;
 const SIZE_TEST_LGWIN: i32 = 24;
 /// The most size tests that run at once, each on a thread of its own. They
@@ -35,7 +34,7 @@ const SIZE_TEST_LGWIN: i32 = 24;
 const SIZE_TEST_THREADS: usize = 8;
 /// The longest run of a size test's input that one brotli stream measures,
 /// so that one long column does not hold the pack for a whole stream of it.
-/// A shorter input is measured whole, as before.
+/// A shorter input is measured whole.
 const SIZE_TEST_CHUNK_BYTES: usize = 4 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
