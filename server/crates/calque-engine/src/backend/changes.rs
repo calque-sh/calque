@@ -428,6 +428,7 @@ impl LocalBackend {
         let (batch, _) = self
             .long_poll(&incoming, incoming.request(), &mut wakes)
             .await?;
+        self.forget_acknowledged(&incoming, &batch.acknowledged_mutation_ids);
         Ok(batch)
     }
 
@@ -535,13 +536,16 @@ impl LocalBackend {
         let (first, grant_expiry) = self
             .build_under_fence(&incoming, incoming.request(), &mut held, now)
             .await?;
+        let registers_writes = self.registers_writes(incoming.request());
         // A batch that ends on a revocation barrier is the answer even when it
         // does not move the cursor: a client standing on the barrier's cursor
         // would otherwise wait out its stream for a barrier already signed.
         if first.revocation_barrier_emitted || first.reached_requested_fence {
+            self.forget_acknowledged(&incoming, &first.acknowledged_mutation_ids);
             return Ok(ChangeStream {
                 first: Some(first),
                 rest: None,
+                registers_writes,
             });
         }
         let lifetime = Duration::from_millis(u64::from(incoming.request().long_poll_timeout_ms));
@@ -552,6 +556,7 @@ impl LocalBackend {
         let mut request = incoming.request().clone();
         request.from_cursor_exclusive = first.through_cursor_inclusive.clone();
         let (first, unsent) = if moved {
+            self.forget_acknowledged(&incoming, &first.acknowledged_mutation_ids);
             (Some(first), None)
         } else {
             (None, Some(first))
@@ -576,6 +581,7 @@ impl LocalBackend {
         Ok(ChangeStream {
             first,
             rest: Some(receiver),
+            registers_writes,
         })
     }
 
@@ -662,6 +668,7 @@ impl LocalBackend {
                 () = &mut deadline => break,
                 sent = sender.send(batch.chunks) => if sent.is_err() { return },
             }
+            self.forget_acknowledged(&stream.incoming, &batch.acknowledged_mutation_ids);
             if let Some((from, through, bytes)) = carried {
                 tracing::debug!(
                     target: "calque::delivery",
@@ -680,7 +687,9 @@ impl LocalBackend {
             }
         }
         if let Some(unsent) = stream.unsent.take() {
-            let _ = sender.send(unsent.chunks).await;
+            if sender.send(unsent.chunks).await.is_ok() {
+                self.forget_acknowledged(&stream.incoming, &unsent.acknowledged_mutation_ids);
+            }
         }
     }
 
@@ -763,8 +772,9 @@ impl LocalBackend {
             acknowledgeable_mutation_ids: ResolvedMutationAcknowledgements::default(),
             revocation_barrier: revocation.and_then(|revocation| revocation.signed),
         };
-        let acknowledgements = (!incoming.pending_mutation_ids().is_empty())
-            .then(|| self.resolve_acknowledgements(incoming, &grant.plan.scope));
+        let registered = self.registers_writes(request);
+        let acknowledgements = (registered || !incoming.pending_mutation_ids().is_empty())
+            .then(|| self.resolve_acknowledgements(incoming, &grant.plan.scope, registered));
         let mut request = request.clone();
         request.accept_compacted_batches &= self.inner.compacted_catch_up;
         Ok(

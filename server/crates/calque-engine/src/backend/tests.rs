@@ -754,7 +754,7 @@ impl Fixture {
             .expect("the plan is fenced")
     }
 
-    fn write(&self, token: &str, device_id: &str, now: i64) -> Result<(), MutationHttpError> {
+    fn write(&self, token: &str, device_id: &str, now: i64) -> Result<String, MutationHttpError> {
         self.plans.authorize_write(
             token.as_bytes(),
             "client-1",

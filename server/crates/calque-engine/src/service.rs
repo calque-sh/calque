@@ -646,7 +646,9 @@ fn cors_response(mut response: Response, origin: &str, preflight: bool) -> Respo
     headers.insert(header::VARY, HeaderValue::from_static("Origin"));
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("Content-Encoding, Content-Length, Content-Type, Retry-After"),
+        HeaderValue::from_static(
+            "Content-Encoding, Content-Length, Content-Type, Retry-After, X-Calque-Registers-Writes",
+        ),
     );
     if preflight {
         headers.insert(
@@ -1112,6 +1114,7 @@ mod tests {
             Ok(change_http::ChangeStream {
                 first: None,
                 rest: self.0.lock().unwrap().take(),
+                registers_writes: false,
             })
         }
     }

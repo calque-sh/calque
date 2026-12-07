@@ -615,6 +615,16 @@ fn bootstrap_response_holding(
     relation: &str,
     held: &[&str],
 ) -> HttpResponse {
+    bootstrap_response_for(port, grant, relation, held, "revocation-live")
+}
+
+fn bootstrap_response_for(
+    port: u16,
+    grant: &str,
+    relation: &str,
+    held: &[&str],
+    client_instance_id: &str,
+) -> HttpResponse {
     let document = serde_json::json!({
         "protocolVersion": 1,
         "requiredTables": [relation],
@@ -622,7 +632,7 @@ fn bootstrap_response_holding(
         "acceptedEncodings": ["zstd", "identity"],
         "memoryBudgetBytes": 1_073_741_824_u64,
         "clientHeapReserveBytes": 67_108_864_u64,
-        "clientInstanceId": "revocation-live",
+        "clientInstanceId": client_instance_id,
         "deviceId": "revocation-live-device",
     });
     http(
@@ -808,7 +818,7 @@ enum Streamed {
 struct OpenStream {
     received: std::sync::mpsc::Receiver<Streamed>,
     /// Signalled once the response head has arrived.
-    opened: std::sync::mpsc::Receiver<()>,
+    opened: std::sync::mpsc::Receiver<bool>,
     connection: TcpStream,
 }
 
@@ -825,9 +835,9 @@ impl OpenStream {
     /// Waits for the response head. `calque serve` sends it once the stream
     /// holds its place among the open streams and has given its request
     /// permit back.
-    fn opens_within(&self, within: Duration) {
-        if self.opened.recv_timeout(within).is_ok() {
-            return;
+    fn opens_within(&self, within: Duration) -> bool {
+        if let Ok(registers_writes) = self.opened.recv_timeout(within) {
+            return registers_writes;
         }
         match self.next(Duration::ZERO) {
             Some(Streamed::Failed(failure)) => panic!("the stream failed: {failure}"),
@@ -913,7 +923,7 @@ fn open_stream(port: u16, title_column: u32, request: &change::ChangeRequest) ->
 fn read_streamed(
     reader: &mut BufReader<TcpStream>,
     title_column: u32,
-    open: &std::sync::mpsc::Sender<()>,
+    open: &std::sync::mpsc::Sender<bool>,
     sender: &std::sync::mpsc::Sender<Streamed>,
 ) -> Result<(), String> {
     let mut line = String::new();
@@ -925,6 +935,7 @@ fn read_streamed(
     }
     let mut chunked = false;
     let mut unbuffered = false;
+    let mut registers_writes = false;
     loop {
         line.clear();
         reader
@@ -936,13 +947,14 @@ fn read_streamed(
         }
         chunked |= header == "transfer-encoding: chunked";
         unbuffered |= header == "x-accel-buffering: no";
+        registers_writes |= header == "x-calque-registers-writes: 1";
     }
     if !chunked || !unbuffered {
         return Err(format!(
             "a stream must be chunked and unbuffered: chunked={chunked} unbuffered={unbuffered}"
         ));
     }
-    let _ = open.send(());
+    let _ = open.send(registers_writes);
     let mut pending = Vec::new();
     let mut batch = Batch::default();
     loop {
@@ -1979,6 +1991,101 @@ fn a_stream_carries_each_change_until_a_newer_request_or_its_wait_ends_it() {
     );
     assert!(batch.titles.is_empty(), "{batch:?}");
     idle.ends_within(SETTLE);
+
+    serving.shutdown();
+    fixture.drop_source();
+}
+
+#[test]
+#[ignore = "requires TEST_DATABASE_URL"]
+fn a_stream_open_before_a_write_acknowledges_it_for_the_page_that_wrote_it() {
+    let _exclusive = exclusive();
+    let fixture = Fixture::new("registered");
+    fixture.seed();
+    let relation = fixture.relation();
+    let serving = serve(&fixture, 1);
+    let port = serving.port;
+    let grant = fixture.grant(1);
+    let plan = bootstrap(port, &grant, &relation);
+    let response = bootstrap_response_for(port, &grant, &relation, &[], "another-tab");
+    assert_eq!(response.status, 200, "{}", response.text());
+    let tab = Plan::parse(&response.json());
+    let head = drain(port, &plan, &plan.activation_cursor);
+
+    let page = open_stream(
+        port,
+        plan.title_column,
+        &stream_request(&plan, &head, PARKED_WAIT, &[]),
+    );
+    assert!(page.opens_within(SETTLE));
+    let other = open_stream(
+        port,
+        tab.title_column,
+        &change::ChangeRequest {
+            client_instance_id: "another-tab".to_owned(),
+            ..stream_request(&tab, &head, PARKED_WAIT, &[])
+        },
+    );
+    assert!(other.opens_within(SETTLE));
+
+    let mutation_id = format!("mutation-{}", uuid::Uuid::new_v4());
+    assert!(accepted(&rename_as(
+        &plan,
+        &grant,
+        port,
+        1,
+        "written unnamed",
+        &mutation_id
+    )));
+    let delivered = page.batches_through_title(&head, "written unnamed");
+    let last = delivered.last().unwrap();
+    assert_eq!(last.mutation_ids, [mutation_id.as_str()], "{last:?}");
+    let seen = other.batches_through_title(&head, "written unnamed");
+    assert!(
+        seen.iter().all(|batch| batch.mutation_ids.is_empty()),
+        "{seen:?}"
+    );
+
+    let named = format!("mutation-{}", uuid::Uuid::new_v4());
+    let unnamed = format!("mutation-{}", uuid::Uuid::new_v4());
+    assert!(accepted(&rename_as(
+        &plan, &grant, port, 2, "named", &named
+    )));
+    assert!(accepted(&rename_as(
+        &plan,
+        &grant,
+        port,
+        3,
+        "not named",
+        &unnamed
+    )));
+    let cursor = last.through.clone();
+    let mut acknowledged = Vec::new();
+    let deadline = Instant::now() + DELIVERY_TIMEOUT;
+    let mut from = cursor;
+    let mut titles = Vec::new();
+    while !titles.iter().any(|title| title == "not named") {
+        assert!(Instant::now() < deadline, "{titles:?}");
+        let response = http(
+            port,
+            "POST",
+            "/v1/changes",
+            &[("content-type", CHANGE_CONTENT_TYPE.to_owned())],
+            Some(
+                change::ChangeRequest {
+                    pending_mutation_ids: vec![named.clone()],
+                    ..live_request(&plan, &from, Duration::ZERO)
+                }
+                .encode_to_vec()
+                .as_slice(),
+            ),
+        );
+        let batch = read_batch(&plan, &response);
+        acknowledged.extend(batch.mutation_ids);
+        titles.extend(batch.titles);
+        from = batch.through;
+    }
+    assert_eq!(acknowledged, [named], "{titles:?}");
 
     serving.shutdown();
     fixture.drop_source();
