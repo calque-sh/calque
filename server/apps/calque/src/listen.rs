@@ -165,8 +165,8 @@ pub async fn serve(
     let connections = GracefulShutdown::new();
     let mut stop = pin!(stop);
     loop {
-        let stream = tokio::select! {
-            (stream, _) = listener.accept() => stream,
+        let (stream, peer) = tokio::select! {
+            accepted = listener.accept() => accepted,
             () = &mut stop => break,
         };
         let clock = Arc::new(HeadClock::new());
@@ -181,10 +181,18 @@ pub async fn serve(
             TokioIo::new(HeadClocked { io: stream, clock }),
             TowerToHyperService::new(router.clone()),
         ));
+        let head_bound = listener.head_bound;
         tokio::spawn(async move {
             // A connection ends in an error when its peer leaves mid-request
             // or overruns a bound, which ends that connection alone.
-            let _ = connection.await;
+            if let Err(error) = connection.await {
+                if error.is_timeout() {
+                    tracing::debug!(
+                        %peer,
+                        "closed a connection whose request head did not arrive whole within {head_bound:?}"
+                    );
+                }
+            }
         });
     }
     drop(listener);
@@ -637,6 +645,55 @@ mod tests {
         address
     }
 
+    /// What is logged on this thread, which a current-thread test runtime
+    /// shares with the connections it serves.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl io::Write for Logged {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Logged {
+        /// Captures every level down to `debug` until the guard drops.
+        fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+            let logged = Self::default();
+            let writer = logged.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            (logged, tracing::subscriber::set_default(subscriber))
+        }
+
+        /// The lines that report a close on the head bound, once `count` of
+        /// them are in or `wait` has passed.
+        async fn head_closes(&self, count: usize, wait: Duration) -> Vec<String> {
+            let read = || {
+                String::from_utf8_lossy(&self.0.lock().unwrap())
+                    .lines()
+                    .filter(|line| line.contains("request head did not arrive"))
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            };
+            let _ = tokio::time::timeout(wait, async {
+                while read().len() < count {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            read()
+        }
+    }
+
     /// What `stream` reads until its peer closes or resets it, and when that
     /// was, or `None` if the peer has done neither after `wait`.
     async fn read_until_closed(
@@ -660,22 +717,31 @@ mod tests {
 
     /// A new connection whose head has not arrived whole within the bound is
     /// closed, however steadily its bytes trickle in, and so is one that sends
-    /// nothing.
+    /// nothing. Each close is logged with its peer's address; a peer that
+    /// leaves mid-head is not.
     #[tokio::test]
     async fn a_connection_that_sends_no_whole_head_within_the_bound_is_closed() {
         use tokio::io::AsyncWriteExt as _;
 
+        let (logged, _guard) = Logged::capture();
         let bound = Duration::from_millis(300);
         let wait = 10 * bound;
         let router = Router::new().route("/", axum::routing::get(|| async { "served" }));
         let address = served_with_head_bound(bound, router).await;
 
         let started = std::time::Instant::now();
-        let (mut answered, mut trickling) = tokio::net::TcpStream::connect(address)
-            .await
-            .unwrap()
-            .into_split();
+        let trickling = tokio::net::TcpStream::connect(address).await.unwrap();
+        let trickling_peer = trickling.local_addr().unwrap();
+        let (mut answered, mut trickling) = trickling.into_split();
         let mut silent = tokio::net::TcpStream::connect(address).await.unwrap();
+        let silent_peer = silent.local_addr().unwrap();
+        let mut leaving = tokio::net::TcpStream::connect(address).await.unwrap();
+        let leaving_peer = leaving.local_addr().unwrap();
+        leaving
+            .write_all(b"GET / HTTP/1.1\r\nhost: ")
+            .await
+            .unwrap();
+        drop(leaving);
         let trickled = async {
             let trickle = async {
                 for byte in b"GET / HTTP/1.1\r\nhost: localhost\r\nx-padding: " {
@@ -699,6 +765,23 @@ mod tests {
             assert_eq!(answer, "", "{kind}");
             assert!(closed - started >= bound, "{kind}");
         }
+
+        let closes = logged.head_closes(2, wait).await;
+        assert_eq!(closes.len(), 2, "{closes:#?}");
+        for peer in [trickling_peer, silent_peer] {
+            let named = format!("peer={peer}");
+            assert!(
+                closes
+                    .iter()
+                    .any(|line| line.contains("DEBUG calque::listen:") && line.contains(&named)),
+                "{named} in {closes:#?}"
+            );
+        }
+        let left = format!("peer={leaving_peer}");
+        assert!(
+            !closes.iter().any(|line| line.contains(&left)),
+            "{closes:#?}"
+        );
     }
 
     /// Reads one answer to `GET /` from `stream`.
@@ -726,11 +809,13 @@ mod tests {
     async fn a_kept_alive_connection_bounds_its_next_head_from_its_first_byte() {
         use tokio::io::AsyncWriteExt as _;
 
+        let (logged, _guard) = Logged::capture();
         let bound = Duration::from_millis(500);
         let wait = 10 * bound;
         let router = Router::new().route("/", axum::routing::get(|| async { "served" }));
         let address = served_with_head_bound(bound, router).await;
         let mut connection = tokio::net::TcpStream::connect(address).await.unwrap();
+        let peer = connection.local_addr().unwrap();
         for _ in 0..2 {
             connection
                 .write_all(b"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n")
@@ -760,6 +845,9 @@ mod tests {
         .expect("a trickled head on a kept-alive connection is still read");
         assert_eq!(answer, "");
         assert!(closed - first_byte >= bound);
+        let closes = logged.head_closes(1, wait).await;
+        assert_eq!(closes.len(), 1, "{closes:#?}");
+        assert!(closes[0].contains(&format!("peer={peer}")), "{closes:#?}");
     }
 
     /// Sends one chunk each `interval`, `left` times.

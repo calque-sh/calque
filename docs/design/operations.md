@@ -1313,7 +1313,9 @@ kept-alive one from the head's first byte; a connection that overruns it is
 closed. A kept-alive connection waits for its next request for as long as its
 peer keeps it, as does a partial head sent along with the request before it,
 so a proxy in front may pool its connections to calque for as long as it
-chooses. A route that reads a request's body answers `408` and closes the
+chooses. Each close on the head bound is logged at the `debug` level with the
+peer's address, which `RUST_LOG=info,pg_walstream=warn,calque::listen=debug`
+shows. A route that reads a request's body answers `408` and closes the
 connection if the body has not arrived whole 30 s after it began reading,
 which gives back the request's place under `--max-inflight-requests`. Neither
 bound applies to a response: a change stream stays open for its 30 s, and an
