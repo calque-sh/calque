@@ -72,7 +72,7 @@ const LOST_FREE_KIB = 2 * 1_048_576;
 const VM_EVERY_MS = 30_000;
 
 /** The metrics an A/B reads, the samples each reads them from, and the bench arguments that take them. */
-export const METRICS = Object.freeze({
+const METRICS = Object.freeze({
   M1: {
     title: "M1(b) complete_set_ms",
     record: "prepare",
@@ -206,7 +206,7 @@ interface Sample {
 const PAINTED_EARLY = "painted before the working set was complete";
 
 /** Whether a sample is INVALID_RUN for the instrument's reasons, as the comparisons' judge reads it. */
-export function instrumentInvalid(sample: Sample): boolean {
+function instrumentInvalid(sample: Sample): boolean {
   if (sample.verdict !== "INVALID_RUN") return false;
   const reasons = (Array.isArray(sample.invalid) ? sample.invalid : []).map(
     (reason: unknown) =>
@@ -390,10 +390,7 @@ interface Disturbance {
 }
 
 /** The samples of `metric` another container disturbed, as the run's summary.json records them. */
-export function disturbances(
-  directory: string,
-  metric: MetricId,
-): Disturbance[] {
+function disturbances(directory: string, metric: MetricId): Disturbance[] {
   const disturbed = field(
     json(join(directory, "summary.json")),
     "dockerEvents",

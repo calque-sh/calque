@@ -545,13 +545,6 @@ function downloadedBytes(url: string): Promise<number> {
   });
 }
 
-/**
- * Calque's complete set as a reader outside the browser takes it: the plan
- * `planText` answers, and every artifact it selects downloaded whole from
- * `endpoint`, calque's loopback address. Resolves with each table's rows as
- * the plan's runtime declares them, once every download held the bytes the
- * plan names.
- */
 /** Each artifact a calque plan selects, as its representation's id and encoded bytes. */
 export function planRepresentations(planText: string): string[] {
   return (JSON.parse(planText) as PlannedRuntime).artifacts.map(
@@ -560,6 +553,13 @@ export function planRepresentations(planText: string): string[] {
   );
 }
 
+/**
+ * Calque's complete set as a reader outside the browser takes it: the plan
+ * `planText` answers, and every artifact it selects downloaded whole from
+ * `endpoint`, calque's loopback address. Resolves with each table's rows as
+ * the plan's runtime declares them, once every download held the bytes the
+ * plan names.
+ */
 export async function readCalquePlan(
   planText: string,
   endpoint: string,

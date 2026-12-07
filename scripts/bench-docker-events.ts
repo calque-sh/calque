@@ -31,7 +31,7 @@ const RECORDED = [
 ];
 
 /** What another container does that disturbs a sample. */
-export const DISTURBING: ReadonlySet<string> = new Set([
+const DISTURBING: ReadonlySet<string> = new Set([
   "start",
   "restart",
   "stop",
@@ -69,14 +69,9 @@ export function dockerEvent(
   line: string,
   offsetMs: number,
 ): DockerEvent | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(line);
-  } catch {
-    return null;
-  }
-  if (typeof parsed !== "object" || parsed === null) return null;
-  const event = parsed as {
+  const value = parsed<unknown>(line);
+  if (typeof value !== "object" || value === null) return null;
+  const event = value as {
     readonly Action?: unknown;
     readonly timeNano?: unknown;
     readonly Actor?: {
@@ -233,9 +228,7 @@ export function disturbedSamples(
     from = record.writtenAtMs;
   }
   const session = windows.get("realtime-0");
-  const foreign = events.filter(
-    (event) => !event.own && DISTURBING.has(event.action),
-  );
+  const foreign = disturbing(events);
   return ordered.flatMap((record) => {
     const probe = isProbe(record.name);
     if (!(probe ? !record.warmup : /^(?:prepare|cold)-\d+$/u.test(record.name)))
@@ -251,6 +244,10 @@ export function disturbedSamples(
       .map(({ atMs, action, container }) => ({ atMs, action, container }));
     return inside.length === 0 ? [] : [{ sample: record.name, events: inside }];
   });
+}
+
+function disturbing(events: readonly DockerEvent[]): DockerEvent[] {
+  return events.filter((event) => !event.own && DISTURBING.has(event.action));
 }
 
 function parsed<T>(text: string): T | null {
@@ -319,9 +316,7 @@ function readSummary(
     failure: stream === null ? "the stream never started" : stream.failure,
     clockOffsetMs: stream?.clockOffsetMs ?? null,
     leadMs: DISTURBANCE_LEAD_MS,
-    otherContainerEvents: events.filter(
-      (event) => !event.own && DISTURBING.has(event.action),
-    ).length,
+    otherContainerEvents: disturbing(events).length,
     disturbed: disturbedSamples(records, events, startMs),
   };
 }

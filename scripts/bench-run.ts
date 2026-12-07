@@ -669,7 +669,7 @@ async function measure(run: Run) {
     cold.map((sample) => ({ name: sample.name, requests: sample.requests })),
   );
   if (run.shaper) log(preflightLine(preflight));
-  const syncBase = run.candidate === null ? null : run.candidate.run.syncOrigin;
+  const syncBase = run.candidate?.run.syncOrigin ?? null;
   const pageCoding = judgePageCoding(
     run.pageOrigin,
     cold.map((sample) => ({ name: sample.name, requests: sample.requests })),

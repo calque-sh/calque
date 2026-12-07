@@ -154,6 +154,13 @@ mod tests {
         Writer::new("plan-1", "client-1", "device-1")
     }
 
+    /// As many ids as one page may hold.
+    fn full_page() -> BTreeSet<MutationId> {
+        (0..MAX_PENDING_MUTATION_IDS)
+            .map(|index| MutationId::new(format!("m-{index}")).unwrap())
+            .collect()
+    }
+
     #[test]
     fn a_registered_id_is_registered_only_for_the_page_that_wrote_it() {
         let registry = WriteRegistry::default();
@@ -216,9 +223,7 @@ mod tests {
     fn a_page_holds_at_most_as_many_ids_as_a_request_may_name() {
         let registry = WriteRegistry::default();
         let now = Instant::now();
-        let full = (0..MAX_PENDING_MUTATION_IDS)
-            .map(|index| MutationId::new(format!("m-{index}")).unwrap())
-            .collect::<BTreeSet<_>>();
+        let full = full_page();
         assert_eq!(registry.register(&page(), &full, now).unwrap(), full);
         assert_eq!(
             registry.register(&page(), &ids(&["one-more"]), now),
@@ -242,9 +247,7 @@ mod tests {
         let idle = Writer::new("plan-2", "client-2", "device-2");
         registry.register(&idle, &ids(&["m-1"]), start).unwrap();
         let written = start + Duration::from_secs(10);
-        let full = (0..MAX_PENDING_MUTATION_IDS)
-            .map(|index| MutationId::new(format!("m-{index}")).unwrap())
-            .collect::<BTreeSet<_>>();
+        let full = full_page();
         registry.register(&page(), &full, written).unwrap();
         assert_eq!(
             registry.register(&page(), &ids(&["one-more"]), start + REGISTRATION_LIFETIME),
@@ -261,9 +264,7 @@ mod tests {
     fn an_expired_id_leaves_room_and_the_sweep_drops_idle_pages() {
         let registry = WriteRegistry::default();
         let now = Instant::now();
-        let full = (0..MAX_PENDING_MUTATION_IDS)
-            .map(|index| MutationId::new(format!("m-{index}")).unwrap())
-            .collect::<BTreeSet<_>>();
+        let full = full_page();
         registry.register(&page(), &full, now).unwrap();
         let idle = Writer::new("plan-2", "client-2", "device-2");
         registry.register(&idle, &ids(&["m-1"]), now).unwrap();

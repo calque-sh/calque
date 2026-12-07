@@ -672,24 +672,37 @@ export function parseBenchArguments(
   };
 }
 
+/** `text` as a whole number from `low` to `high`, or an error with `message`. */
+function wholeNumber(
+  text: string,
+  low: number,
+  high: number,
+  message: string,
+): number {
+  const value = /^[0-9]+$/u.test(text) ? Number(text) : Number.NaN;
+  if (!Number.isSafeInteger(value) || value < low || value > high)
+    throw new Error(message);
+  return value;
+}
+
 /** `--early-visits`'s value: a whole number of visits from 1 to 30. */
 export function parseEarlyVisits(text: string): number {
-  const count = /^[0-9]+$/u.test(text) ? Number(text) : Number.NaN;
-  if (!Number.isSafeInteger(count) || count < 1 || count > 30)
-    throw new Error(
-      "--early-visits takes a whole number of visits from 1 to 30",
-    );
-  return count;
+  return wholeNumber(
+    text,
+    1,
+    30,
+    "--early-visits takes a whole number of visits from 1 to 30",
+  );
 }
 
 /** `--page-writes`'s value: a whole number of milliseconds from 100 to 60,000. */
 export function parsePageWrites(text: string): number {
-  const ms = /^[0-9]+$/u.test(text) ? Number(text) : Number.NaN;
-  if (!Number.isSafeInteger(ms) || ms < 100 || ms > 60_000)
-    throw new Error(
-      "--page-writes takes a whole number of milliseconds from 100 to 60000",
-    );
-  return ms;
+  return wholeNumber(
+    text,
+    100,
+    60_000,
+    "--page-writes takes a whole number of milliseconds from 100 to 60000",
+  );
 }
 
 const ORACLE_MODES: readonly OracleMode[] = Object.freeze([
@@ -700,90 +713,92 @@ const ORACLE_MODES: readonly OracleMode[] = Object.freeze([
 
 /** `--probes`'s value: a whole number of probes from 1 to 90. */
 export function parseProbes(text: string): number {
-  const count = /^[0-9]+$/u.test(text) ? Number(text) : Number.NaN;
-  if (!Number.isSafeInteger(count) || count < 1 || count > 90)
-    throw new Error("--probes takes a whole number of probes from 1 to 90");
-  return count;
+  return wholeNumber(
+    text,
+    1,
+    90,
+    "--probes takes a whole number of probes from 1 to 90",
+  );
 }
 
 /** `--preparations`'s value: a whole number of preparations from 1 to 10. */
 export function parsePreparations(text: string): number {
-  const count = /^[0-9]+$/u.test(text) ? Number(text) : Number.NaN;
-  if (!Number.isSafeInteger(count) || count < 1 || count > 10)
-    throw new Error(
-      "--preparations takes a whole number of preparations from 1 to 10",
-    );
-  return count;
+  return wholeNumber(
+    text,
+    1,
+    10,
+    "--preparations takes a whole number of preparations from 1 to 10",
+  );
 }
 
 /** `--plant-delay`'s value: a whole number of milliseconds from 1 to 10,000. */
 export function parsePlantDelay(text: string): number {
-  const ms = /^[0-9]+$/u.test(text) ? Number(text) : Number.NaN;
-  if (!Number.isSafeInteger(ms) || ms < 1 || ms > 10_000)
-    throw new Error(
-      "--plant-delay takes a whole number of milliseconds from 1 to 10000",
-    );
-  return ms;
+  return wholeNumber(
+    text,
+    1,
+    10_000,
+    "--plant-delay takes a whole number of milliseconds from 1 to 10000",
+  );
 }
 
 /** `--empty-pages`'s value: a whole number of sessions from 0 to 30. */
 export function parseEmptyPages(text: string): number {
-  const count = /^[0-9]+$/u.test(text) ? Number(text) : Number.NaN;
-  if (!Number.isSafeInteger(count) || count > 30)
-    throw new Error(
-      "--empty-pages takes a whole number of sessions from 0 to 30",
-    );
-  return count;
+  return wholeNumber(
+    text,
+    0,
+    30,
+    "--empty-pages takes a whole number of sessions from 0 to 30",
+  );
 }
 
 /** `--judged`'s value: a whole number of samples from 1 to 90. */
 export function parseJudged(text: string): number {
-  const count = /^[0-9]+$/u.test(text) ? Number(text) : Number.NaN;
-  if (!Number.isSafeInteger(count) || count < 1 || count > 90)
-    throw new Error("--judged takes a whole number of samples from 1 to 90");
-  return count;
+  return wholeNumber(
+    text,
+    1,
+    90,
+    "--judged takes a whole number of samples from 1 to 90",
+  );
 }
 
 /** `--background-clients`'s value: a whole number from 1 to 100,000. */
 export function parseClientCount(text: string): number {
-  const count = /^[0-9]+$/u.test(text) ? Number(text) : Number.NaN;
-  if (!Number.isSafeInteger(count) || count < 1 || count > 100_000)
-    throw new Error(
-      "--background-clients takes a whole number from 1 to 100000",
-    );
-  return count;
+  return wholeNumber(
+    text,
+    1,
+    100_000,
+    "--background-clients takes a whole number from 1 to 100000",
+  );
 }
 
 /** `--load-rate`'s value: a whole number of transactions a second, 1 to 1,000. */
 export function parseLoadRate(text: string): number {
-  const rate = /^[0-9]+$/u.test(text) ? Number(text) : Number.NaN;
-  if (!Number.isSafeInteger(rate) || rate < 1 || rate > 1_000)
-    throw new Error(
-      "--load-rate takes a whole number of transactions a second from 1 to 1000",
-    );
-  return rate;
+  return wholeNumber(
+    text,
+    1,
+    1_000,
+    "--load-rate takes a whole number of transactions a second from 1 to 1000",
+  );
 }
 
 /** `--bootstrap-probe`'s value: how many of a round's requests are narrow. */
 export function parseBootstrapProbe(text: string): number {
-  const narrow = /^[0-9]+$/u.test(text) ? Number(text) : Number.NaN;
-  if (!Number.isSafeInteger(narrow) || narrow < 0 || narrow > 8)
-    throw new Error("--bootstrap-probe takes a whole number from 0 to 8");
-  return narrow;
+  return wholeNumber(
+    text,
+    0,
+    8,
+    "--bootstrap-probe takes a whole number from 0 to 8",
+  );
 }
 
 /** `--tail`'s value: a whole number of transactions, 1 to 5,000,000. */
 export function parseTail(text: string): number {
-  const transactions = /^[0-9]+$/u.test(text) ? Number(text) : Number.NaN;
-  if (
-    !Number.isSafeInteger(transactions) ||
-    transactions < 1 ||
-    transactions > 5_000_000
-  )
-    throw new Error(
-      "--tail takes a whole number of transactions from 1 to 5000000",
-    );
-  return transactions;
+  return wholeNumber(
+    text,
+    1,
+    5_000_000,
+    "--tail takes a whole number of transactions from 1 to 5000000",
+  );
 }
 
 /** `--recut-tail-ratio`'s value: a decimal from 0 to 1,000, as calque takes. */
@@ -804,25 +819,21 @@ export function parseRecutKeepRatio(text: string): number {
 
 /** `--between-visits`'s value: an even number of transactions, 2 to 100,000. */
 export function parseBetweenVisits(text: string): number {
-  const transactions = /^[0-9]+$/u.test(text) ? Number(text) : Number.NaN;
-  if (
-    !Number.isSafeInteger(transactions) ||
-    transactions < 2 ||
-    transactions > 100_000 ||
-    transactions % 2 !== 0
-  )
-    throw new Error(
-      "--between-visits takes an even number of transactions from 2 to 100000",
-    );
+  const message =
+    "--between-visits takes an even number of transactions from 2 to 100000";
+  const transactions = wholeNumber(text, 2, 100_000, message);
+  if (transactions % 2 !== 0) throw new Error(message);
   return transactions;
 }
 
 /** `--recut-min-interval`'s value: whole seconds, 0 to 86,400. */
 export function parseRecutMinInterval(text: string): number {
-  const seconds = /^[0-9]+$/u.test(text) ? Number(text) : Number.NaN;
-  if (!Number.isSafeInteger(seconds) || seconds > 86_400)
-    throw new Error("--recut-min-interval takes whole seconds from 0 to 86400");
-  return seconds;
+  return wholeNumber(
+    text,
+    0,
+    86_400,
+    "--recut-min-interval takes whole seconds from 0 to 86400",
+  );
 }
 
 /** The arguments a run passes to `calque dev` beyond its own. */
