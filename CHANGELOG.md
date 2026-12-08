@@ -5,6 +5,65 @@ Every `@calque` package, the `calque` binary and the
 covers all of them. Calque is alpha: a minor version may break
 configurations, stored state and APIs, and its section says how.
 
+## 0.7.0 (2026-12-07)
+
+### Breaking
+
+- The self-host composition now serves `calque serve` under `/_calque/` on the
+  edge's origin and sends every other path to your application, by default a
+  service named `app` on port 8080 (`CALQUE_SELFHOST_APP_UPSTREAM`); point the
+  client's `endpoint` at `"/_calque/"`. The allowed origin now defaults to the
+  edge's own and the public base URL to `/_calque/` on it
+  (`CALQUE_SELFHOST_PUBLIC_BASE_URL`). The edge drops the `Cookie` header before
+  it reaches the server, and deletes artifact capabilities from what it logs.
+  A page whose `endpoint` is still `https://<host>/` now reaches the
+  application's upstream and gets `502`. To keep calque on a host of its own,
+  with your application served elsewhere, set `CALQUE_SELFHOST_ALLOWED_ORIGIN`
+  to your application's origin and point the client's `endpoint` at
+  `https://<calque's host>/_calque/`.
+- `calque dev` and `calque serve` no longer answer HTTP/2 sent without TLS. A
+  proxy that sent them HTTP/2 must send HTTP/1.1.
+
+### Security
+
+- `calque dev` and `calque serve` close a connection whose request head has not
+  arrived whole within 10 s, counted on a new connection from its opening and on
+  a kept-alive one from the head's first byte, and answer `408` to a request
+  whose body has not arrived 30 s after it began to be read. A client sending a
+  few bytes a minute no longer holds a connection and a request's place under
+  `--max-inflight-requests` for good. An idle kept-alive connection stays open
+  as before. With `RUST_LOG=info,pg_walstream=warn,calque::listen=debug`, each
+  close on the head bound is logged with the peer's address.
+
+### Added
+
+- `LiveQueryResource.keep()` keeps a live query's rows current while no
+  component listens to it, until the function it returns is called, so a
+  component that subscribes it later draws its rows on its first render. The
+  rows are read between the page's own reads, after the browser paints, and
+  `getSnapshot` answers `loading` while they are not those of the state the
+  rest of the page shows. An object written by hand to stand in for a
+  `LiveQueryResource` needs a `keep` member.
+
+### Changed
+
+- `calque serve` and `calque dev` publish the brotli object a first visit
+  downloads much sooner after a start. It is slightly larger, and the server's
+  peak memory while it encodes is higher.
+- Every response from `calque dev` and `calque serve`, errors and the metrics
+  listener included, carries `X-Content-Type-Options: nosniff`, except the empty
+  refusal of a request head that cannot be parsed.
+- A page's insert, update or delete no longer restarts its change stream: the
+  open stream confirms the write's echo, so changes from other writers keep
+  arriving without a gap. A backend command still restarts it. Behind a proxy
+  that sets its own CORS headers, expose `X-Calque-Registers-Writes`, or the
+  page keeps restarting its stream on each write.
+
+### Fixed
+
+- A returning page reads the rows it kept between visits when the server has
+  re-encoded their cut since, instead of downloading the whole artifact again.
+
 ## 0.6.0 (2026-12-06)
 
 ### Breaking

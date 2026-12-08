@@ -17,13 +17,14 @@ export function afterNextPaint(then: () => void): boolean {
     document.visibilityState !== "visible"
   )
     return false;
+  const page = document;
   const done = once(() => {
     clearTimeout(limit);
-    document.removeEventListener("visibilitychange", done);
+    page.removeEventListener("visibilitychange", done);
     then();
   });
   const limit = setTimeout(done, MAX_PAINT_WAIT_MS);
-  document.addEventListener("visibilitychange", done);
+  page.addEventListener("visibilitychange", done);
   // A task queued in an animation frame runs after the paint that frame ends in.
   requestAnimationFrame(() => setTimeout(done, 0));
   return true;
