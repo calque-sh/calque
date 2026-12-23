@@ -141,6 +141,10 @@ function origin(server: NetServer | null | undefined): string {
   return `http://127.0.0.1:${String(address.port)}`;
 }
 
+// These start dev servers and builds, which a loaded host slows past the
+// default limits.
+vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
+
 afterEach(() => {
   vi.unstubAllEnvs();
 });
@@ -706,15 +710,28 @@ describe("the bindings calque() renders", () => {
     );
   }
 
-  /** Resolves once the watcher has `path`, so a change to it is seen. */
+  /**
+   * Resolves once the watcher has reported `path`. It lists a file seconds
+   * before it reports one on a loaded host, and loses a change made between.
+   */
   async function watching(server: ViteDevServer, path: string): Promise<void> {
+    let reported = false;
+    const note = (_event: string, file: string): void => {
+      reported ||= file === path;
+    };
+    server.watcher.on("all", note);
     await expect
       .poll(
-        () =>
-          server.watcher.getWatched()[dirname(path)]?.includes(basename(path)),
-        { timeout: 10_000 },
+        () => {
+          if (!reported) utimesSync(path, new Date(), new Date());
+          return reported;
+        },
+        { interval: 100, timeout: 20_000 },
       )
       .toBe(true);
+    server.watcher.off("all", note);
+    // Past the 50 ms in which it reports no second change to a file.
+    await new Promise((resolve) => setTimeout(resolve, 100));
   }
 
   /** The bindings and start module at `bindings`, or undefined for either missing. */

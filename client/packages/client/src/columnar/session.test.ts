@@ -3136,7 +3136,7 @@ describe("direct-columnar session", () => {
     await client.close();
   });
 
-  it("keeps a catch-up failure that arrives before the artifact opens", async () => {
+  it("reports a catch-up failure that arrives early once the artifact opens", async () => {
     const artifact = Promise.withResolvers<undefined>();
     const empty = new Response(new Uint8Array());
     const { client, worker } = makeClient(
@@ -3147,14 +3147,52 @@ describe("direct-columnar session", () => {
     );
     worker.openCursor = "cursor-a";
     await until(() => empty.bodyUsed, "the empty catch-up to be read");
-    // Reported while the artifact is still held.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(client.status.state).toBe("initializing");
+    artifact.resolve(undefined);
     expect(await settled(client)).toMatchObject({
       state: "error",
       error: { code: "INTEGRITY_FAILED" },
     });
-    artifact.resolve(undefined);
     expect(worker.terminated).toBe(true);
     expect(worker.requests.some(({ type }) => type === "change")).toBe(false);
+  });
+
+  it("reports the artifact the worker refused, not the change request refused before it", async () => {
+    const artifact = Promise.withResolvers<undefined>();
+    const polls = releasableChangePolls(1);
+    const { client, worker, fetcher } = makeClient(
+      fencedPlan(),
+      polls.changeFetch,
+      undefined,
+      serveArtifact(new Uint8Array(ARTIFACT_BYTES), artifact.promise),
+    );
+    worker.openCursor = "cursor-a";
+    // What a plan that names another scope's artifact gets from each side.
+    worker.openError = "artifact identity binding mismatch";
+    worker.changeOutcome = {
+      error: "change request failed with HTTP 401: AUTHORIZATION_CHANGED",
+      code: "AUTHORIZATION_EXPIRED",
+    };
+    await until(() => polls.polls === 1, "the catch-up request");
+    polls.release(0);
+    await until(
+      () => worker.requests.some(({ type }) => type === "change"),
+      "the refused change",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(client.status.state).toBe("initializing");
+    artifact.resolve(undefined);
+    expect(await settled(client)).toMatchObject({
+      state: "error",
+      error: { message: "artifact identity binding mismatch" },
+    });
+    expect(
+      fetcher.mock.calls.filter(([input]) =>
+        String(input).endsWith("/bootstrap"),
+      ),
+    ).toHaveLength(1);
+    expect(worker.terminated).toBe(true);
   });
 
   it("discards a queued catch-up when the client closes during download", async () => {

@@ -1581,16 +1581,19 @@ export class ColumnarSession {
             },
           });
           live = session;
-          // A catch-up that fails ends the load at once, open or not, so a
-          // revocation never waits behind the rest of the download.
+          // A signed revocation, or a catch-up past its limit, ends the load at
+          // once. Any other failure waits for the artifact's checks: a plan
+          // that names another scope's artifact fails its change request too,
+          // and the load must report the artifact.
           session.live.catch((error: unknown) => {
             if (catchUp.signal.aborted) return;
-            refuse(
-              error instanceof CatchUpLimitError
-                ? new Replan(activationError(error), artifact.snapshotCursor)
-                : error,
-              false,
-            );
+            if (error instanceof CatchUpLimitError)
+              refuse(
+                new Replan(activationError(error), artifact.snapshotCursor),
+                false,
+              );
+            else if (activationError(error).code === "AUTHORIZATION_REVOKED")
+              refuse(error, false);
           });
           if (pending) session.start();
           return session;
