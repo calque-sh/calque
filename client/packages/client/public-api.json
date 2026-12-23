@@ -7,7 +7,7 @@
     "./bootstrap-render",
     "./vite"
   ],
-  "reachableDeclarationGraphSha256": "4a2a67d5d1311815f99ad9e8538416e88549130167bc7b4cca393cfc2c4b7db6",
+  "reachableDeclarationGraphSha256": "3a49c0acd6d22ac6efda5babeb8d38f417c222821a8a1bed6269c45b1808601d",
   "rootValues": [
     "MutationSubmissionError",
     "SyncError",
@@ -128,7 +128,7 @@
   "syncStatusVariants": {
     "closed": ["state"],
     "error": ["error", "state"],
-    "initializing": ["state"],
+    "initializing": ["servingSnapshot?", "state"],
     "locked": ["error", "reason", "state"],
     "preparing": ["state"],
     "ready": ["state"]

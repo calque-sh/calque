@@ -4,14 +4,9 @@
  * Drives `calque serve`'s mutation route end to end from headless Chromium,
  * through the packaged client and the generated typed facade.
  *
- * One `calque serve` and one disposable PostgreSQL 18 serve two pages that
- * differ only in their grant. The writer's carries `--command tasks=update`:
- * its one `db.tasks.update` call must be answered 200 and show the optimistic
- * read, the committed row and the canonical echo. The reader's carries no
- * command: it sees the writer's change through CDC alone, and then the same
- * facade call gets a 404, ends `rejected` with its delta gone, and is not
- * resubmitted. The page records every `POST /v1/mutations` and its status, so
- * "no row changed" cannot pass on a page that sent nothing.
+ * The writer can update tasks. The reader follows its writes through CDC
+ * and gets a 404 for its own attempt. A second write loses its HTTP response
+ * while the writer reconnects and rebuilds across a PostgreSQL transaction.
  *
  * Usage: `pnpm serve:e2e`. Requires Docker and a Rust toolchain.
  * `CALQUE_SERVE_E2E_POSTGRES_PORT` selects the container's host port
@@ -40,69 +35,10 @@ import {
 } from "./lib/serve-e2e.ts";
 import { reservedPort } from "./lib/ports.ts";
 
-/** One `POST /v1/mutations`, as the page's own `fetch` saw it. */
-interface MutationRequestRecord {
-  readonly url: string;
-  readonly status: number | null;
-  readonly failure: string | null;
-  readonly atEpochMs: number;
-}
-
-/** One facade mutation call on a page, settled either way. */
-interface MutationAttempt {
-  readonly collection: string;
-  readonly key: number;
-  readonly title: string;
-  readonly settled: "accepted" | "refused";
-  readonly state: string | null;
-  readonly resultMessage: string | null;
-  readonly mutationId: string | null;
-  readonly errorName: string | null;
-  readonly errorCode: string | null;
-  readonly errorMessage: string | null;
-  readonly statusAtSettle: string | null;
-  readonly calledAtEpochMs: number;
-  readonly settledAtEpochMs: number;
-}
-
-interface CanonicalEcho {
-  readonly mutationId: string;
-  readonly observedAtEpochMs: number;
-  readonly publicationsAtEcho: number;
-  readonly cursorAtEcho: string | null;
-  readonly title: string | null;
-}
-
-/** What the page under test exposes; see the page's own `main.ts`. */
-interface ServeMutationPageState {
-  readonly role: string;
-  readonly state: string;
-  readonly failure: string | null;
-  readonly cursor: string | null;
-  readonly publications: number;
-  readonly projects: readonly (readonly [number, string, string])[];
-  readonly tasks: readonly (readonly [number, string, boolean])[];
-  readonly facadeWrites: {
-    readonly insert: boolean;
-    readonly update: boolean;
-    readonly delete: boolean;
-  };
-  readonly mutationRequests: readonly MutationRequestRecord[];
-  readonly attempts: readonly MutationAttempt[];
-  readonly mutationStatuses: readonly (readonly [string, string])[];
-  readonly canonicalEchoes: readonly CanonicalEcho[];
-  readonly taskPublications: readonly (readonly [string, number])[];
-}
-
-declare global {
-  // `var` is required: TypeScript only attaches ambient global `var`
-  // declarations to `typeof globalThis`.
-  var __calqueServeMutationState: () => ServeMutationPageState;
-  var __calqueServeMutationUpdateTask: (
-    id: number,
-    title: string,
-  ) => Promise<MutationAttempt>;
-}
+import type {
+  ServeMutationPageState,
+  VisibleRows,
+} from "../client/packages/client/tests/serve-mutation/contract.ts";
 
 const runId = randomUUID().replaceAll("-", "").slice(0, 12);
 const workDirectory = join(root, "target/serve-mutation-e2e", runId);
@@ -197,6 +133,10 @@ interface RunOutcome {
   readonly mutationCommandsLine: string;
   readonly projects: number;
   readonly tasks: number;
+  readonly recovery: {
+    readonly mutationId: string;
+    readonly observedFrames: number;
+  };
   /** The positive case. */
   readonly write: {
     readonly mutationId: string;
@@ -322,13 +262,7 @@ async function openPage(
     `the ${role} page to mount the complete working set`,
     MOUNT_TIMEOUT_MS,
     async () => {
-      const state = await page.evaluate(() =>
-        globalThis.__calqueServeMutationState(),
-      );
-      if (state.state === "error")
-        throw new Error(
-          `the ${role} page failed: ${state.failure ?? "unknown"}`,
-        );
+      const state = await pageState(page);
       return (
         state.state === "ready" &&
         state.projects.length === SEEDED_PROJECTS &&
@@ -343,13 +277,161 @@ function titleOf(state: ServeMutationPageState, id: number): string | null {
   return state.tasks.find(([taskId]) => taskId === id)?.[1] ?? null;
 }
 
+function sourceRows(): VisibleRows {
+  return JSON.parse(
+    psql(`
+    SELECT json_build_object(
+      'projects', (SELECT json_agg(json_build_array(id, name, status) ORDER BY id) FROM projects),
+      'tasks', (SELECT json_agg(json_build_array(id, title, done, project_id) ORDER BY id) FROM tasks)
+    );
+  `),
+  ) as VisibleRows;
+}
+
+async function pageState(page: Page): Promise<ServeMutationPageState> {
+  const state = await page.evaluate(() =>
+    globalThis.__calqueServeMutationState(),
+  );
+  if (state.failure) throw new Error(state.failure);
+  return state;
+}
+
+async function recoverWriter(
+  writer: Page,
+  reader: Page,
+): Promise<RunOutcome["recovery"]> {
+  const title = `response withheld ${runId}`;
+  const external = `changed during recovery ${runId}`;
+  await Promise.all([
+    writer.waitForResponse(
+      (response) =>
+        response.url().endsWith("/v1/changes") && response.status() === 200,
+      { timeout: ECHO_TIMEOUT_MS },
+    ),
+    writer.evaluate(
+      ([id, value]) => globalThis.__calqueServeMutationRecover.start(id, value),
+      [WRITTEN_TASK_ID, title] as const,
+    ),
+  ]);
+  await waitFor(
+    "CDC to confirm the withheld POST",
+    ECHO_TIMEOUT_MS,
+    async () => {
+      const state = await pageState(writer);
+      return (
+        state.mutationRequests.length === 2 &&
+        state.canonicalEchoes.length === 2
+      );
+    },
+  );
+  const pending = await pageState(writer);
+  assert.equal(pending.mutationRequests[1]?.status, 200);
+  assert.equal(
+    pending.attempts.length,
+    1,
+    "the second POST settled before the rebuild",
+  );
+  const echo = pending.canonicalEchoes[1];
+  assert.ok(echo);
+  assert.equal(echo.title, title);
+  assert.equal(committedTitle(WRITTEN_TASK_ID), title);
+  const before = sourceRows();
+  assert.deepEqual(
+    { projects: pending.projects, tasks: pending.tasks },
+    before,
+  );
+
+  await writer.evaluate(() =>
+    globalThis.__calqueServeMutationRecover.resnapshot(),
+  );
+  await waitFor(
+    "the replacement bootstrap",
+    ECHO_TIMEOUT_MS,
+    async () => (await pageState(writer)).bootstrapPaused,
+  );
+  psql(`
+    BEGIN;
+    UPDATE tasks SET title = '${external}' WHERE id = ${WRITTEN_TASK_ID};
+    UPDATE projects SET name = '${external}' WHERE id = 101;
+    COMMIT;
+  `);
+  // Wait for the real CDC cursor to include both updates before requesting a plan.
+  await waitFor(
+    "the reader to see the external transaction",
+    ECHO_TIMEOUT_MS,
+    async () => {
+      const state = await pageState(reader);
+      return (
+        titleOf(state, WRITTEN_TASK_ID) === external &&
+        state.projects[0]?.[1] === external
+      );
+    },
+  );
+  const after = sourceRows();
+  assert.equal(
+    (await pageState(writer)).readDuringRebuild,
+    null,
+    "a fresh query returned before the replacement plan",
+  );
+  await writer.evaluate(() => globalThis.__calqueServeMutationRecover.resume());
+  await waitFor(
+    "the lost response and fresh query to settle after replacement",
+    ECHO_TIMEOUT_MS,
+    async () => {
+      const state = await pageState(writer);
+      return state.attempts.length === 2 && state.readDuringRebuild !== null;
+    },
+  );
+  const rebuilt = await pageState(writer);
+  const result = rebuilt.attempts[1];
+  assert.equal(result?.mutationId, echo.mutationId);
+  assert.equal(result?.state, "already_canonical", JSON.stringify(result));
+  assert.equal(result?.statusAtSettle, "canonical");
+  assert.equal(
+    rebuilt.mutationRequests.length,
+    2,
+    "the confirmed write was resent",
+  );
+  assert.deepEqual({ projects: rebuilt.projects, tasks: rebuilt.tasks }, after);
+  assert.deepEqual(rebuilt.readDuringRebuild, after.tasks);
+  assert.deepEqual(
+    rebuilt.snapshotRead,
+    before.tasks,
+    "a local read during overlap must use the previous cursor",
+  );
+
+  // Sample synchronously in every listener. A later successful read cannot hide a mixed frame.
+  const frames = rebuilt.recoveryFrames;
+  assert.equal(frames[0]?.event, "return");
+  for (const event of ["projects", "tasks", "descending", "ready"] as const) {
+    assert.ok(
+      frames.some((frame) => frame.event === event),
+      `missing ${event} notification`,
+    );
+  }
+  for (const { event, descending, ...rows } of frames) {
+    const expected = event === "return" ? before : after;
+    assert.deepEqual(rows, expected, `stale or mixed working set at ${event}`);
+    assert.deepEqual(
+      descending,
+      expected.tasks.toReversed(),
+      `stale returning view at ${event}`,
+    );
+  }
+  return { mutationId: echo.mutationId, observedFrames: frames.length };
+}
+
 async function main(): Promise<RunOutcome> {
   mkdirSync(workDirectory, { recursive: true });
   const binaries = buildServeBinaries();
-  // The page, bundled for Chromium by the same Vite project every other client
-  // page uses, after the client packages it imports. Both are built here so a
-  // run cannot pass against a stale bundle or fail against a stale `dist/`.
-  run("pnpm", ["--filter", "@calque/client...", "build"]);
+  // Build both the browser's dependencies and the CLI that mints the reader grant.
+  run("pnpm", [
+    "--filter",
+    "@calque/client...",
+    "--filter",
+    "@calque/grant...",
+    "build",
+  ]);
   run("pnpm", ["--filter", "@calque/client", "serve-mutation:build"]);
   ensurePostgresContainer(container, postgresPort);
   const stateDirectory = join(workDirectory, "state");
@@ -523,9 +605,7 @@ async function main(): Promise<RunOutcome> {
       pageErrors,
     );
 
-    const readerBefore = await reader.evaluate(() =>
-      globalThis.__calqueServeMutationState(),
-    );
+    const readerBefore = await pageState(reader);
     assert.equal(
       titleOf(readerBefore, WRITTEN_TASK_ID),
       "Freeze the release candidate",
@@ -558,9 +638,7 @@ async function main(): Promise<RunOutcome> {
     const writtenMutationId = written.mutationId;
     assert.ok(writtenMutationId, "an accepted mutation carries an identifier");
 
-    const afterWrite = await writer.evaluate(() =>
-      globalThis.__calqueServeMutationState(),
-    );
+    const afterWrite = await pageState(writer);
     // An assertion about the row alone would not distinguish a write from a
     // page that never sent one.
     assert.equal(
@@ -594,18 +672,10 @@ async function main(): Promise<RunOutcome> {
     // The canonical echo, on the writer: `canonical` is set only from
     // `acknowledgedMutationIds` on an applied change batch.
     await waitFor("the writer's canonical echo", ECHO_TIMEOUT_MS, async () => {
-      const state = await writer.evaluate(() =>
-        globalThis.__calqueServeMutationState(),
-      );
-      if (state.state === "error")
-        throw new Error(
-          `the writer page failed: ${state.failure ?? "unknown"}`,
-        );
+      const state = await pageState(writer);
       return state.canonicalEchoes.length > 0;
     });
-    const echoed = await writer.evaluate(() =>
-      globalThis.__calqueServeMutationState(),
-    );
+    const echoed = await pageState(writer);
     const echo = echoed.canonicalEchoes[0];
     assert.ok(echo);
     assert.equal(echo.mutationId, writtenMutationId);
@@ -615,7 +685,7 @@ async function main(): Promise<RunOutcome> {
       "the canonical echo did not carry the value that was written",
     );
     assert.ok(
-      echoed.taskPublications.length > 0,
+      echoed.taskPublications > 0,
       "no publication named tasks, so the echo did not arrive through the change stream",
     );
 
@@ -624,19 +694,11 @@ async function main(): Promise<RunOutcome> {
       "the reader page to see the written value arrive through CDC",
       ECHO_TIMEOUT_MS,
       async () => {
-        const state = await reader.evaluate(() =>
-          globalThis.__calqueServeMutationState(),
-        );
-        if (state.state === "error")
-          throw new Error(
-            `the reader page failed: ${state.failure ?? "unknown"}`,
-          );
+        const state = await pageState(reader);
         return titleOf(state, WRITTEN_TASK_ID) === WRITTEN_TITLE;
       },
     );
-    const readerAfter = await reader.evaluate(() =>
-      globalThis.__calqueServeMutationState(),
-    );
+    const readerAfter = await pageState(reader);
     assert.equal(
       readerAfter.mutationRequests.length,
       0,
@@ -657,9 +719,7 @@ async function main(): Promise<RunOutcome> {
       "refused",
       `a grant with no command capability wrote through the facade: ${JSON.stringify(refused)}`,
     );
-    const atSettle = await reader.evaluate(() =>
-      globalThis.__calqueServeMutationState(),
-    );
+    const atSettle = await pageState(reader);
     assert.equal(
       atSettle.mutationRequests.length,
       1,
@@ -722,19 +782,11 @@ async function main(): Promise<RunOutcome> {
       "a publication carrying the source change to the refused row",
       ECHO_TIMEOUT_MS,
       async () => {
-        const state = await reader.evaluate(() =>
-          globalThis.__calqueServeMutationState(),
-        );
-        if (state.state === "error")
-          throw new Error(
-            `the reader page failed: ${state.failure ?? "unknown"}`,
-          );
+        const state = await pageState(reader);
         return state.publications > publicationsBeforeSourceChange;
       },
     );
-    const afterSourceChange = await reader.evaluate(() =>
-      globalThis.__calqueServeMutationState(),
-    );
+    const afterSourceChange = await pageState(reader);
     const titleAfterSourceChange = titleOf(afterSourceChange, REFUSED_TASK_ID);
     assert.equal(
       committedTitle(REFUSED_TASK_ID),
@@ -751,9 +803,7 @@ async function main(): Promise<RunOutcome> {
     // envelope, so a second POST here would be a resubmission nobody asked
     // for.
     await new Promise((done) => setTimeout(done, QUIET_WATCH_MS));
-    const afterQuiet = await reader.evaluate(() =>
-      globalThis.__calqueServeMutationState(),
-    );
+    const afterQuiet = await pageState(reader);
     assert.equal(
       afterQuiet.mutationRequests.length,
       1,
@@ -768,6 +818,7 @@ async function main(): Promise<RunOutcome> {
     // refusal did not roll anything back either.
     assert.equal(committedTitle(WRITTEN_TASK_ID), WRITTEN_TITLE);
 
+    const recovery = await recoverWriter(writer, reader);
     assert.deepEqual(pageErrors, []);
 
     outcome = {
@@ -779,6 +830,7 @@ async function main(): Promise<RunOutcome> {
       mutationCommandsLine,
       projects: readerAfter.projects.length,
       tasks: readerAfter.tasks.length,
+      recovery,
       write: {
         mutationId: writtenMutationId,
         httpStatus: 200,
@@ -787,7 +839,7 @@ async function main(): Promise<RunOutcome> {
         committedTitle: committed,
         canonicalEchoTitle: echo.title ?? "",
         submitToEchoMs: echo.observedAtEpochMs - written.settledAtEpochMs,
-        taskPublicationsAfterWrite: echoed.taskPublications.length,
+        taskPublicationsAfterWrite: echoed.taskPublications,
       },
       readerEcho: {
         title: WRITTEN_TITLE,

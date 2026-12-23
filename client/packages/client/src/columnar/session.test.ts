@@ -12,6 +12,7 @@ import { createGeneratedClientSchema } from "../client-options.js";
 import { SyncError } from "../error.js";
 import { eq } from "../facade/predicates.js";
 import { MutationSubmissionError, type MutationStatus } from "../mutation.js";
+import { MAX_RETAINED_MUTATION_STATUSES } from "./mutation-tracking.js";
 import type { ColumnarEngineWorker, ColumnarHasherWorker } from "./worker.js";
 import {
   type EventRow,
@@ -996,28 +997,21 @@ describe("direct-columnar session", () => {
     await client.close();
   });
 
-  /**
-   * A mutation whose response was lost, with its delta still riding `poll`,
-   * and a mutation endpoint that answers the resend ALREADY_CANONICAL only
-   * when the test says so. The first submission is the lost response.
-   */
-  async function lostThenAlreadyCanonical() {
+  /** Lose the first response and hold the resend until the test releases it. */
+  async function lostThenResend(
+    respond = outcomeResponder(mutation.MutationOutcomeCode.ALREADY_CANONICAL),
+  ) {
     const poll = controllableLongPoll();
-    const alreadyCanonical = outcomeResponder(
-      mutation.MutationOutcomeCode.ALREADY_CANONICAL,
-    );
     let submissions = 0;
-    let answerResend: (() => void) | undefined;
+    const answer: PromiseWithResolvers<void> = Promise.withResolvers();
     const { client, worker } = makeClient(
       plan(),
       poll.fetcher,
       async (input, init) => {
         submissions += 1;
         if (submissions === 1) throw new TypeError("fetch failed");
-        await new Promise<void>((resolve) => {
-          answerResend = resolve;
-        });
-        return alreadyCanonical(input, init);
+        await answer.promise;
+        return respond(input, init);
       },
       undefined,
       NO_AUTOMATIC_RESENDS,
@@ -1040,45 +1034,149 @@ describe("direct-columnar session", () => {
       worker,
       poll,
       mutationId,
-      submissions: () => submissions,
+      echoDuringResend: async () => {
+        await until(() => submissions === 2, "the resend");
+        poll.answer();
+        await until(
+          () => client.mutationStatus(mutationId)?.state === "canonical",
+          "the echo",
+        );
+      },
       answerResend: async () => {
-        await until(() => answerResend !== undefined, "the resend");
-        answerResend?.();
+        await until(() => submissions === 2, "the resend");
+        answer.resolve();
       },
     };
   }
 
-  it("stays ready when a resend is answered already_canonical after its echo", async () => {
-    // The first attempt committed and only its response was lost, so its echo
-    // and the resend race. When the echo lands first it removes the delta,
-    // and the overlay refuses to drop a mutation it no longer holds: dropping
-    // on the ALREADY_CANONICAL answer would turn a won race into a failed
-    // session.
-    const { client, worker, poll, mutationId, answerResend } =
-      await lostThenAlreadyCanonical();
+  it.each<[string, typeof fetch]>([
+    [
+      "already canonical",
+      outcomeResponder(mutation.MutationOutcomeCode.ALREADY_CANONICAL),
+    ],
+    ["lost", async () => Promise.reject(new TypeError("fetch failed"))],
+    [
+      "retryable",
+      outcomeResponder(mutation.MutationOutcomeCode.RETRYABLE_FAILURE, {
+        retryAfterMs: 1n,
+      }),
+    ],
+    ["refused", async () => new Response(null, { status: 404 })],
+    [
+      "rejected",
+      outcomeResponder(mutation.MutationOutcomeCode.REJECTED_VALIDATION),
+    ],
+  ])(
+    "keeps a write canonical when its resend is %s after the echo",
+    async (_name, respond) => {
+      // The echo removed the delta. Dropping it again would fail the session.
+      const { client, worker, mutationId, echoDuringResend, answerResend } =
+        await lostThenResend(respond);
+      const retrying = client.retryMutation(mutationId);
+      await echoDuringResend();
+      expect(worker.pendingIds).toEqual([]);
+
+      await answerResend();
+      expect(await retrying).toMatchObject({
+        mutationId,
+        state: "already_canonical",
+      });
+      expect(client.status).toEqual({ state: "ready" });
+      expect(client.mutationStatus(mutationId)?.state).toBe("canonical");
+      expect(
+        worker.requests.filter((request) => request.type === "drop"),
+      ).toEqual([]);
+      await client.close();
+    },
+  );
+
+  it("still reports a credential refusal after the echo without undoing confirmation", async () => {
+    const { client, mutationId, echoDuringResend, answerResend } =
+      await lostThenResend(async () => new Response(null, { status: 401 }));
     const retrying = client.retryMutation(mutationId);
+    await echoDuringResend();
+    await answerResend();
+    await expect(retrying).rejects.toMatchObject({ code: "AUTH_FAILED" });
+    expect(client.status).toMatchObject({
+      state: "error",
+      error: { code: "AUTH_FAILED" },
+    });
+    expect(client.mutationStatus(mutationId)?.state).toBe("canonical");
+    await client.close();
+  });
+
+  it("settles a delayed automatic resend as soon as the echo arrives", async () => {
+    const poll = controllableLongPoll();
+    const submit = vi
+      .fn<typeof fetch>()
+      .mockRejectedValue(new TypeError("fetch failed"));
+    const { client } = makeClient(plan(), poll.fetcher, submit, undefined, {
+      mutationResendDelayMs: 60_000,
+    });
+    expect(await settled(client)).toEqual({ state: "ready" });
+    const write = client.db.events.update({ id: 1n }, { level: "warn" });
     await until(
-      () => client.mutationStatus(mutationId)?.state === "submitting",
-      "the resend",
+      () =>
+        poll.open === 1 &&
+        poll.requests.at(-1)?.pendingMutationIds.length === 1,
+      "the poll carrying the pending id",
     );
+    const mutationId = poll.requests.at(-1)?.pendingMutationIds[0] as string;
+    expect(client.mutationStatus(mutationId)?.state).toBe("ambiguous");
+    poll.answer();
+    expect(await write).toMatchObject({
+      mutationId,
+      state: "already_canonical",
+    });
+    expect(submit).toHaveBeenCalledTimes(1);
+    await client.close();
+  });
+
+  it("retains a confirmation until the outstanding POST settles", async () => {
+    const poll = controllableLongPoll();
+    const held = Promise.withResolvers<Response>();
+    const submit = vi
+      .fn<typeof fetch>()
+      .mockReturnValueOnce(held.promise)
+      .mockImplementation(async () => new Response(null, { status: 404 }));
+    const { client } = makeClient(
+      plan(),
+      poll.fetcher,
+      submit,
+      undefined,
+      NO_AUTOMATIC_RESENDS,
+    );
+    expect(await settled(client)).toEqual({ state: "ready" });
+    const write = client.db.events.update({ id: 1n }, { level: "warn" });
+    await until(
+      () =>
+        poll.open === 1 &&
+        poll.requests.at(-1)?.pendingMutationIds.length === 1,
+      "the poll carrying the pending id",
+    );
+    const mutationId = poll.requests.at(-1)?.pendingMutationIds[0] as string;
     poll.answer();
     await until(
       () => client.mutationStatus(mutationId)?.state === "canonical",
       "the echo",
     );
-    expect(worker.pendingIds).toEqual([]);
-
-    await answerResend();
-    expect(await retrying).toMatchObject({
+    await expect(client.retryMutation(mutationId)).resolves.toMatchObject({
       mutationId,
       state: "already_canonical",
     });
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(client.status).toEqual({ state: "ready" });
+    const refused = () =>
+      expect(client.db.events.delete({ id: 2n })).rejects.toMatchObject({
+        code: "MUTATION_REJECTED",
+      });
+    for (let i = 0; i < MAX_RETAINED_MUTATION_STATUSES; i++) await refused();
+    held.reject(new TypeError("fetch failed"));
+    await expect(write).resolves.toMatchObject({
+      mutationId,
+      state: "already_canonical",
+    });
     expect(client.mutationStatus(mutationId)?.state).toBe("canonical");
-    expect(
-      worker.requests.filter((request) => request.type === "drop"),
-    ).toEqual([]);
+    await refused();
+    expect(client.mutationStatus(mutationId)).toBeUndefined();
     await client.close();
   });
 
@@ -1088,7 +1186,7 @@ describe("direct-columnar session", () => {
     // on the answer would hide the row until then; keeping it lets the echo
     // replace it in one step, as it does after an accepted outcome.
     const { client, worker, poll, mutationId, answerResend } =
-      await lostThenAlreadyCanonical();
+      await lostThenResend();
     const retrying = client.retryMutation(mutationId);
     await answerResend();
     expect(await retrying).toMatchObject({
@@ -1281,6 +1379,14 @@ describe("direct-columnar session", () => {
     dropTheResponse = false;
 
     // The 65th submission evicted the 1st, and only the 1st.
+    expect(client.mutationStatus(ambiguous[0] as string)).toMatchObject({
+      state: "ambiguous",
+      error: { recovery: "none" },
+    });
+    expect(client.mutationStatus(ambiguous[1] as string)).toMatchObject({
+      state: "ambiguous",
+      error: { recovery: "retry" },
+    });
     await expect(
       client.retryMutation(ambiguous[0] as string),
     ).rejects.toMatchObject({ code: "MUTATION_REJECTED" });
@@ -2955,7 +3061,7 @@ describe("direct-columnar session", () => {
     await client.close();
   });
 
-  it("sends the fenced catch-up while the artifact still downloads, and reads it once the mount opened", async () => {
+  it("sends the fenced batch to the worker before the artifact opens, then polls live once", async () => {
     const artifact = Promise.withResolvers<undefined>();
     const polls = releasableChangePolls(1);
     const { client, worker, fetcher } = makeClient(
@@ -2966,15 +3072,22 @@ describe("direct-columnar session", () => {
     );
     worker.openCursor = "cursor-a";
     await until(() => polls.polls === 1, "the catch-up request");
+    polls.release(0);
+    await until(
+      () => worker.requests.some((request) => request.type === "change"),
+      "the worker to receive the fenced group",
+    );
+    expect(client.status.state).toBe("initializing");
+    expect(polls.bodies).toHaveLength(1);
     expect(
       worker.requests.some((request) => request.type === "artifact-end"),
     ).toBe(false);
     artifact.resolve(undefined);
-    polls.release(0);
     expect(await settled(client)).toEqual({ state: "ready" });
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    // The response it sent ahead was the catch-up's, so the next request is
-    // the live poll.
+    expect(
+      worker.requests.filter(({ type }) => type === "change"),
+    ).toHaveLength(1);
+    await until(() => polls.bodies.length === 2, "the live poll");
     const changes = polls.bodies.map(decodeChangeRequest);
     expect(changes.map(({ from, through }) => [from, through])).toEqual([
       ["cursor-a", "cursor-p"],
@@ -2984,6 +3097,88 @@ describe("direct-columnar session", () => {
       fetcher.mock.calls.filter(([input]) => String(input).endsWith("/change")),
     ).toHaveLength(2);
     await client.close();
+  });
+
+  it("bootstraps again on a revocation that arrives before the artifact opens", async () => {
+    const artifact = Promise.withResolvers<undefined>();
+    const polls = releasableChangePolls(1);
+    const { client, worker, fetcher } = makeClient(
+      fencedPlan(),
+      polls.changeFetch,
+      undefined,
+      serveArtifact(new Uint8Array(ARTIFACT_BYTES), artifact.promise),
+      {
+        grantVerificationKey: {
+          keyId: "revocation-key-1",
+          publicKey: "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+        },
+      },
+    );
+    worker.openCursor = "cursor-a";
+    worker.changeOutcome = {
+      error: "authorization generation 7 was revoked by barrier b-1",
+      code: "AUTHORIZATION_REVOKED",
+    };
+    await until(() => polls.polls === 1, "the catch-up request");
+    polls.release(0);
+    // The artifact is still held, so nothing but the refusal ends the load.
+    await until(
+      () =>
+        fetcher.mock.calls.filter(([input]) =>
+          String(input).endsWith("/bootstrap"),
+        ).length === 2,
+      "a bootstrap under a fresh grant",
+    );
+    expect(worker.terminated).toBe(true);
+    expect(worker.requests.some(({ type }) => type === "artifact-end")).toBe(
+      false,
+    );
+    await client.close();
+  });
+
+  it("keeps a catch-up failure that arrives before the artifact opens", async () => {
+    const artifact = Promise.withResolvers<undefined>();
+    const empty = new Response(new Uint8Array());
+    const { client, worker } = makeClient(
+      fencedPlan(),
+      () => Promise.resolve(empty),
+      undefined,
+      serveArtifact(new Uint8Array(ARTIFACT_BYTES), artifact.promise),
+    );
+    worker.openCursor = "cursor-a";
+    await until(() => empty.bodyUsed, "the empty catch-up to be read");
+    // Reported while the artifact is still held.
+    expect(await settled(client)).toMatchObject({
+      state: "error",
+      error: { code: "INTEGRITY_FAILED" },
+    });
+    artifact.resolve(undefined);
+    expect(worker.terminated).toBe(true);
+    expect(worker.requests.some(({ type }) => type === "change")).toBe(false);
+  });
+
+  it("discards a queued catch-up when the client closes during download", async () => {
+    const artifact = Promise.withResolvers<undefined>();
+    const polls = releasableChangePolls(1);
+    const { client, worker } = makeClient(
+      fencedPlan(),
+      polls.changeFetch,
+      undefined,
+      serveArtifact(new Uint8Array(ARTIFACT_BYTES), artifact.promise),
+    );
+    worker.openCursor = "cursor-a";
+    await until(() => polls.polls === 1, "the catch-up request");
+    polls.release(0);
+    await until(
+      () => worker.requests.some(({ type }) => type === "change"),
+      "the queued change",
+    );
+    const closing = client.close();
+    artifact.resolve(undefined);
+    await closing;
+    expect(worker.terminated).toBe(true);
+    expect(client.status.state).toBe("closed");
+    expect(polls.bodies).toHaveLength(1);
   });
 
   it("abandons the catch-up it sent when the mount opens away from the artifact cursor", async () => {
@@ -3960,9 +4155,8 @@ describe("direct-columnar session", () => {
       "the rebuild to start",
     );
 
-    // The rebuild is in flight and the outgoing mount is gone. Every facade
-    // call made in this window parks: it does not read the epoch that is being
-    // replaced, and it does not read a half-built one either.
+    // Until the replacement plan confirms the source, scope and budget,
+    // facade calls wait.
     const settledBeforeHold = observed.length;
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(observed.length).toBe(settledBeforeHold);
@@ -3988,9 +4182,8 @@ describe("direct-columnar session", () => {
     expect(observed.lastIndexOf("epoch-one")).toBeLessThan(
       observed.indexOf("epoch-two"),
     );
-    // The mechanism behind that: the outgoing engine is closed before the
-    // incoming one is opened, so no facade call can be served by two mounts.
-    expect(harness.predecessorClosedAtOpen).toEqual([undefined, true]);
+    // Both workers fit, and the incoming worker opened privately.
+    expect(harness.predecessorClosedAtOpen).toEqual([undefined, false]);
     // Every read the loop issued is in one of the two arrays, so neither can
     // be quietly empty. The only refusal permitted is `CANCELLED`, for a read
     // already in flight when the epoch moved.

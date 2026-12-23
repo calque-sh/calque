@@ -70,9 +70,13 @@ it("a reset while the change stream's module loads starts no change stream for t
   liveModule.resolve();
   await until(() => polls.length === 1, "the second load's catch-up poll");
   await new Promise((resolve) => setTimeout(resolve, 20));
+  // Each load's import of the module settles on its own, in either order.
+  await until(
+    () => workers[0]?.terminated === true,
+    "the replaced load's worker to end",
+  );
   expect(polls).toHaveLength(1);
   expect(workers).toHaveLength(2);
-  expect(workers[0]?.terminated).toBe(true);
   expect(workers[1]?.terminated).toBe(false);
   await client.close();
   await reset;

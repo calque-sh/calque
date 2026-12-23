@@ -125,13 +125,18 @@ record of that id, so a resend never applies a write twice.
 A call that does not resolve rejects with a `MutationSubmissionError`. Its
 `code` says what happened, and its `recovery` what can help:
 
-| `code`                                 | What happened                                                                                                          | The change on the page        | What to do                                                                                                    |
-| -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `MUTATION_REJECTED`                    | The server found the input invalid, or the grant does not allow the write. Nothing committed.                          | Removed                       | Fix the input or the grant; the same write fails the same way.                                                |
-| `MUTATION_CONFLICT`                    | The write conflicts with the rows PostgreSQL holds. Nothing committed. `error.conflict.kind` names the rule broken.    | Removed                       | Show the current row and let the user decide.                                                                 |
-| `MUTATION_AMBIGUOUS`, recovery `retry` | No decision reached the page through every resend. The write may have committed.                                       | Kept                          | `client.retryMutation(error.mutationId)` sends it again. Its change arriving from PostgreSQL also settles it. |
-| `MUTATION_AMBIGUOUS`, recovery `none`  | The client can no longer resend it: it rebuilt after `reset()` or a revocation, or held more than 64 undecided writes. | Gone with the state it was on | The rebuilt rows show whether it landed.                                                                      |
-| `AUTH_FAILED`                          | The server refused the credentials, and the client stopped in `error`.                                                 | Kept until `reset()`          | Get a new grant from `auth`, then `reset()`.                                                                  |
+| `code`                                 | What happened                                                                                                       | The change on the page                                               | What to do                                                                                                    |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `MUTATION_REJECTED`                    | The server found the input invalid, or the grant does not allow the write. Nothing committed.                       | Removed                                                              | Fix the input or the grant; the same write fails the same way.                                                |
+| `MUTATION_CONFLICT`                    | The write conflicts with the rows PostgreSQL holds. Nothing committed. `error.conflict.kind` names the rule broken. | Removed                                                              | Show the current row and let the user decide.                                                                 |
+| `MUTATION_AMBIGUOUS`, recovery `retry` | No decision reached the page through every resend. The write may have committed.                                    | Kept                                                                 | `client.retryMutation(error.mutationId)` sends it again. Its change arriving from PostgreSQL also settles it. |
+| `MUTATION_AMBIGUOUS`, recovery `none`  | The client discarded the retry after a reset, rebuild, close or eviction.                                           | An eviction keeps the optimistic change. A reset or close clears it. | Check the canonical rows before issuing another write.                                                        |
+| `AUTH_FAILED`                          | The server refused the credentials, and the client stopped in `error`.                                              | Kept until `reset()`                                                 | Get a new grant from `auth`, then `reset()`.                                                                  |
+
+The client retains up to 64 undecided writes for retry. The 65th evicts the
+oldest retry. Its optimistic change remains visible, and the change stream
+can still confirm it. Check `client.mutationStatus(id)` before offering a retry
+because the original error may predate a reset or eviction.
 
 When PostgreSQL refused the write for a constraint, `error.conflict.kind` is
 `constraint`, and `error.conflict.applicationPayload` holds the constraint's
@@ -182,6 +187,23 @@ without it is refused at its next change request and rebuilds through `auth()`
 without emptying its subscriptions first. `createSyncClient` throws on a
 malformed key. [Revoking access](../../../docs/design/operations.md#revoking-access)
 has the backend's side.
+
+## Reading during a rebuild
+
+When the server no longer retains the page's cursor, the client requests a
+fresh snapshot. While `client.status.state === "initializing"` and
+`client.status.servingSnapshot` is true, local queries can still read the
+last authorized rows. Show that updates are paused. Writes wait for `ready`.
+
+The client enables these reads only after the new plan confirms the same
+source, schema and scope, and only while the previous grant is valid. Both
+plans must fit in `memoryBudgetBytes` with no outstanding optimistic writes.
+Otherwise queries wait for the replacement too. With the current server
+reserves, the default 1 GiB budget takes this path. When a rebuild reports
+`ready`, all subscribed views already reflect the replacement.
+
+Calling `client.reset()` clears the previous rows immediately because
+`auth()` may return a different user. It never serves the old snapshot.
 
 ## Keeping a page open past its grant
 

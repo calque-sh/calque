@@ -1,3 +1,5 @@
+import { create } from "@bufbuild/protobuf";
+import { change, changeFrameBodySha256, encodeFrame } from "@calque/protocol";
 import {
   createSyncClient,
   MutationSubmissionError,
@@ -6,113 +8,20 @@ import {
   type SyncPublication,
 } from "@calque/client";
 
-// The bindings the manual demo and self-hosted pages mount: `calque
-// serve` runs here against the same manifest.
-import { schema } from "../demo/calque.generated.js";
-
-/**
- * The page `scripts/serve-mutation-e2e.ts` drives against a running
- * `calque serve`, on the public client surface only.
- *
- * Two pages are opened per run, differing only in their grant: one minted
- * with `--command tasks=update` performs the write, and one minted without
- * `--command` gets 404 for it. The reader never applied an optimistic delta,
- * so any value it shows for the row arrived from PostgreSQL through the
- * change stream.
- *
- * Every request to `/v1/mutations` is recorded at the client's `fetch`
- * option with the status the server answered, so the harness can tell a
- * refused write from one never sent.
- */
-
-/** What the harness injects before any page script runs. */
-interface ServeMutationPageConfig {
-  readonly endpoint: string;
-  readonly grant: string;
-  readonly deviceId: string;
-  /** Names this page in the harness's failure messages. */
-  readonly role: string;
-}
-
-type ProjectRow = readonly [number, string, string];
-type TaskRow = readonly [number, string, boolean];
-
-/** One `POST /v1/mutations`, as this page's own `fetch` saw it. */
-interface MutationRequestRecord {
-  readonly url: string;
-  /** The status the server answered, or null when no response arrived. */
-  readonly status: number | null;
-  /** What `fetch` threw, when it threw. */
-  readonly failure: string | null;
-  readonly atEpochMs: number;
-}
-
-/** One facade mutation call, settled either way. */
-interface MutationAttempt {
-  readonly collection: string;
-  readonly key: number;
-  readonly title: string;
-  readonly settled: "accepted" | "refused";
-  readonly state: string | null;
-  /** What the server said about the outcome, when it answered one. */
-  readonly resultMessage: string | null;
-  readonly mutationId: string | null;
-  readonly errorName: string | null;
-  readonly errorCode: string | null;
-  readonly errorMessage: string | null;
-  /** `client.mutationStatus(mutationId).state` the moment the call settled. */
-  readonly statusAtSettle: string | null;
-  readonly calledAtEpochMs: number;
-  readonly settledAtEpochMs: number;
-}
-
-/** What the writer page records when the canonical echo lands. */
-interface CanonicalEcho {
-  readonly mutationId: string;
-  readonly observedAtEpochMs: number;
-  readonly publicationsAtEcho: number;
-  readonly cursorAtEcho: string | null;
-  /** The row as the facade reads it once the echo has superseded the delta. */
-  readonly title: string | null;
-}
-
-interface ServeMutationPageState {
-  readonly role: string;
-  readonly state: "initializing" | "ready" | "error" | "closed";
-  readonly failure: string | null;
-  readonly cursor: string | null;
-  readonly publications: number;
-  readonly projects: readonly ProjectRow[];
-  readonly tasks: readonly TaskRow[];
-  /** Whether the generated facade exposes each write method at all. */
-  readonly facadeWrites: {
-    readonly insert: boolean;
-    readonly update: boolean;
-    readonly delete: boolean;
-  };
-  readonly mutationRequests: readonly MutationRequestRecord[];
-  readonly attempts: readonly MutationAttempt[];
-  /** `mutationStatus` for every attempt that got an id, read now. */
-  readonly mutationStatuses: readonly (readonly [string, string])[];
-  readonly canonicalEchoes: readonly CanonicalEcho[];
-  /** Publications that named `tasks`, in order, as `[cursor, count]`. */
-  readonly taskPublications: readonly (readonly [string, number])[];
-}
-
-declare global {
-  // `var` is required: TypeScript only attaches ambient global `var`
-  // declarations (not `let`/`const`) to the `typeof globalThis` type.
-  var __calqueServeMutationConfig: ServeMutationPageConfig | undefined;
-  var __calqueServeMutationState: () => ServeMutationPageState;
-  /**
-   * One typed facade mutation, settled either way. The harness drives exactly
-   * one per page; the page never writes on its own.
-   */
-  var __calqueServeMutationUpdateTask: (
-    id: number,
-    title: string,
-  ) => Promise<MutationAttempt>;
-}
+import {
+  schema,
+  type ProjectsRow,
+  type TasksRow,
+} from "../demo/calque.generated.js";
+import type {
+  CanonicalEcho,
+  MutationAttempt,
+  MutationRequestRecord,
+  RecoveryFrame,
+  ServeMutationPageState,
+  TaskRow,
+  ProjectRow,
+} from "./contract.js";
 
 const configuration = globalThis.__calqueServeMutationConfig;
 if (!configuration) {
@@ -131,65 +40,74 @@ function requiredElement(id: string): HTMLElement {
   return element;
 }
 
-interface Project {
-  readonly id: bigint;
-  readonly name: string;
-  readonly status: string;
-}
-
-interface Task {
-  readonly id: bigint;
-  readonly title: string;
-  readonly done: boolean;
-}
-
 let pageState: ServeMutationPageState["state"] = "initializing";
 let failure: string | null = null;
-let cursor: string | null = null;
 let publications = 0;
+let taskPublications = 0;
 let projectRows: readonly ProjectRow[] = [];
 let taskRows: readonly TaskRow[] = [];
-let projects: LiveQueryResource<readonly Project[]> | undefined;
-let tasks: LiveQueryResource<readonly Task[]> | undefined;
+let projects: LiveQueryResource<readonly ProjectsRow[]> | undefined;
+let tasks: LiveQueryResource<readonly TasksRow[]> | undefined;
 let disposed = false;
-let renderQueue = Promise.resolve();
 const mutationRequests: MutationRequestRecord[] = [];
 const attempts: MutationAttempt[] = [];
 const canonicalEchoes: CanonicalEcho[] = [];
-const taskPublications: (readonly [string, number])[] = [];
 const watchedMutations = new Set<string>();
+const recoveryFrames: RecoveryFrame[] = [];
 
-/**
- * The client's `fetch`, passed as the public `fetch` option rather than
- * patched onto `globalThis`: it records what this client sent to
- * `/v1/mutations` and what came back, including the case where nothing came
- * back at all. Nothing here changes the request or the response.
- */
+let disconnect: (() => void) | undefined;
+let refusal: Response | undefined;
+let heldResponse: PromiseWithResolvers<void> | undefined;
+let pausedBootstrap: PromiseWithResolvers<void> | undefined;
+let readDuringRebuild: readonly TaskRow[] | null = null;
+let snapshotRead: readonly TaskRow[] | null = null;
+let onRebuild: (() => void) | undefined;
+
 async function recordingFetch(
   input: RequestInfo | URL,
   init?: RequestInit,
 ): Promise<Response> {
   const url = input instanceof Request ? input.url : String(input);
-  if (!url.includes("/v1/mutations")) return globalThis.fetch(input, init);
-  const atEpochMs = Date.now();
+  const path = new URL(url).pathname;
+  if (path === "/v1/changes" && configuration?.role === "writer") {
+    if (refusal) {
+      const response = refusal;
+      refusal = undefined;
+      return response;
+    }
+    const response = await fetch(input, init);
+    if (!response.ok || !response.body) return response;
+    const stream = response.body.pipeThrough(
+      new TransformStream({
+        start(controller) {
+          disconnect = () =>
+            controller.error(new TypeError("change stream disconnected"));
+        },
+      }),
+    );
+    return new Response(stream, { headers: response.headers });
+  }
+  if (path === "/v1/bootstrap" && onRebuild) {
+    onRebuild();
+    onRebuild = undefined;
+    pausedBootstrap = Promise.withResolvers();
+    await pausedBootstrap.promise;
+    pausedBootstrap = undefined;
+  }
+  if (path !== "/v1/mutations") return fetch(input, init);
+  let response: Response;
   try {
-    const response = await globalThis.fetch(input, init);
-    mutationRequests.push({
-      url,
-      status: response.status,
-      failure: null,
-      atEpochMs,
-    });
-    return response;
+    response = await fetch(input, init);
   } catch (error) {
-    mutationRequests.push({
-      url,
-      status: null,
-      failure: error instanceof Error ? error.message : String(error),
-      atEpochMs,
-    });
+    mutationRequests.push({ url, status: null, failure: String(error) });
     throw error;
   }
+  mutationRequests.push({ url, status: response.status, failure: null });
+  if (heldResponse) {
+    await heldResponse.promise;
+    throw new TypeError("mutation response lost after commit");
+  }
+  return response;
 }
 
 const client = createSyncClient({
@@ -200,10 +118,8 @@ const client = createSyncClient({
   schema,
   deviceId: configuration.deviceId,
   fetch: recordingFetch,
-  // The same budget the other pages declare. A smaller one is refused with
-  // 422 CAPACITY_EXCEEDED: the plan's requirement includes the server's own
-  // reserves, not just the artifact.
-  memoryBudgetBytes: 1024 * 1024 * 1024,
+  // The writer must fit both plans, including both query and heap reserves.
+  memoryBudgetBytes: (configuration.role === "writer" ? 2 : 1) * 1024 ** 3,
 });
 
 /**
@@ -221,10 +137,8 @@ function facadeWrites(): ServeMutationPageState["facadeWrites"] {
 }
 
 globalThis.__calqueServeMutationState = () => ({
-  role: configuration.role,
   state: pageState,
   failure,
-  cursor,
   publications,
   projects: projectRows,
   tasks: taskRows,
@@ -235,80 +149,50 @@ globalThis.__calqueServeMutationState = () => ({
     (id) => [id, client.mutationStatus(id)?.state ?? "forgotten"] as const,
   ),
   canonicalEchoes: [...canonicalEchoes],
-  taskPublications: [...taskPublications],
+  taskPublications,
+  recoveryFrames,
+  bootstrapPaused: pausedBootstrap !== undefined,
+  readDuringRebuild,
+  snapshotRead,
 });
 
-/**
- * Watches one submitted mutation to its canonical echo. `canonical` is set
- * only from `acknowledgedMutationIds` on an applied change batch, so reaching
- * it is the echo arriving; the row is read afterwards, once the echo has
- * superseded the optimistic delta, and recorded with it.
- */
-function watchToCanonical(mutationId: string, key: number): void {
-  if (watchedMutations.has(mutationId)) return;
+// The echo may arrive before the POST settles. Start observing before any write.
+client.subscribeMutations(({ mutationId, state, rows }) => {
   watchedMutations.add(mutationId);
-  const stop = client.subscribeMutation(mutationId, () => {
-    if (client.mutationStatus(mutationId)?.state !== "canonical") return;
-    stop();
-    const observedAtEpochMs = Date.now();
-    const publicationsAtEcho = publications;
-    const cursorAtEcho = cursor;
-    renderQueue = renderQueue
-      .then(async () => {
-        await refresh();
-        canonicalEchoes.push({
-          mutationId,
-          observedAtEpochMs,
-          publicationsAtEcho,
-          cursorAtEcho,
-          title: taskRows.find((row) => row[0] === key)?.[1] ?? null,
-        });
-      })
-      .catch((error: unknown) => failClosed(error));
-  });
-}
+  if (state !== "canonical") return;
+  const observedAtEpochMs = Date.now();
+  const key = Number(rows[0]?.key.id);
+  void refresh()
+    .then(() => {
+      canonicalEchoes.push({
+        mutationId,
+        observedAtEpochMs,
+        title: taskRows.find(([id]) => id === key)?.[1] ?? null,
+      });
+    })
+    .catch(failClosed);
+});
 
-globalThis.__calqueServeMutationUpdateTask = async (
-  id: number,
-  title: string,
-): Promise<MutationAttempt> => {
-  const calledAtEpochMs = Date.now();
+globalThis.__calqueServeMutationUpdateTask = async (id, title) => {
+  let attempt: MutationAttempt;
   try {
     const result = await client.db.tasks.update({ id: BigInt(id) }, { title });
-    watchToCanonical(result.mutationId, id);
-    const attempt: MutationAttempt = {
-      collection: "tasks",
-      key: id,
-      title,
+    attempt = {
       settled: "accepted",
       state: result.state,
-      resultMessage: result.message,
       mutationId: result.mutationId,
       errorName: null,
       errorCode: null,
       errorMessage: null,
       statusAtSettle: client.mutationStatus(result.mutationId)?.state ?? null,
-      calledAtEpochMs,
       settledAtEpochMs: Date.now(),
     };
-    attempts.push(attempt);
-    // The optimistic delta is readable now; re-reading keeps the reported
-    // rows in step with what the facade would return.
-    renderQueue = renderQueue
-      .then(() => refresh())
-      .catch((error: unknown) => failClosed(error));
-    return attempt;
   } catch (error) {
     const mutationId =
       error instanceof MutationSubmissionError ? error.mutationId : null;
-    if (mutationId !== null) watchedMutations.add(mutationId);
-    const attempt: MutationAttempt = {
-      collection: "tasks",
-      key: id,
-      title,
+    attempt = {
       settled: "refused",
       state: null,
-      resultMessage: null,
       mutationId,
       errorName: error instanceof Error ? error.name : null,
       errorCode: error instanceof MutationSubmissionError ? error.code : null,
@@ -317,15 +201,105 @@ globalThis.__calqueServeMutationUpdateTask = async (
         mutationId === null
           ? null
           : (client.mutationStatus(mutationId)?.state ?? null),
-      calledAtEpochMs,
       settledAtEpochMs: Date.now(),
     };
-    attempts.push(attempt);
-    renderQueue = renderQueue
-      .then(() => refresh())
-      .catch((refreshError: unknown) => failClosed(refreshError));
-    return attempt;
   }
+  await refresh();
+  attempts.push(attempt);
+  return attempt;
+};
+
+function cutStream(): void {
+  if (!disconnect) throw new Error("no live change stream to disconnect");
+  disconnect();
+  disconnect = undefined;
+}
+
+globalThis.__calqueServeMutationRecover = {
+  start(id, title) {
+    heldResponse = Promise.withResolvers();
+    cutStream();
+    void globalThis
+      .__calqueServeMutationUpdateTask(id, title)
+      .catch(failClosed);
+  },
+  async resnapshot() {
+    // Drop a populated view, then reattach it while the replacement plan is pending.
+    const descending = client.db.tasks
+      .query()
+      .orderBy("id", "desc")
+      .subscribe();
+    const leave = descending.subscribe(() => undefined);
+    await descending.promise;
+    leave();
+    const observe = (event: RecoveryFrame["event"]) => {
+      try {
+        recoveryFrames.push({
+          event,
+          ...visibleRows(),
+          descending: readySnapshot(descending.getSnapshot()).map(taskRow),
+        });
+      } catch (error) {
+        failClosed(error);
+      }
+    };
+    onRebuild = () => {
+      descending.subscribe(() => observe("descending"));
+      projects?.subscribe(() => observe("projects"));
+      tasks?.subscribe(() => observe("tasks"));
+      observe("return");
+      void client.db.tasks
+        .query()
+        .orderBy("id")
+        .run()
+        .then((rows) => {
+          readDuringRebuild = rows.map(taskRow);
+        })
+        .catch(failClosed);
+      client.subscribe(() => {
+        const status = client.status;
+        if (status.state === "initializing" && status.servingSnapshot)
+          void client.db.tasks
+            .query()
+            .orderBy("id")
+            .run()
+            .then((rows) => {
+              snapshotRead = rows.map(taskRow);
+            })
+            .catch(failClosed);
+        if (client.status.state === "ready") {
+          observe("ready");
+          heldResponse?.resolve();
+          heldResponse = undefined;
+        }
+      });
+    };
+    const frame = create(change.ChangeStreamFrameSchema, {
+      protocolVersion: 1,
+      body: {
+        case: "error",
+        value: {
+          code: change.StreamErrorCode.CURSOR_BEFORE_RETENTION,
+          message: "change cursor is before the retention floor",
+          resnapshotRequired: true,
+        },
+      },
+    });
+    frame.bodySha256 = await changeFrameBodySha256(frame);
+    refusal = new Response(
+      encodeFrame(change.ChangeStreamFrameSchema, frame).slice(),
+      {
+        status: 410,
+        headers: {
+          "content-type": "application/vnd.calque.change.v1+protobuf",
+        },
+      },
+    );
+    cutStream();
+  },
+  resume() {
+    pausedBootstrap?.resolve();
+  },
 };
 
 function render(): void {
@@ -341,16 +315,26 @@ function readySnapshot<Rows>(snapshot: LiveQuerySnapshot<Rows>): Rows {
   return snapshot.result;
 }
 
-/** Waits for both live queries' current reads, then renders one cursor. */
+function taskRow(task: TasksRow): TaskRow {
+  return [Number(task.id), task.title, task.done, Number(task.project_id)];
+}
+
+function visibleRows() {
+  if (!projects || !tasks) throw new Error("the live queries are not open");
+  return {
+    projects: readySnapshot(projects.getSnapshot()).map(
+      (project) => [Number(project.id), project.name, project.status] as const,
+    ),
+    tasks: readySnapshot(tasks.getSnapshot()).map(taskRow),
+  };
+}
+
 async function refresh(): Promise<void> {
   if (!projects || !tasks) throw new Error("the live queries are not open");
   await Promise.all([projects.promise, tasks.promise]);
-  projectRows = readySnapshot(projects.getSnapshot()).map(
-    (project) => [Number(project.id), project.name, project.status] as const,
-  );
-  taskRows = readySnapshot(tasks.getSnapshot()).map(
-    (task) => [Number(task.id), task.title, task.done] as const,
-  );
+  const rows = visibleRows();
+  projectRows = rows.projects;
+  taskRows = rows.tasks;
   render();
 }
 
@@ -372,17 +356,16 @@ function onStatus(): void {
       // rendering follows publications so both tables show one cursor.
       projects.subscribe(() => undefined);
       tasks.subscribe(() => undefined);
-      renderQueue = renderQueue
-        .then(async () => {
-          await refresh();
-          pageState = "ready";
-          render();
-        })
-        .catch((error: unknown) => failClosed(error));
     }
+    void refresh()
+      .then(() => {
+        if (failure === null) pageState = "ready";
+        render();
+      })
+      .catch(failClosed);
     return;
   }
-  if (status.state === "error") {
+  if (status.state === "error" || status.state === "locked") {
     failClosed(status.error);
     return;
   }
@@ -394,13 +377,9 @@ function onStatus(): void {
 
 function onPublication(publication: SyncPublication): void {
   publications += 1;
-  cursor = publication.cursor;
-  if (publication.changedCollections.includes("tasks"))
-    taskPublications.push([publication.cursor, publication.transactionCount]);
+  if (publication.changedCollections.includes("tasks")) taskPublications += 1;
   if (publication.changedCollections.length === 0) return;
-  renderQueue = renderQueue
-    .then(() => refresh())
-    .catch((error: unknown) => failClosed(error));
+  void refresh().catch(failClosed);
 }
 
 globalThis.addEventListener("pagehide", () => {

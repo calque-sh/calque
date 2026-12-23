@@ -34,6 +34,8 @@ export interface ActivationGrant {
 
 export interface Activation {
   readonly engine: EngineWorkerClient;
+  /** Reserve the whole plan again when a second worker opens alongside it. */
+  readonly budgetBytes: number;
   state: ColumnarMountState;
   /**
    * The mount's canonical cursor, as text; the artifact's until a batch moves

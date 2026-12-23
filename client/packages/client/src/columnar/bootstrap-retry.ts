@@ -15,16 +15,15 @@ export const BOOTSTRAP_RETRY_DELAYS_MS: readonly number[] = Object.freeze([
 ]);
 
 /**
- * An artifact download its plan can no longer finish, carrying the error that
- * said so: the server refused the plan's capability with a 401 or a 404, or
- * the network cut the download and its retry would have gone out at or after
- * the plan expired. `#start` answers it by activating again from `auth()` and
- * a new plan, once per epoch, and reports the error if it recurs.
+ * A fresh plan can replace an expired capability or shorten an overlong
+ * catch-up. Only the latter needs a different snapshot cursor.
  */
-export class PlanOutlived {
+export class Replan {
   readonly error: SyncError;
+  readonly exhaustedCut: string | undefined;
 
-  constructor(error: SyncError) {
+  constructor(error: SyncError, exhaustedCut?: string) {
     this.error = error;
+    this.exhaustedCut = exhaustedCut;
   }
 }

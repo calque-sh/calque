@@ -388,7 +388,11 @@ export async function decodeColumnarChangeBatches(
   let operationCount = 0;
   let latestCommitTimeUnixMicros: bigint | null = null;
   for (const bytes of batches) {
+    if (fence && equalBytes(cursor, fence.cursor))
+      invalid("the fenced catch-up continued past the activation cursor");
     last = await decodeColumnarChangeBatch(bytes, binding, cursor, fence);
+    if (fence && equalBytes(cursor, last.throughCursorInclusive))
+      invalid("the fenced catch-up made no cursor progress");
     cursor = last.throughCursorInclusive;
     transactions.push(...last.batch.transactions);
     transactionCount += last.transactionCount;

@@ -110,7 +110,7 @@ interface ClientGeneratedRuntime {
 // The digest of the built `@calque/react` declaration graph. It covers the
 // declarations' doc comments as well as their shapes.
 const CURRENT_REACT_DECLARATION_GRAPH_SHA256 =
-  "0a5708d2905c006627f3ef73d860fb0b8e7d83831a0bc3becc5b1514b9c1a437";
+  "5c2a4fab4fcab9374cf550745f27e9af352c44a15924e4a547d443847f4fc82f";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const clientRoot = join(root, "client/packages/client");
@@ -1485,14 +1485,13 @@ function assertExactUnionVariants(
         !ts.isPropertySignature(member) ||
         !member.name ||
         !ts.isIdentifier(member.name) ||
-        member.questionToken ||
         !member.modifiers?.some(
           (modifier) => modifier.kind === ts.SyntaxKind.ReadonlyKeyword,
         )
       ) {
         throw new Error(`${aliasName} contains a non-readonly property`);
       }
-      members.push(member.name.text);
+      members.push(member.name.text + (member.questionToken ? "?" : ""));
       if (member.name.text === "state") {
         if (
           !member.type ||

@@ -47,16 +47,23 @@ const RETRY_MAX_MS = 5_000;
  * by the batch's bytes.
  */
 const MAX_BATCH_TRANSACTIONS = 250;
-/**
- * A catch-up that has not reached its fence after this many published batches
- * is chasing a fence the endpoint keeps moving, so the session stops.
- */
+/** The most batches spent reaching the activation fence from one cut. */
 const MAX_CATCH_UP_BATCHES = 16_384;
 /** The longest `long_poll_timeout_ms` the change endpoint accepts. */
 const MAX_LONG_POLL_TIMEOUT_MS = 120_000;
 const MAX_ERROR_BODY_BYTES = 64 * 1024;
 
 const encoder = new TextEncoder();
+
+/** A newer cut can shorten this catch-up. Other capacity failures cannot. */
+export class CatchUpLimitError extends RuntimeError {
+  constructor() {
+    super(
+      "CAPACITY_EXCEEDED",
+      `the fenced catch-up did not reach the activation cursor within ${MAX_CATCH_UP_BATCHES} batches`,
+    );
+  }
+}
 
 /**
  * What one applied batch tells the session. The session forwards
@@ -349,10 +356,8 @@ export class ColumnarLiveSession {
       } catch (error) {
         if (this.#controller !== controller || controller.signal.aborted)
           return;
-        // A nudged request was abandoned on purpose: ask again now, with the
-        // ids that prompted the nudge, rather than back off from it.
-        if (this.#nudged) continue;
-        if (retryable(error)) {
+        if (error instanceof RuntimeError && error.code === "CANCELLED") {
+          if (this.#nudged) continue;
           await delay(this.#retryDelayMs, controller.signal);
           this.#retryDelayMs = Math.min(this.#retryDelayMs * 2, RETRY_MAX_MS);
           continue;
@@ -427,7 +432,7 @@ export class ColumnarLiveSession {
                     : "CHANGE_STREAM_INVALID",
                   `change response is malformed: ${error.message}`,
                 )
-              : error,
+              : transportError(error, poll.signal),
           );
         }
       })();
@@ -474,6 +479,8 @@ export class ColumnarLiveSession {
     fence: ColumnarChangeFence | undefined,
     planId: string,
   ): Promise<void> {
+    if (fence && this.#catchUpBatches + batches.length > MAX_CATCH_UP_BATCHES)
+      throw new CatchUpLimitError();
     const applied = await this.#mount.applyChangeBatches(batches, {
       ...(fence ? { fence } : {}),
       ...(planId === this.#options.planId ? {} : { planId }),
@@ -499,11 +506,8 @@ export class ColumnarLiveSession {
       if (equalBytes(cursor, fence.cursor)) {
         this.#fence = undefined;
         reachedFence = true;
-      } else if (this.#catchUpBatches >= MAX_CATCH_UP_BATCHES)
-        throw new RuntimeError(
-          "CHANGE_STREAM_INVALID",
-          `the fenced catch-up did not reach the activation cursor within ${MAX_CATCH_UP_BATCHES} batches`,
-        );
+      } else if (this.#catchUpBatches === MAX_CATCH_UP_BATCHES)
+        throw new CatchUpLimitError();
     }
     this.#cursor = cursor.slice();
     this.#batches += batches.length;
@@ -607,17 +611,22 @@ async function sendChangeRequest(
   body: Uint8Array<ArrayBuffer>,
   signal: AbortSignal,
 ): Promise<Response> {
-  const response = await fetch(endpoint, {
-    method: "POST",
-    headers: {
-      "content-type": CHANGE_MEDIA_TYPE,
-      accept: CHANGE_MEDIA_TYPE,
-    },
-    body,
-    signal,
-  });
+  let response: Response;
+  try {
+    response = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "content-type": CHANGE_MEDIA_TYPE,
+        accept: CHANGE_MEDIA_TYPE,
+      },
+      body,
+      signal,
+    });
+  } catch (error) {
+    throw transportError(error, signal);
+  }
   if (!response.ok) {
-    const refusal = await readErrorFrame(response);
+    const refusal = await readErrorFrame(response, signal);
     // The refusal's `resnapshotRequired` outranks the status: the server
     // sends those refusals as 401, 409 or 410, and a status rule would
     // report a client that merely fell behind as an integrity failure. An
@@ -637,14 +646,16 @@ async function sendChangeRequest(
   return response;
 }
 
-/**
- * A transport hiccup is retryable; a protocol or state violation is not.
- * `CANCELLED` is the code `#request` uses for a server that asked to be tried
- * again, so it is retryable here and nowhere else.
- */
-function retryable(error: unknown): boolean {
-  if (error instanceof RuntimeError) return error.code === "CANCELLED";
-  return error instanceof TypeError;
+/** Only fetch and its body can turn a TypeError or nudge into a retry. */
+function transportError(error: unknown, signal: AbortSignal): unknown {
+  if (
+    error instanceof TypeError ||
+    (signal.aborted &&
+      error instanceof DOMException &&
+      error.name === "AbortError")
+  )
+    return new RuntimeError("CANCELLED", error.message);
+  return error;
 }
 
 /**
@@ -655,22 +666,34 @@ function retryable(error: unknown): boolean {
  */
 async function readErrorFrame(
   response: Response,
+  signal: AbortSignal,
 ): Promise<change.StreamError | undefined> {
+  const reader = response.body?.getReader();
+  if (!reader) return undefined;
   try {
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    if (bytes.byteLength === 0 || bytes.byteLength > MAX_ERROR_BODY_BYTES)
-      return undefined;
     const decoder = new FrameDecoder(
       change.ChangeStreamFrameSchema,
       MAX_ERROR_BODY_BYTES,
     );
-    const frames = decoder.push(bytes);
+    let bytes = 0;
+    let refusal: change.StreamError | undefined;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > MAX_ERROR_BODY_BYTES) return undefined;
+      for (const { body } of decoder.push(value)) {
+        if (refusal || body.case !== "error") return undefined;
+        refusal = body.value;
+      }
+    }
     decoder.finish();
-    const error = frames[0]?.body;
-    if (frames.length !== 1 || error?.case !== "error") return undefined;
-    return error.value;
-  } catch {
+    return refusal;
+  } catch (error) {
+    if (signal.aborted) throw transportError(error, signal);
     return undefined;
+  } finally {
+    await stopReading(reader);
   }
 }
 

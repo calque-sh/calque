@@ -9,6 +9,7 @@ import {
 import {
   makeClient,
   makePublishingClient,
+  makeRebuildableClient,
   settled,
   until,
 } from "./session.fixture.js";
@@ -81,9 +82,90 @@ describe("subscriptions no component listens to", () => {
     const first = reads();
     await publish();
     expect(reads()).toBe(first);
+    expect(resource.getSnapshot()).toEqual({ status: "loading" });
     expect(query.subscribe()).toBe(resource);
     const stop = resource.subscribe(() => undefined);
+    expect(resource.getSnapshot()).toEqual({ status: "loading" });
     await until(() => reads() === first + 1, "the read of the stale rows");
+    await resource.promise;
+    expect(resource.getSnapshot().status).toBe("ready");
+    stop();
+    await client.close();
+  });
+
+  it("hides an idle query when a second view of the same row changes", async () => {
+    const { client, worker, publish } = makePublishingClient();
+    expect(await settled(client)).toEqual({ state: "ready" });
+    const query = client.db.events.query();
+    const idle = query.subscribe();
+    const other = client.db.events.query().where(eq("id", 1n)).subscribe();
+    const stop = other.subscribe(() => undefined);
+    await Promise.all([idle.promise, other.promise]);
+    worker.queryRows = [[1n, "warn"]];
+    await publish();
+    await other.promise;
+    expect(other.getSnapshot()).toMatchObject({ result: [{ level: "warn" }] });
+    expect(query.subscribe().getSnapshot()).toEqual({ status: "loading" });
+    await idle.promise;
+    expect(idle.getSnapshot()).toEqual(other.getSnapshot());
+    stop();
+    await client.close();
+  });
+
+  it("never shows two versions of a row when a listener joins a frame in flight", async () => {
+    const { client, worker, publish } = makePublishingClient();
+    expect(await settled(client)).toEqual({ state: "ready" });
+    const idle = client.db.events.query().subscribe();
+    const other = client.db.events.query().where(eq("id", 1n)).subscribe();
+    const frames: [unknown, unknown][] = [];
+    const stop = other.subscribe(() => {
+      if (idle.getSnapshot().status === "ready")
+        frames.push([other.getSnapshot(), idle.getSnapshot()]);
+    });
+    await Promise.all([idle.promise, other.promise]);
+    worker.holdQueries = true;
+    worker.queryRows = [[1n, "warn"]];
+    await publish();
+    await until(() => worker.held.length === 1, "the page's frame");
+    const leave = idle.subscribe(() => undefined);
+    worker.holdQueries = false;
+    worker.releaseHeld();
+    await Promise.all([idle.promise, other.promise]);
+    expect(other.getSnapshot()).toMatchObject({ result: [{ level: "warn" }] });
+    expect(idle.getSnapshot()).toEqual(other.getSnapshot());
+    expect(frames.at(-1)).toEqual([other.getSnapshot(), idle.getSnapshot()]);
+    for (const [left, right] of frames) expect(left).toEqual(right);
+    leave();
+    stop();
+    await client.close();
+  });
+
+  it("does not reuse an evicted resource across mounts with equal generation numbers", async () => {
+    const { client } = makeRebuildableClient([
+      { cursor: "cursor-p", marker: "before", change: { cursor: "cursor-p" } },
+      { cursor: "cursor-q", marker: "after", change: { cursor: "cursor-q" } },
+    ]);
+    expect(await settled(client)).toEqual({ state: "ready" });
+    const old = client.db.events.query().subscribe();
+    const leave = old.subscribe(() => undefined);
+    await old.promise;
+    leave();
+    for (let i = 0; i < RELEASED_SUBSCRIPTIONS; i++) {
+      const resource = client.db.events
+        .query()
+        .where(eq("level", String(i)))
+        .subscribe();
+      const stop = resource.subscribe(() => undefined);
+      await resource.promise;
+      stop();
+    }
+    await client.reset();
+    expect(old.getSnapshot()).toEqual({ status: "loading" });
+    const stop = old.subscribe(() => undefined);
+    await old.promise;
+    expect(old.getSnapshot()).toMatchObject({
+      result: [{ level: "after" }, { level: "after" }],
+    });
     stop();
     await client.close();
   });

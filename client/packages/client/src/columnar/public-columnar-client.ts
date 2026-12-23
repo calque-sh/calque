@@ -14,14 +14,15 @@ export function publicColumnarClient<Collections extends CollectionShapes>(
     subscribe: (listener: () => void) => session.subscribe(listener),
     subscribePublications: (listener: (publication: SyncPublication) => void) =>
       session.subscribePublications(listener),
-    mutationStatus: (mutationId: string) => session.mutationStatus(mutationId),
+    mutationStatus: (mutationId: string) =>
+      session.mutations.status(mutationId),
     subscribeMutation: (mutationId: string, listener: () => void) =>
-      session.subscribeMutation(mutationId, listener),
+      session.mutations.subscribe(mutationId, listener),
     subscribeMutations: (listener: (status: MutationStatus) => void) =>
-      session.subscribeMutations(listener),
+      session.mutations.subscribeAll(listener),
     execute: (name: string, input?: unknown, options?: unknown) =>
       session.execute(name, input, options),
-    retryMutation: (mutationId: string) => session.retryMutation(mutationId),
+    retryMutation: (mutationId: string) => session.mutations.retry(mutationId),
     refresh: (signal?: AbortSignal) => session.refresh(signal),
     reset: () => session.reset(),
     clearStoredRows: () => session.clearStoredRows(),

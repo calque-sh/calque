@@ -189,8 +189,10 @@ back to back and ends after the batch that reaches the fence.
   `BatchStart` to `BatchEnd`, with its own `stream_id` in `BatchStart` and
   its own frame count and frame digest in `BatchEnd`, exactly as a one-batch
   response carries. Batch k+1's
-  `from_cursor_exclusive` is batch k's `through_cursor_inclusive`, so the
-  cursor rule above is the only check that spans batches.
+  `from_cursor_exclusive` is batch k's `through_cursor_inclusive`. In a fenced
+  catch-up each batch must advance the cursor or stop at a revocation barrier.
+  The receiver checks this even when it applies several batches together and
+  refuses any batch after the one that reaches the fence.
 - The first batch is the one a long-poll of the same request would answer
   with, built before the response starts, so a refusal is the HTTP status a
   long-poll gets. A live stream builds each later batch when the head or a
@@ -262,6 +264,9 @@ a live request cannot ask: there, each transaction is its own realtime event.
 - A batch whose operations no receiver could apply in that order, such as a
   second insert of a row the batch inserted, is sent as committed, so the
   receiver refuses it exactly as it would without folding.
+- If combining patches of one row would make a single operation too large
+  for a frame, the server sends the batch as committed. Each original
+  operation must still fit a frame.
 - A server that does not know the field, or whose operator turned folding off,
   sends every transaction as committed; a receiver applies both the same way.
 

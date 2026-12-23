@@ -84,6 +84,8 @@ let queue = Promise.resolve();
  */
 interface Receiving {
   readonly receiver: ArtifactReceiver | undefined;
+  readonly changes: Promise<ChangeState> | undefined;
+  canDecodeFirst: boolean;
   /** Why the artifact cannot open, once something has refused it. */
   failure: { readonly error: unknown } | undefined;
   readonly ports: readonly MessagePort[];
@@ -129,8 +131,24 @@ function startReceiving(request: Extract<WorkerRequest, { type: "open" }>) {
     failure = { error };
     settled.resolve();
   }
+  const contract = request.changeStream;
   const current: Receiving = {
     receiver,
+    changes:
+      contract && receiver
+        ? awaitedLater(
+            import("./columnar-change.js").then((module) => ({
+              binding: module.compileColumnarChangeBinding(
+                request.trusted.schema,
+                contract,
+              ),
+              decode: module.decodeColumnarChangeBatches,
+              decodeMutation: module.decodeOptimisticMutation,
+              cursor: encoder.encode(request.trusted.identity.cursor),
+            })),
+          )
+        : undefined,
+    canDecodeFirst: true,
     failure,
     ports,
     store: request.store instanceof MessagePort ? request.store : undefined,
@@ -431,15 +449,30 @@ function materialize(
   );
 }
 
-async function handle(request: LiveRequest): Promise<WorkerResponse> {
+function decodeChanges(
+  state: ChangeState,
+  request: Extract<LiveRequest, { type: "change" }>,
+) {
+  return state.decode(
+    request.batches,
+    request.planId === undefined
+      ? state.binding
+      : { ...state.binding, planId: request.planId },
+    state.cursor,
+    request.fence,
+  );
+}
+
+type DecodedChanges = Awaited<ReturnType<typeof decodeChanges>>;
+
+async function handle(
+  request: LiveRequest,
+  early?: DecodedChanges,
+): Promise<WorkerResponse> {
   if (request.type === "open") {
     if (workspace) throw new Error("worker workspace is already open");
     mark("open:received");
-    // Loaded only for a live mount, because the decoder pulls in the protobuf
-    // runtime. It loads while the artifact is verified, not after.
-    const changeModule = request.changeStream
-      ? awaitedLater(import("./columnar-change.js"))
-      : undefined;
+    const changes = receiving?.changes;
     const opened = await received();
     workspace = opened;
     const installed = new Set(
@@ -476,20 +509,9 @@ async function handle(request: LiveRequest): Promise<WorkerResponse> {
         request.enumLabels,
       );
     mark("open:engine");
-    if (request.changeStream) {
-      // The cursor is not empty: `receiveDirectColumnarArtifact` refused an
-      // identity without one before the first chunk arrived.
-      const module = await (changeModule ?? import("./columnar-change.js"));
+    if (changes) {
+      changeState = await changes;
       mark("open:change-module");
-      changeState = {
-        binding: module.compileColumnarChangeBinding(
-          request.trusted.schema,
-          request.changeStream,
-        ),
-        decode: module.decodeColumnarChangeBatches,
-        decodeMutation: module.decodeOptimisticMutation,
-        cursor: encoder.encode(request.trusted.identity.cursor),
-      };
     }
     const tableRows = Object.fromEntries(
       tables.map((table) => [table.name, opened.table(table.name).rows]),
@@ -516,14 +538,7 @@ async function handle(request: LiveRequest): Promise<WorkerResponse> {
     // Every batch of the group decodes and validates before the first plane
     // is touched, so a rejected group leaves the mount where it was and an
     // accepted one is one publication.
-    const decoded = await changeState.decode(
-      request.batches,
-      request.planId === undefined
-        ? changeState.binding
-        : { ...changeState.binding, planId: request.planId },
-      changeState.cursor,
-      request.fence,
-    );
+    const decoded = early ?? (await decodeChanges(changeState, request));
     await holdForFrame(decoded.batch);
     const applied = overlay.applyCanonical(decoded.batch);
     changeState.cursor = decoded.throughCursorInclusive;
@@ -717,6 +732,16 @@ function slice(id: number, query: RunningQuery): void {
   query.spent += performance.now() - started;
 }
 
+/** Runs `task` once every request queued before it has ended. */
+function inTurn<T>(task: () => Promise<T>): Promise<T> {
+  const turn = queue.then(task);
+  queue = turn.then(
+    () => undefined,
+    () => undefined,
+  );
+  return turn;
+}
+
 scope.onmessage = (event) => {
   const request = event.data;
   if (request.type === "cancel") {
@@ -745,11 +770,32 @@ scope.onmessage = (event) => {
     });
     return;
   }
-  queue = queue.then(async () => {
-    try {
-      scope.postMessage(await handle(request));
-    } catch (error) {
-      scope.postMessage(failure(request.id, error));
+  // Only the first group starts at the trusted snapshot cursor. It decodes
+  // beside chunk reception and applies behind the open, unless its decode
+  // refuses it: a refusal, such as a revocation, is answered at once.
+  let answer: Promise<WorkerResponse> | undefined;
+  if (
+    request.type === "change" &&
+    receiving?.changes &&
+    receiving.canDecodeFirst
+  ) {
+    receiving.canDecodeFirst = false;
+    if (request.fence) {
+      const early = receiving.changes.then(async (state) => {
+        mark("catch-up:decode");
+        const decoded = await decodeChanges(state, request);
+        mark("catch-up:decoded");
+        return decoded;
+      });
+      const applied = awaitedLater(
+        inTurn(async () => handle(request, await early)),
+      );
+      answer = early.then(() => applied);
     }
-  });
+  }
+  answer ??= inTurn(() => handle(request));
+  answer.then(
+    (response) => scope.postMessage(response),
+    (error: unknown) => scope.postMessage(failure(request.id, error)),
+  );
 };

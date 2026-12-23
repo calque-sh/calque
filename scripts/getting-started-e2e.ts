@@ -5,7 +5,7 @@
  * PostgreSQL 18, then drives the page it ends on in headless Chromium.
  *
  * The reader's database is a stock `postgres:18` container on
- * 127.0.0.1:5432 with an existing `tasks` table that an application role owns.
+ * 127.0.0.1:5432 with the guide's `tasks.sql` run as the application role.
  * The reader's app is a directory the walk fills from the document's own
  * `title="..."` blocks (`index.html`, `vite.config.ts`, `main.ts`), with the
  * workspace's installed packages standing in for `npm install`, which the
@@ -18,8 +18,8 @@
  * background, and the INSERT, which it runs once the page shows the seeded
  * row. The document leaves restarting PostgreSQL to the reader after its
  * `ALTER SYSTEM SET wal_level` block, so the walk restarts the container
- * there. The page has to paint the seeded row and the INSERT without a reload
- * or a failed request.
+ * there. After the seeded row and the INSERT paint, the walk checks that a
+ * large table fits in the live window and that deleting its rows clears it.
  *
  * Usage: `pnpm getting-started:e2e [--doc <path>] [--dev-port <port>]
  * [--postgres-port <port>]`. `--dev-port` adds `--port` to the `calque dev`
@@ -85,15 +85,6 @@ const appDirectory = join(workDirectory, "app");
 const binDirectory = join(workDirectory, "bin");
 const container = `calque-getting-started-${runId}`;
 
-/** The reader's existing database: a table an application role owns. */
-const SEED = `
-CREATE ROLE app_owner LOGIN PASSWORD 'app_owner';
-GRANT CREATE, USAGE ON SCHEMA public TO app_owner;
-SET ROLE app_owner;
-CREATE TABLE tasks (id bigint PRIMARY KEY, title text NOT NULL, done boolean NOT NULL DEFAULT false);
-INSERT INTO tasks VALUES (1, 'Open the page', false);
-`;
-
 interface RunOutcome {
   readonly result: "PASS";
   readonly doc: string;
@@ -155,7 +146,7 @@ async function until(
   throw new Error(`${what} did not happen within ${String(timeoutMs)} ms`);
 }
 
-async function startPostgres(port: number): Promise<void> {
+async function startPostgres(port: number, tasksSql: string): Promise<void> {
   docker(
     "run",
     "--detach",
@@ -187,7 +178,12 @@ async function startPostgres(port: number): Promise<void> {
     "replica",
     "a stock server starts below logical, so the guide's fix is exercised",
   );
-  psqlInContainer(SEED);
+  psqlInContainer(`
+    CREATE ROLE app_owner LOGIN PASSWORD 'app_owner';
+    GRANT CREATE, USAGE ON SCHEMA public TO app_owner;
+    SET ROLE app_owner;
+    ${tasksSql}
+  `);
 }
 
 /** What a reader does between two blocks: restart PostgreSQL by hand. */
@@ -311,6 +307,8 @@ async function main(
     skipSections: SKIPPED_SECTIONS,
   });
   const files = docFiles(markdown, STOP);
+  const tasksSql = files.get("tasks.sql");
+  assert.ok(tasksSql, 'the document has no block titled "tasks.sql"');
   process.stdout.write(
     `${doc}: ${String(blocks.length)} sh blocks before "${STOP}"\n`,
   );
@@ -373,7 +371,7 @@ async function main(
     join(binDirectory, "calque"),
   );
   writeApp(files);
-  await startPostgres(postgresPort);
+  await startPostgres(postgresPort, tasksSql);
 
   const environment = {
     ...readerEnvironment(["ADMIN_URL"]),
@@ -462,6 +460,17 @@ async function main(
     "open: Open the page",
     "open: Watch it arrive",
   ]);
+  const status = opened.locator("#status");
+  psqlInContainer(
+    "INSERT INTO tasks (id, title) SELECT id, 'Task ' || id FROM generate_series(3, 1001) AS id",
+  );
+  await status.filter({ hasText: /^Showing 100 of 1001$/u }).waitFor();
+  assert.equal(await opened.locator("#tasks li").count(), 100);
+  steps.push("the first 100 rows of 1001 paint");
+  psqlInContainer("DELETE FROM tasks");
+  await status.filter({ hasText: /^No tasks$/u }).waitFor();
+  assert.equal(await opened.locator("#tasks li").count(), 0);
+  steps.push("an empty collection clears the list");
   assert.deepEqual(pageErrors, [], "the page threw");
   assert.deepEqual(requests.failedRequests, [], "the page had failed requests");
   assert.equal(

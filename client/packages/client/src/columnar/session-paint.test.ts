@@ -4,6 +4,7 @@ import type { SyncPublication } from "../client.js";
 import {
   controllableLongPoll,
   makeClient,
+  NO_AUTOMATIC_RESENDS,
   plan,
   settled,
   until,
@@ -102,6 +103,42 @@ describe("a write's confirmation and the paint that shows it", () => {
     await page.paint();
     expect(state()).toBe("canonical");
     expect(published).toHaveLength(1);
+    await client.close();
+  });
+
+  it("keeps a held echo when the write's response is lost before paint", async () => {
+    const page = stubPage();
+    const poll = controllableLongPoll();
+    const response = Promise.withResolvers<Response>();
+    const { client, worker } = makeClient(
+      plan(),
+      poll.fetcher,
+      () => response.promise,
+      undefined,
+      NO_AUTOMATIC_RESENDS,
+    );
+    expect(await settled(client)).toEqual({ state: "ready" });
+    const resource = client.db.events.query().subscribe();
+    resource.subscribe(() => undefined);
+    await resource.promise;
+    const write = client.db.events.update({ id: 1n }, { level: "warn" });
+    await until(
+      () =>
+        page.frames === 1 &&
+        poll.open === 1 &&
+        poll.requests.at(-1)?.pendingMutationIds.length === 1,
+      "the unpainted write's poll",
+    );
+    const sent = poll.requests.length;
+    poll.answer();
+    await until(() => poll.requests.length > sent, "the held echo");
+    expect(worker.pendingIds).toEqual([]);
+    response.reject(new TypeError("fetch failed"));
+    const result = await write;
+    expect(result.state).toBe("already_canonical");
+    expect(client.mutationStatus(result.mutationId)?.state).toBe("submitting");
+    await page.paint();
+    expect(client.mutationStatus(result.mutationId)?.state).toBe("canonical");
     await client.close();
   });
 

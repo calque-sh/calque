@@ -126,7 +126,7 @@ describe("text predicates", () => {
       }
     }
     expect(Math.min(outcomes.true, outcomes.false)).toBeGreaterThan(20_000);
-  });
+  }, 60_000);
 
   it("takes time in proportion to the value whatever it is matched with", () => {
     const value = "a".repeat(1 << 20);
@@ -138,11 +138,13 @@ describe("text predicates", () => {
       ["ilike", `%${"a%".repeat(64)}b`],
     ] as const) {
       const test = compileTextTest(operator, text, true);
-      const started = performance.now();
+      // Processor time, so a loaded host does not count against the matcher.
+      const started = process.cpuUsage();
       expect(test(bytes, 0, bytes.length)).toBe(false);
-      expect(performance.now() - started).toBeLessThan(500);
+      const { user, system } = process.cpuUsage(started);
+      expect((user + system) / 1_000).toBeLessThan(500);
     }
-  });
+  }, 60_000);
 
   it("matches nothing with a text PostgreSQL cannot hold", () => {
     expect(matches("contains", "a�", "\ud800")).toBe(false);

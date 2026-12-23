@@ -11,21 +11,19 @@ interface ProcessRssRow {
   readonly pid: number;
   readonly parentPid: number;
   readonly rssBytes: number;
-  readonly command: string;
 }
 
-/** `ps -axo pid=,ppid=,rss=,command=` output; an unreadable line is skipped. */
+/** `ps -axo pid=,ppid=,rss=` output; an unreadable line is skipped. */
 export function parseRssTable(stdout: string): ProcessRssRow[] {
   const rows: ProcessRssRow[] = [];
   for (const line of stdout.split("\n")) {
-    const match = /^\s*([0-9]+)\s+([0-9]+)\s+([0-9]+)\s+(.*)$/u.exec(line);
+    const match = /^\s*([0-9]+)\s+([0-9]+)\s+([0-9]+)\s*$/u.exec(line);
     if (!match) continue;
-    const [, pid = "", parentPid = "", rssKiB = "", command = ""] = match;
+    const [, pid = "", parentPid = "", rssKiB = ""] = match;
     const row = {
       pid: Number(pid),
       parentPid: Number(parentPid),
       rssBytes: Number(rssKiB) * 1024,
-      command,
     };
     if (
       Number.isSafeInteger(row.pid) &&
@@ -44,11 +42,9 @@ export async function readProcessTable({
 }): Promise<ProcessRssRow[]> {
   let stdout: string;
   try {
-    ({ stdout } = await execFileAsync(
-      "ps",
-      ["-axo", "pid=,ppid=,rss=,command="],
-      { timeout: timeoutMilliseconds },
-    ));
+    ({ stdout } = await execFileAsync("ps", ["-axo", "pid=,ppid=,rss="], {
+      timeout: timeoutMilliseconds,
+    }));
   } catch (error) {
     if ((error as { killed?: unknown } | null)?.killed === true)
       throw new Error("the process-table read timed out", { cause: error });

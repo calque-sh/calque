@@ -1169,6 +1169,9 @@ impl<'a, R: ChangeRecords + ?Sized> ChangeBatchBuilder<'a, R> {
         // A first transaction the fold cannot take is sent alone as
         // committed, so the batch after it folds again.
         let alone = Folded::Committed { transactions: 1 };
+        let committed = Folded::Committed {
+            transactions: request.max_transactions,
+        };
         let Begun {
             mut scan,
             from,
@@ -1180,6 +1183,7 @@ impl<'a, R: ChangeRecords + ?Sized> ChangeBatchBuilder<'a, R> {
         } = begun;
         let acknowledgeable = &self.authorization.acknowledgeable_mutation_ids;
         let mut fold = Fold::default();
+        let mut folded_bytes_bound = 0;
         let mut last = None::<TransactionFragment>;
         let mut acknowledged = Vec::<String>::new();
         let mut acknowledged_bytes = 0_usize;
@@ -1222,14 +1226,14 @@ impl<'a, R: ChangeRecords + ?Sized> ChangeBatchBuilder<'a, R> {
                     let operation_count = fold
                         .operation_count()
                         .saturating_add(operations.len() as u64);
-                    let bound = folded_frames_bound(
+                    folded_bytes_bound = folded_frames_bound(
                         &header,
                         fold.operation_bytes().saturating_add(added),
                         operation_count,
                         fold.largest_operation().saturating_add(added),
                     )?;
                     if operation_count > MAX_BATCH_OPERATIONS
-                        || bound > request.max_batch_bytes.saturating_sub(reserved)
+                        || reserved.saturating_add(folded_bytes_bound) > request.max_batch_bytes
                     {
                         if scan.scanned == from {
                             return Ok(alone);
@@ -1239,12 +1243,10 @@ impl<'a, R: ChangeRecords + ?Sized> ChangeBatchBuilder<'a, R> {
                     // The batch is sent as committed, as far as it goes, so
                     // the receiver refuses it where it would have.
                     if fold.apply(operations).is_err() {
-                        return Ok(Folded::Committed {
-                            transactions: request.max_transactions,
-                        });
+                        return Ok(committed);
                     }
                     last = Some(header);
-                } else if reserved > request.max_batch_bytes {
+                } else if reserved.saturating_add(folded_bytes_bound) > request.max_batch_bytes {
                     if scan.scanned == from {
                         return Ok(alone);
                     }
@@ -1260,7 +1262,12 @@ impl<'a, R: ChangeRecords + ?Sized> ChangeBatchBuilder<'a, R> {
         // and a fold that sends nothing is no transaction.
         let relevant_transactions = match last.filter(|_| relevant_operations > 0) {
             Some(header) => {
-                let transaction = transaction_frames(header, fold.into_operations())?;
+                // A frame boundary must fall between operations. Patches of
+                // different columns may only fit as separate operations.
+                let transaction = match transaction_frames(header, fold.into_operations()) {
+                    Err(ChangeBatchError::OperationFrameTooLarge) => return Ok(committed),
+                    result => result?,
+                };
                 for frame in &transaction {
                     frames.push_shared(frame);
                 }

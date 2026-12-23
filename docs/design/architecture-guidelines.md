@@ -42,8 +42,12 @@ The rest of this document is the target. These parts of it are not built:
   one grant cannot see fewer columns than another.
 - Collection eviction: a plan over the memory budget fails with
   `CAPACITY_EXCEEDED`, and nothing is evicted (`#mount` in `session.ts`).
-- The active/standby swap: a rebuild closes the old engine before the new one
-  opens, so INV-VIS-008 is not met (`#restart` in `session.ts`).
+- Overlap with pending optimistic writes. Automatic rebuilds prepare the
+  subscribed queries privately. During a retention gap the old snapshot
+  remains readable only after the new plan confirms the same source, schema
+  and scope, while the old grant is valid and both plans fit the budget.
+  Otherwise reads wait. A failed replacement leaves the previous snapshots
+  on screen but stops serving queries (`#restart` and `#load` in `session.ts`).
 - HTTP Range, artifact caching and a long-lived change stream: the artifact
   route answers `200` with `private, no-store` (`serve_artifact` in
   `server/crates/calque-engine/src/artifacts.rs`), and the change stream holds
@@ -67,11 +71,6 @@ The rest of this document is the target. These parts of it are not built:
   rule keeps old application or schema versions on CDC, and there is no
   two-version overlap of `calque`, because two versions would be two writers
   ([operations](operations.md#what-the-self-hosted-composition-does-not-do)).
-- The rebuild for an unaffordable catch-up (INV-CDC-004). A catch-up is
-  bounded instead: the artifact is cut again as the tail grows, and a first
-  visit's catch-up carries each changed row once per batch. Past 16,384
-  batches it fails with `CHANGE_STREAM_INVALID` rather than rebuild from a
-  newer cut.
 
 ## Product and data model
 
@@ -115,6 +114,13 @@ Arbitrary server-side live SQL collections, runtime-created remote scopes, remot
 - **INV-CDC-003 — Ordered convergence:** backpressure, batching, and UI frame coalescing preserve canonical transaction order and eventually converge to PostgreSQL.
 - **INV-CDC-004 — Explicit rebuilds:** retention gaps, epoch changes, schema incompatibility, authorization changes, integrity failures, or unaffordable catch-up cross explicit rebuild boundaries. They never silently skip history.
 - **INV-CDC-005 — One writer:** the alpha runtime has one fenced active owner per source. Restart recovery must not lose or duplicate visible transactions.
+
+The client applies at most 16,384 batches to reach a plan's activation
+cursor. If that is too few, it discards the private mount and asks for the
+newest cut without naming a stored copy. This uses the same single replan
+allowed for an expired artifact download. If the budget is spent, the cut
+has not changed or the new catch-up is too long, the client reports
+`CAPACITY_EXCEEDED` without publishing any rows from the failed load.
 
 ### Artifacts and capacity
 

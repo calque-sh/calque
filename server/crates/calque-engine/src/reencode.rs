@@ -845,6 +845,7 @@ pub(crate) async fn reencode_published(
         .iter()
         .map(|manifest| manifest.manifest().artifact_id.clone())
         .collect();
+    on_stage(ReencodeStage::Retiring);
     retire_replaced(request.catalog_path, &replaced, request.cancellation).await?;
     Ok(staged.outcome)
 }
@@ -1565,16 +1566,20 @@ pub(crate) mod tests {
         let fence = RwLock::new(());
         let cancellation = CancellationToken::new();
         let replaced = fixture.published.manifest().artifact_id.clone();
-        let now = now_ms().unwrap();
-        fixture
-            .catalog()
-            .pin_published_for_plan(
-                &PlanId::new("plan-before-the-swap").unwrap(),
-                std::slice::from_ref(&replaced),
-                now + 1_500,
-                now,
-            )
-            .unwrap();
+        let pin_for = |lasts_ms: i64| {
+            let now = now_ms().unwrap();
+            fixture
+                .catalog()
+                .pin_published_for_plan(
+                    &PlanId::new("plan-before-the-swap").unwrap(),
+                    std::slice::from_ref(&replaced),
+                    now + lasts_ms,
+                    now,
+                )
+                .unwrap();
+            now + lasts_ms
+        };
+        let mut pin_expires = pin_for(600_000);
         let level_12 = representation(&fixture.published, RepresentationEncoding::Zstd)
             .unwrap()
             .clone();
@@ -1582,7 +1587,12 @@ pub(crate) mod tests {
         let reencode = reencode_published(
             fixture.request(&catalog_path, &fence, &cancellation),
             || true,
-            |_| {},
+            |stage| {
+                // Counted from here, so a slow encode cannot outlast the pin.
+                if stage == ReencodeStage::Retiring {
+                    pin_expires = pin_for(1_500);
+                }
+            },
         );
         let pinned = async {
             let catalog = fixture.catalog();
@@ -1591,11 +1601,6 @@ pub(crate) mod tests {
             {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            assert_eq!(
-                catalog.state(&replaced).unwrap(),
-                Some(artifact_catalog::ArtifactState::Published),
-                "retired while a plan pins it"
-            );
             let bytes = object_bytes(&fixture.store, &level_12.object_id).await;
             assert_eq!(
                 format!("{:x}", Sha256::digest(&bytes)),
@@ -1612,7 +1617,10 @@ pub(crate) mod tests {
                 artifact: fixture.reencoded_id()
             }
         );
-        assert!(now_ms().unwrap() >= now + 1_500);
+        assert!(
+            now_ms().unwrap() >= pin_expires,
+            "retired while a plan pins it"
+        );
         assert_eq!(
             fixture.catalog().state(&replaced).unwrap(),
             Some(artifact_catalog::ArtifactState::Retired)

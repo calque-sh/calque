@@ -21,7 +21,7 @@ import {
 import { assertObserver, ObserverRegistry, once } from "../observer.js";
 import type { LiveQueryResource, LiveQuerySnapshot } from "../resource.js";
 import { queryError } from "./session-errors.js";
-import type { ColumnarSession } from "./session.js";
+import type { QueryFrames } from "./query-frames.js";
 
 export const LOADING: LiveQuerySnapshot<never> = Object.freeze({
   status: "loading",
@@ -49,7 +49,7 @@ export type SubscriptionResult = readonly QueryRow[] | QueryWindowRows;
 export class QuerySubscription<
   Result extends SubscriptionResult = SubscriptionResult,
 > implements LiveQueryResource<Result> {
-  readonly #session: ColumnarSession;
+  readonly #session: QueryFrames;
   readonly key: string;
   readonly specification: QuerySpecification;
   /** `canonicalQuerySpecification(specification)`, which reuse compares. */
@@ -60,11 +60,6 @@ export class QuerySubscription<
   readonly readers: CellReaders;
   readonly #listeners = new ObserverRegistry<true>();
   #snapshot: LiveQuerySnapshot<Result> = LOADING;
-  /**
-   * What `getSnapshot` answers: `#snapshot`, or `loading` while a kept
-   * resource's rows are not those of the state the page shows.
-   */
-  #visible: LiveQuerySnapshot<Result> = LOADING;
   /** The generations `#snapshot` holds at; `undefined` before the first. */
   #seen: Readonly<Record<string, number>> | undefined;
   #ran = false;
@@ -77,7 +72,7 @@ export class QuerySubscription<
   #keeps = 0;
 
   constructor(
-    session: ColumnarSession,
+    session: QueryFrames,
     key: string,
     specification: QuerySpecification,
     canonical: string,
@@ -97,7 +92,8 @@ export class QuerySubscription<
     this.touch();
   }
 
-  readonly getSnapshot = (): LiveQuerySnapshot<Result> => this.#visible;
+  readonly getSnapshot = (): LiveQuerySnapshot<Result> =>
+    this.hidden ? LOADING : this.#snapshot;
 
   readonly getServerSnapshot = (): LiveQuerySnapshot<Result> => LOADING;
 
@@ -105,13 +101,18 @@ export class QuerySubscription<
     assertObserver(listener);
     if (this.#listeners.has(listener))
       throw new TypeError("listener is already subscribed to this resource");
+    // Keep stale rows hidden between the first listener and its frame.
+    if (this.hidden) {
+      this.#snapshot = LOADING;
+      this.forget();
+    }
     this.#listeners.set(listener, true);
     this.stopIdle();
     // The first listener since the last one left: publications skipped this
     // resource meanwhile, or its kept rows lag the page.
     if (
       this.#listeners.size === 1 &&
-      (this.#session.retain(this) || !this.#ran || this.hidden)
+      (this.#session.retain(this) || !this.#ran || this.#snapshot === LOADING)
     )
       void this.run();
     return once(() => {
@@ -135,7 +136,7 @@ export class QuerySubscription<
   };
 
   get promise(): Promise<void> {
-    // Kept rows hidden from the page are read for whoever awaits them.
+    // Idle rows hidden from the page are read for whoever awaits them.
     if (!this.#ran || this.hidden) void this.run();
     if (!this.#read) return Promise.resolve();
     this.#awaited = true;
@@ -151,9 +152,13 @@ export class QuerySubscription<
     return this.#keeps > 0 && this.#listeners.size === 0;
   }
 
-  /** Whether `getSnapshot` answers `loading` over rows it holds. */
+  /** Idle resources can skip a publication or read ahead of the page. */
   get hidden(): boolean {
-    return this.#visible !== this.#snapshot;
+    return (
+      this.#listeners.size === 0 &&
+      this.#snapshot.status === "ready" &&
+      !this.#session.shows(this)
+    );
   }
 
   /**
@@ -227,59 +232,37 @@ export class QuerySubscription<
         };
   }
 
-  /**
-   * Takes a frame's answer: the state its rows now hold at, and new rows or
-   * a failure, or `null` when the rows already published still hold. Returns
-   * whether `getSnapshot` changed; nobody is notified until `notify`.
-   */
-  adopt(
-    generations: Readonly<Record<string, number>>,
+  /** Materialize privately. A reader can throw before any snapshot changes. */
+  prepare(
     outcome: FrameCompletion["results"][number],
-  ): boolean {
-    this.#seen = generations;
-    const visible = this.#visible;
-    if (outcome === null) {
-      this.#visible = this.#snapshot;
-      return this.#visible !== visible;
-    }
+  ): LiveQuerySnapshot<Result> | undefined {
+    if (outcome === null) return undefined;
     if (!outcome.ok)
-      this.#snapshot = Object.freeze({
+      return Object.freeze({
         status: "error",
         error: queryError(outcome.error),
       });
-    else
-      this.#snapshot = Object.freeze({
-        status: "ready",
-        result: (this.window === undefined
-          ? materializeRows(outcome.result, this.readers)
-          : materializeWindow(
-              outcome.result as QueryWindowResult,
-              this.readers,
-            )) as Result,
-      });
-    this.#visible = this.#snapshot;
-    return true;
+    return Object.freeze({
+      status: "ready",
+      result: (this.window === undefined
+        ? materializeRows(outcome.result, this.readers)
+        : materializeWindow(
+            outcome.result as QueryWindowResult,
+            this.readers,
+          )) as Result,
+    });
   }
 
-  /** Takes a kept read's answer, shown once the page is at its state. */
-  adoptKept(
+  /** No listener runs until every member of the frame has adopted its rows. */
+  adopt(
     generations: Readonly<Record<string, number>>,
-    outcome: FrameCompletion["results"][number],
-    shown: Readonly<Record<string, number>> | undefined,
-  ): void {
+    snapshot: LiveQuerySnapshot<Result> | undefined,
+  ): boolean {
+    this.#seen = generations;
     this.#ran = true;
-    this.adopt(generations, outcome);
-    this.show(shown);
-  }
-
-  /**
-   * Shows the rows only where they are those of `shown`, a state every read
-   * the page listens to holds at, so a component that subscribes this kept
-   * resource never paints it beside the rest of the page at another state.
-   */
-  show(shown: Readonly<Record<string, number>> | undefined): void {
-    this.#visible =
-      shown !== undefined && this.holdsAt(shown) ? this.#snapshot : LOADING;
+    if (!snapshot) return false;
+    this.#snapshot = snapshot;
+    return true;
   }
 
   /** Whether these rows are those of the state at `generations`. */
@@ -309,7 +292,8 @@ export class QuerySubscription<
 
   /** Publishes a failure no frame could read past. */
   fail(error: SyncError): void {
-    this.publish(Object.freeze({ status: "error", error }));
+    this.replace(Object.freeze({ status: "error", error }));
+    this.notify();
     this.#end((read) => read.reject(error));
   }
 
@@ -328,10 +312,8 @@ export class QuerySubscription<
     this.#listeners.notify();
   }
 
-  publish(snapshot: LiveQuerySnapshot<Result>): void {
+  replace(snapshot: LiveQuerySnapshot<Result>): void {
     this.#snapshot = snapshot;
-    this.#visible = snapshot;
-    this.#listeners.notify();
   }
 
   #end(settle: (read: PromiseWithResolvers<void>) => void): void {

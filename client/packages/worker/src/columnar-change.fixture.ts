@@ -1,4 +1,7 @@
+import { readFileSync } from "node:fs";
+
 import { create } from "@bufbuild/protobuf";
+import { WORKSPACE_CONTRACT } from "../../core/src/artifact.fixture.js";
 import {
   BatchFramesDigest,
   change,
@@ -9,6 +12,64 @@ import {
 import type { ColumnarChangeContract } from "./columnar-change.js";
 
 const text = new TextEncoder();
+
+const hex = (value: string): Uint8Array =>
+  Uint8Array.from(value.match(/.{2}/gu) ?? [], (pair) =>
+    Number.parseInt(pair, 16),
+  );
+
+/**
+ * The Rust-origin vector of a fenced batch that carries a revocation barrier,
+ * and a contract that verifies it. The vector's only operation is a truncate
+ * of `public.tasks`, so the collection behind that table only has to exist
+ * and be fully bound; `users` stands in for it.
+ */
+export const REVOCATION_BARRIER = {
+  contract: {
+    planId: "plan-1",
+    generation: {
+      sourceEpoch: "epoch-1",
+      publicationGeneration: 2n,
+      schemaGeneration: 3n,
+      authorizationGeneration: 4n,
+      authorizationScopeHash: new Uint8Array(32).fill(5),
+    },
+    tables: WORKSPACE_CONTRACT.tables
+      .filter(({ name }) => name === "users")
+      .map(({ name, columns }) => ({
+        tableId: "public.tasks",
+        collection: name,
+        columns: columns.map((column, ordinal) => ({
+          columnId: ordinal + 1,
+          name: column.name,
+        })),
+        primaryKey: [columns.findIndex((column) => column.name === "id") + 1],
+      })),
+    // The public half of the fixed pair the fixture generators sign with.
+    revocationBarrierKey: {
+      keyId: "revocation-key-1",
+      publicKey: hex(
+        "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+      ),
+    },
+  } satisfies ColumnarChangeContract,
+  fence: {
+    cursor: text.encode("cursor-h"),
+    tableStarts: [
+      { tableId: "public.tasks", snapshotCursor: text.encode("cursor-p") },
+    ],
+  },
+  batch: () =>
+    hex(
+      readFileSync(
+        new URL(
+          "../../../../spec/fixtures/protocol-v1/rust/revocation-barrier.frame.hex",
+          import.meta.url,
+        ),
+        "utf8",
+      ).trim(),
+    ),
+};
 
 /**
  * One framed change response for `contract`: a single transaction from
@@ -21,6 +82,7 @@ export async function changeBatch(
   through: string,
   operations: readonly change.Operation[],
   mutationIds: readonly string[],
+  fenced = false,
 ): Promise<Uint8Array> {
   const cursor = (token: string) =>
     create(change.CursorSchema, { token: text.encode(token) });
@@ -39,10 +101,14 @@ export async function changeBatch(
             contract.generation,
           ),
           fromCursorExclusive: cursor(from),
+          ...(fenced ? { requestedFence: cursor(through) } : {}),
           tableIds,
           serverTimeUnixMicros: 1n,
           planId: contract.planId,
-          tableStarts: tableIds.map((tableId) => ({ tableId })),
+          tableStarts: tableIds.map((tableId) => ({
+            tableId,
+            ...(fenced ? { shardSnapshotCursor: cursor(from) } : {}),
+          })),
           streamId: text.encode(`stream-${contract.planId}`),
         }),
       },
@@ -80,6 +146,7 @@ export async function changeBatch(
       case: "batchEnd",
       value: create(change.BatchEndSchema, {
         throughCursorInclusive: cursor(through),
+        reachedRequestedFence: fenced,
         currentlyUpToDate: true,
         relevantTransactionCount: operations.length > 0 ? 1n : 0n,
         relevantOperationCount: BigInt(operations.length),

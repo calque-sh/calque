@@ -10,7 +10,6 @@
  * `body_sha256`, decoded by `decodeColumnarChangeBatch` through the same
  * `ChangeStreamState` the client drives.
  */
-import { readFileSync } from "node:fs";
 
 import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
 import {
@@ -47,6 +46,7 @@ import {
   type ColumnarLiveRequestOptions,
   type ColumnarLiveSessionOptions,
 } from "./columnar-live.js";
+import { REVOCATION_BARRIER } from "./columnar-change.fixture.js";
 import type {
   ApplyChangeOptions,
   ColumnarChangeFence,
@@ -1383,6 +1383,40 @@ describe("a live request reads its batches from one open response", () => {
     await session.stopped();
   });
 
+  test.each([
+    new RuntimeError("RESNAPSHOT_REQUIRED", "rebuild"),
+    new TypeError("apply failed"),
+    new DOMException("apply failed", "AbortError"),
+  ])(
+    "a nudge cannot hide %s from an apply already in progress",
+    async (refusal) => {
+      const [first] = await tail();
+      const applying = Promise.withResolvers<never>();
+      const applyChangeBatches = vi.fn(() => applying.promise);
+      const failures: unknown[] = [];
+      const fetch = vi.fn<typeof globalThis.fetch>(
+        changeEndpoint(new Map([["cursor-0", first]])),
+      );
+      const session = liveSession({ applyChangeBatches }, fetch, {
+        onFailed: (error) => failures.push(error),
+      });
+      session.start();
+      try {
+        await vi.waitFor(() =>
+          expect(applyChangeBatches).toHaveBeenCalledOnce(),
+        );
+        session.nudge();
+        applying.reject(refusal);
+        await vi.waitFor(() => expect(failures).toHaveLength(1));
+        expect(failures).toEqual([refusal]);
+        expect(fetch).toHaveBeenCalledOnce();
+        expect(session.status.publishedBatches).toBe(0);
+      } finally {
+        await session.stopped();
+      }
+    },
+  );
+
   test("the reader stops while it holds more unapplied batches than the bound", async () => {
     const source = seedState();
     const base = await encodeAt(source, "cursor-0");
@@ -1822,6 +1856,29 @@ describe("the live session catches up to the activation fence before going live"
     );
   });
 
+  test.each([
+    ["cursor-0", "cursor-2"],
+    ["cursor-2", "cursor-3"],
+  ])(
+    "a grouped catch-up refuses a batch after a stalled or completed fence (%s)",
+    async (middle, end) => {
+      const { engine } = await applyTail([]);
+      const mount = liveMount(engine, "cursor-0");
+      const options = {
+        requestedFence: "cursor-2",
+        tableStartCursor: "cursor-0",
+      };
+      const batches = [
+        await encodeBatch("cursor-0", middle, [], options),
+        await encodeBatch(middle, end, [], options),
+      ];
+      await expect(
+        mount.applyChangeBatches(batches, { fence: fenceAt("cursor-2") }),
+      ).rejects.toMatchObject({ code: "CHANGE_STREAM_INVALID" });
+      expect(mount.applied).toEqual([]);
+    },
+  );
+
   test("a fenced response that makes no cursor progress stops the session", async () => {
     const source = seedState();
     const base = await encodeAt(source, "cursor-0");
@@ -1998,7 +2055,7 @@ describe("the live session catches up to the activation fence before going live"
         () => events.push(`live:${applied}`),
         () => undefined,
       );
-      return { session, events };
+      return { session, events, applied: () => applied };
     }
 
     test("a catch-up that lands on the fence with its 16,384th batch goes live", async () => {
@@ -2014,12 +2071,26 @@ describe("the live session catches up to the activation fence before going live"
       session.start();
       await vi.waitFor(() =>
         expect(events).toEqual([
-          `failed:CHANGE_STREAM_INVALID:the fenced catch-up did not reach the activation cursor within ${BOUND} batches`,
+          `failed:CAPACITY_EXCEEDED:the fenced catch-up did not reach the activation cursor within ${BOUND} batches`,
         ]),
       );
       await session.stopped();
       expect(session.status.phase).toBe("catch-up");
       expect(session.status.publishedBatches).toBeLessThan(BOUND);
+    });
+
+    test("a single group cannot jump past the bound and go live", async () => {
+      const { session, applied } = counted(BOUND + 1, `cursor-${BOUND + 1}`);
+      session.start();
+      try {
+        await expect(session.live).rejects.toMatchObject({
+          code: "CAPACITY_EXCEEDED",
+        });
+        expect(applied()).toBe(0);
+        expect(session.status.phase).toBe("catch-up");
+      } finally {
+        await session.stopped();
+      }
     });
   });
 
@@ -2222,6 +2293,33 @@ describe("the change request", () => {
 });
 
 describe("a refused change request names the server's refusal", () => {
+  test("stops reading an oversized refusal without waiting for its end", async () => {
+    const cancel = vi.fn();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(64 * 1024 + 1));
+      },
+      cancel,
+    });
+    const failures: unknown[] = [];
+    const session = liveSession(
+      { applyChangeBatches: vi.fn() },
+      async () => new Response(stream, { status: 400 }),
+      { onFailed: (error) => failures.push(error) },
+    );
+    session.start();
+    try {
+      await vi.waitFor(() => expect(failures).toHaveLength(1));
+      expect(failures[0]).toMatchObject({
+        code: "CHANGE_STREAM_INVALID",
+        message: "change request failed with HTTP 400",
+      });
+      expect(cancel).toHaveBeenCalledOnce();
+    } finally {
+      await session.stopped();
+    }
+  });
+
   test("the stream error code and message reach the failure", async () => {
     const source = seedState();
     const base = await encodeAt(source, "cursor-0");
@@ -2849,60 +2947,11 @@ describe("a CRUD write keeps a stream that registers the page's writes", () => {
  * without that throw.
  */
 describe("a decoded revocation barrier refuses the batch it stands in", () => {
-  const BARRIER_VECTOR = new URL(
-    "../../../../spec/fixtures/protocol-v1/rust/revocation-barrier.frame.hex",
-    import.meta.url,
-  );
-
-  const hex = (value: string): Uint8Array =>
-    Uint8Array.from(value.match(/.{2}/gu) ?? [], (pair) =>
-      Number.parseInt(pair, 16),
-    );
-
-  /** The public half of the fixed pair the fixture generators sign with. */
-  const FIXTURE_BARRIER_KEY = {
-    keyId: "revocation-key-1",
-    publicKey: hex(
-      "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
-    ),
-  } as const;
-
-  const users = schemaOf("users");
-  // The vector's only operation is a truncate of `public.tasks`, so the
-  // collection behind that wire table only has to exist and be fully bound.
-  const FIXTURE_CONTRACT: ColumnarChangeContract = {
-    planId: "plan-1",
-    generation: {
-      sourceEpoch: "epoch-1",
-      publicationGeneration: 2n,
-      schemaGeneration: 3n,
-      authorizationGeneration: 4n,
-      authorizationScopeHash: new Uint8Array(32).fill(5),
-    },
-    tables: [
-      {
-        tableId: "public.tasks",
-        collection: users.name,
-        columns: users.columns.map((column, ordinal) => ({
-          columnId: ordinal + 1,
-          name: column.name,
-        })),
-        primaryKey: [
-          users.columns.findIndex((column) => column.name === "id") + 1,
-        ],
-      },
-    ],
-    revocationBarrierKey: FIXTURE_BARRIER_KEY,
-  };
-
-  const vector = (): Uint8Array =>
-    hex(readFileSync(BARRIER_VECTOR, "utf8").trim());
-  const FENCE = {
-    cursor: text.encode("cursor-h"),
-    tableStarts: [
-      { tableId: "public.tasks", snapshotCursor: text.encode("cursor-p") },
-    ],
-  };
+  const {
+    contract: FIXTURE_CONTRACT,
+    fence: FENCE,
+    batch: vector,
+  } = REVOCATION_BARRIER;
 
   test("the whole batch is refused as AUTHORIZATION_REVOKED", async () => {
     const binding = compileColumnarChangeBinding(

@@ -42,8 +42,10 @@ export type SyncErrorCode =
    * A memory or size bound was reached: the server refused the bootstrap
    * because the working set does not fit `memoryBudgetBytes`, the plan or the
    * artifact does not fit it, a query does not fit the query memory pool or too
-   * many run at once, too many mutations are pending, or a change response
-   * exceeded the size the client asked for. Recovery `none`.
+   * many run at once, too many mutations are pending, a change response
+   * exceeded the size the client asked for, or the client could not reach
+   * the activation cursor within 16,384 batches even after any available
+   * replan. Recovery `none`.
    */
   | "CAPACITY_EXCEEDED"
   /** `close()` was called; every later call rejects with this. */

@@ -70,6 +70,8 @@ export class FakeWorker extends EventTarget {
   readonly requests: WorkerRequest[] = [];
   readonly held: WorkerRequest[] = [];
   holdQueries = false;
+  /** Delay delivery of a completed frame instead of delaying its computation. */
+  holdCompletedFrames = false;
   /**
    * Holds only this collection's queries, so a test can let one collection's
    * read land while another's is still in the worker; otherwise every
@@ -130,6 +132,7 @@ export class FakeWorker extends EventTarget {
   readonly received: Uint8Array[] = [];
   /** The `open`, answered once every chunk has arrived and the end has. */
   #receiving: WorkerRequest | undefined;
+  #catchUp: WorkerRequest | undefined;
   /** The ports the current `open` takes its chunks from. */
   #hasherPorts: MessagePort[] = [];
   /** The store port the current `open` passes accepted chunks on to. */
@@ -208,6 +211,14 @@ export class FakeWorker extends EventTarget {
         };
       return;
     }
+    if (cloned.type === "change" && this.#receiving) {
+      if (this.#catchUp) throw new Error("a second change before open");
+      this.#catchUp = cloned;
+      // A refused group is answered at once, an accepted one after the open.
+      if ("error" in this.changeOutcome)
+        queueMicrotask(() => this.answer(cloned));
+      return;
+    }
     if (
       (cloned.type === "query" || cloned.type === "frame") &&
       this.#holds(cloned)
@@ -253,7 +264,15 @@ export class FakeWorker extends EventTarget {
       return;
     this.#receiving = undefined;
     this.#closeHasherPorts();
-    queueMicrotask(() => this.answer(open));
+    queueMicrotask(() => {
+      this.answer(open);
+      // The worker replies in separate message tasks, open first.
+      const change = this.#catchUp;
+      if (change && !this.openError && !("error" in this.changeOutcome))
+        setTimeout(() => {
+          if (!this.terminated) this.answer(change);
+        }, 0);
+    });
   }
 
   /** How many chunks the current `open` has taken. */
@@ -418,7 +437,10 @@ export class FakeWorker extends EventTarget {
     } else if (request.type === "frame" && this.frameError) {
       this.respond({ id: request.id, ok: false, error: this.frameError });
     } else if (request.type === "frame") {
-      const generations = this.#generations();
+      const generations =
+        (this.holdCompletedFrames ? this.#heldAt.get(request) : undefined) ??
+        this.#generations();
+      this.#heldAt.delete(request);
       this.respond({
         id: request.id,
         ok: true,
@@ -836,12 +858,12 @@ export function controllableLongPoll() {
     get open() {
       return waiting.length;
     },
-    /** Answers the oldest open poll with an opaque non-empty batch. */
-    answer() {
+    /** Answers the oldest open poll with one or more complete batches. */
+    answer(body = opaqueBatch()) {
       const entry = waiting.shift();
       if (!entry) throw new Error("no poll is waiting");
       entry.resolve(
-        new Response(opaqueBatch(), {
+        new Response(body, {
           status: 200,
           headers: { "content-type": "application/octet-stream" },
         }),
@@ -888,13 +910,12 @@ export function decodeChangeRequest(body: Uint8Array) {
 }
 
 /** The fixture plan whose artifact was cut behind the activation cursor. */
-export function fencedPlan(): Record<string, unknown> {
+export function fencedPlan(cursor = "cursor-a"): Record<string, unknown> {
   const value = plan();
   const artifact = (value.artifacts as Record<string, unknown>[])[0];
   if (!artifact) throw new Error("fixture artifact missing");
-  artifact.snapshotCursor = "cursor-a";
-  (value.changeStream as Record<string, unknown>).fromCursorExclusive =
-    "cursor-a";
+  artifact.snapshotCursor = cursor;
+  (value.changeStream as Record<string, unknown>).fromCursorExclusive = cursor;
   return value;
 }
 
@@ -1129,7 +1150,13 @@ export function serveArtifact(
 ): (inner: typeof fetch) => typeof fetch {
   return (inner) => async (input, init) => {
     if (!String(input).endsWith("/artifact-1")) return inner(input, init);
-    await held;
+    // As a real fetch does, an abort refuses a response still held.
+    const aborted = Promise.withResolvers<never>();
+    const signal = init?.signal;
+    const abort = () => aborted.reject(signal?.reason);
+    if (signal?.aborted) abort();
+    signal?.addEventListener("abort", abort, { once: true });
+    await Promise.race([held, aborted.promise]);
     return new Response(byteStream(body), {
       status: 200,
       headers: {
@@ -1293,6 +1320,7 @@ export function makeRebuildableClient(
   overrides: {
     readonly auth?: () => SyncAuth | Promise<SyncAuth>;
     readonly bootstrap?: (index: number) => Response | undefined;
+    readonly memoryBudgetBytes?: number;
     readonly mutation?: typeof fetch;
     /**
      * Called with each artifact request's index before it is answered; a
@@ -1327,6 +1355,10 @@ export function makeRebuildableClient(
       [2n, epoch.marker],
     ];
     worker.sliceRows = [[3n, epoch.marker]];
+    worker.queryAnswers.set("issues", {
+      columns: ["id", "title"],
+      rows: worker.sliceRows,
+    });
     worker.changeOutcome = epoch.change;
     const post = worker.postMessage.bind(worker);
     worker.postMessage = (
@@ -1386,7 +1418,7 @@ export function makeRebuildableClient(
       endpoint: "https://sync.test/root",
       auth: overrides.auth ?? (() => ({ bearerToken: "token" })),
       schema: createGeneratedClientSchema<Collections>(descriptor),
-      memoryBudgetBytes: 32 * 1024 * 1024,
+      memoryBudgetBytes: overrides.memoryBudgetBytes ?? 32 * 1024 * 1024,
       deviceId: "device-a",
       fetch: fetcher,
       clientHeapReserveBytes: 4 * 1024 * 1024,
@@ -1401,6 +1433,7 @@ export function makeRebuildableClient(
     workers,
     workerFactory,
     poll,
+    fetcher,
     predecessorClosedAtOpen,
     get bootstraps() {
       return bootstraps;

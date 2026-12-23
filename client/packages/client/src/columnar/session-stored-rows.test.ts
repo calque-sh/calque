@@ -5,8 +5,10 @@ import {
   ARTIFACT_BYTES,
   FakeRowStore,
   STORED_ROWS_KEY,
+  fencedPlan,
   makeClient,
   makeRebuildableClient,
+  opaqueBatch,
   patternBytes,
   plan,
   settled,
@@ -68,6 +70,89 @@ describe("the rows a page keeps between visits", () => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
+
+  it.each(["current", "unchanged", "still behind"])(
+    "asks once without the stored hint after 16,384 batches (next cut: %s)",
+    async (next) => {
+      const stored = fencedPlan();
+      const [artifact] = stored.artifacts as Record<string, unknown>[];
+      const old = { ...COPY, decodedSha256: "d".repeat(64) };
+      stored.artifacts = [{ ...artifact, decodedSha256: old.decodedSha256 }];
+      stored.storedRowsKey = STORED_ROWS_KEY;
+      const store = new FakeRowStore();
+      store.stored = {
+        keyId: STORED_ROWS_KEY,
+        artifact: storedArtifactOf(stored),
+        chunks: [new ArrayBuffer(ARTIFACT_BYTES)],
+      };
+      store.hinted = old;
+      const behind = next === "still behind";
+      const harness = makeRebuildableClient(
+        [
+          { cursor: "cursor-a", marker: "old", change: { cursor: "cursor-m" } },
+          {
+            cursor: behind ? "cursor-b" : "cursor-p",
+            marker: "new",
+            change: { cursor: "cursor-n" },
+          },
+        ],
+        undefined,
+        {
+          store,
+          bootstrap: (index) => {
+            if (index === 0 || next === "unchanged")
+              return Response.json(stored);
+            if (behind && index === 1)
+              return Response.json({
+                ...fencedPlan("cursor-b"),
+                storedRowsKey: STORED_ROWS_KEY,
+              });
+            return undefined;
+          },
+        },
+      );
+      const { client, poll, workers, fetcher } = harness;
+      try {
+        const read = client.db.events
+          .query()
+          .run()
+          .catch((error: unknown) => error);
+        await until(() => poll.open === 1, "the fenced catch-up");
+        const batch = opaqueBatch();
+        const body = new Uint8Array(16_384 * batch.length);
+        for (let offset = 0; offset < body.length; offset += batch.length)
+          body.set(batch, offset);
+        poll.answer(body);
+        if (behind) {
+          await until(() => poll.open === 1, "the newer cut's catch-up");
+          poll.answer(body);
+        }
+        const status = await settled(client);
+        expect(hintsSent(fetcher)).toEqual([[old.decodedSha256], []]);
+        expect(artifactRequests(fetcher)).toBe(next === "unchanged" ? 0 : 1);
+        expect(workers[0]?.terminated).toBe(true);
+        expect(store.held).toBe(0);
+        if (next === "current") {
+          expect(status).toEqual({ state: "ready" });
+          expect(await read).toEqual([
+            { id: 1n, level: "new" },
+            { id: 2n, level: "new" },
+          ]);
+        } else {
+          expect(status).toMatchObject({
+            state: "error",
+            error: { code: "CAPACITY_EXCEEDED" },
+          });
+          expect(await read).toMatchObject({ code: "CAPACITY_EXCEEDED" });
+          expect(workers).toHaveLength(behind ? 2 : 1);
+          expect(workers.every((worker) => worker.terminated)).toBe(true);
+          expect(poll.requests).toHaveLength(workers.length);
+        }
+      } finally {
+        await client.close();
+      }
+    },
+  );
 
   it("are kept once the load has activated, from the chunks the engine accepted", async () => {
     const store = new FakeRowStore();

@@ -317,6 +317,22 @@ export function renewablePlan(plan: BootstrapPlan): RenewablePlan {
   });
 }
 
+/** A replacement can keep serving the previous snapshot only in this scope. */
+export function sameSourceAndScope(
+  held: RenewablePlan,
+  plan: BootstrapPlan,
+): boolean {
+  const { source } = plan;
+  return (
+    source.sourceEpoch === held.source.sourceEpoch &&
+    source.publicationGeneration === held.source.publicationGeneration &&
+    source.schemaGeneration === held.source.schemaGeneration &&
+    source.authorizationGeneration === held.source.authorizationGeneration &&
+    source.authorizationPolicyHash === held.source.authorizationPolicyHash &&
+    plan.authorization.scopeHash === held.scopeHash
+  );
+}
+
 /**
  * Checks that `plan` renews `held` from `cursor`: it installs nothing, names
  * the same source, generations, scope and tables, and continues the change
@@ -328,17 +344,9 @@ export function checkRenewal(
   plan: BootstrapPlan,
   cursor: string,
 ): void {
-  const { source } = plan;
   if (plan.artifacts.length !== 0)
     throw invalid("a renewal plan must install no artifact");
-  if (
-    source.sourceEpoch !== held.source.sourceEpoch ||
-    source.publicationGeneration !== held.source.publicationGeneration ||
-    source.schemaGeneration !== held.source.schemaGeneration ||
-    source.authorizationGeneration !== held.source.authorizationGeneration ||
-    source.authorizationPolicyHash !== held.source.authorizationPolicyHash ||
-    plan.authorization.scopeHash !== held.scopeHash
-  )
+  if (!sameSourceAndScope(held, plan))
     throw invalid("a renewal plan must keep the source and scope it renews");
   if (
     !sameSet(plan.requiredTables, held.requiredTableIds) ||

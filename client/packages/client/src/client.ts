@@ -109,10 +109,12 @@ export type SyncStatus =
   /**
    * The client is building its mount from a grant `auth()` returns, a plan
    * and an artifact. It starts here and comes back here on `reset()` and on
-   * every rebuild. Queries and mutations wait for `ready`, and reject if the
-   * client reaches `error`, `locked` or `closed` instead.
+   * every rebuild. While `servingSnapshot` is true, local queries can read
+   * the last authorized snapshot. It receives no new changes. Otherwise
+   * queries wait for `ready`. Mutations always wait for `ready`. Both reject
+   * if the client reaches `error`, `locked` or `closed` instead.
    */
-  | { readonly state: "initializing" }
+  | { readonly state: "initializing"; readonly servingSnapshot?: true }
   /**
    * The artifact for the current authorization generation is not published
    * yet, as after a revocation. The client retries on the server's schedule,

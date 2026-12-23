@@ -13,7 +13,9 @@ export type LiveQuerySnapshot<Result> =
 /**
  * A live query, in the shape React's `useSyncExternalStore` reads. While a
  * listener is subscribed, each publication that moves the query's collections
- * re-reads it; once the last one leaves, publications skip it.
+ * re-reads it. Once the last one leaves, publications skip it unless it is
+ * kept. An idle resource returns `loading` when its rows no longer match
+ * the page. Subscribing or awaiting `promise` then refreshes it.
  * `getServerSnapshot` is always `loading`, and `promise` settles when the
  * read in flight does, or at once when none is.
  */

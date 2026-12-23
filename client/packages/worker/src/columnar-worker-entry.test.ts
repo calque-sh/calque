@@ -14,9 +14,9 @@ import {
   hashedArtifactChunks,
 } from "../../core/src/artifact.fixture.js";
 import { change } from "@calque/protocol";
-import { beforeAll, describe, expect, test } from "vitest";
+import { beforeAll, describe, expect, test, vi } from "vitest";
 
-import { changeBatch } from "./columnar-change.fixture.js";
+import { REVOCATION_BARRIER, changeBatch } from "./columnar-change.fixture.js";
 import type { ColumnarChangeContract } from "./columnar-change.js";
 import type {
   WorkerArtifactEnd,
@@ -190,45 +190,120 @@ function operationBytes(operation: change.Operation): Uint8Array {
   return toBinary(change.OperationSchema, operation);
 }
 
+async function startOpen(contract: ColumnarChangeContract = CONTRACT) {
+  vi.resetModules();
+  scope.postMessage = (response: WorkerResponse) => {
+    const answer = answers.get(response.id);
+    answers.delete(response.id);
+    answer?.(response);
+  };
+  await import("./columnar-worker-entry.js");
+  const tables = new Map<string, Record<string, unknown>[]>(
+    WORKSPACE_CONTRACT.tables.map((table) => [table.name, []]),
+  );
+  tables.set(
+    "users",
+    USERS.map((user) => ({ ...user })),
+  );
+  const encoded = encodeWorkspace(tables, {
+    identity: { ...FIXTURE_ARTIFACT_IDENTITY, cursor: "cursor-0" },
+  });
+  // One hasher, as the page's would, passing the artifact's one chunk on.
+  const hasher = new MessageChannel();
+  const opening = ask<"open">({
+    type: "open",
+    trusted: {
+      byteLength: encoded.bytes.byteLength,
+      digest: encoded.digest,
+      chunks: artifactChunks(encoded.bytes),
+      identity: { ...FIXTURE_ARTIFACT_IDENTITY, cursor: "cursor-0" },
+      schema: WORKSPACE_CONTRACT,
+    },
+    hashers: [hasher.port2],
+    changeStream: contract,
+  });
+  const chunks = hashedArtifactChunks(encoded.bytes);
+  return {
+    opening,
+    finish: (valid = true) => {
+      for (const chunk of chunks)
+        hasher.port1.postMessage(chunk, [chunk.bytes]);
+      scope.onmessage?.({
+        data: { type: "artifact-end", chunks: valid ? chunks.length : 0 },
+      });
+      hasher.port1.close();
+    },
+  };
+}
+
+test.each([true, false])(
+  "a fenced group waits for a verified open (valid=%s)",
+  async (valid) => {
+    const { opening, finish } = await startOpen();
+    const encoder = new TextEncoder();
+    const batch = await changeBatch(
+      CONTRACT,
+      "cursor-0",
+      "cursor-1",
+      [renameOperation("user-1", "Caught up")],
+      [],
+      true,
+    );
+    const fence = {
+      cursor: encoder.encode("cursor-1"),
+      tableStarts: CONTRACT.tables.map(({ tableId }) => ({
+        tableId,
+        snapshotCursor: encoder.encode("cursor-0"),
+      })),
+    };
+    let answered = false;
+    performance.clearMarks("calque:catch-up:decoded");
+    const applying = ask<"change">({
+      type: "change",
+      batches: [batch],
+      fence,
+    }).finally(() => {
+      answered = true;
+    });
+    const early = () => performance.getEntriesByName("calque:catch-up:decoded");
+    await vi.waitFor(() => expect(early()).toHaveLength(1));
+    expect(answered).toBe(false);
+    // A second group must decode against the first group's result. Both
+    // groups starting from the snapshot would apply the same change twice.
+    const duplicate = valid
+      ? ask<"change">({ type: "change", batches: [batch], fence })
+      : undefined;
+    finish(valid);
+    if (!valid) {
+      await expect(opening).rejects.toThrow("artifact length binding mismatch");
+      await expect(applying).rejects.toThrow("workspace is not open");
+      return;
+    }
+    expect((await opening).state.cursor).toEqual(encoder.encode("cursor-0"));
+    expect((await applying).state.cursor).toEqual(fence.cursor);
+    await expect(duplicate).rejects.toThrow(/past the activation cursor/u);
+    expect((await userRow("user-1"))?.[1]).toBe("Caught up");
+  },
+);
+
+test("a revocation in the first fenced group is answered before the open", async () => {
+  const { contract, fence, batch } = REVOCATION_BARRIER;
+  const { opening, finish } = await startOpen(contract);
+  // No chunk has reached the worker yet, so the open cannot have ended.
+  await expect(
+    ask<"change">({ type: "change", batches: [batch()], fence }),
+  ).rejects.toThrow(/generation 4 was revoked by barrier barrier-1/u);
+  finish();
+  expect((await opening).state.cursor).toEqual(
+    new TextEncoder().encode("cursor-0"),
+  );
+});
+
 describe("the engine worker routes mutate and drop through the mount", () => {
   beforeAll(async () => {
-    scope.postMessage = (response: WorkerResponse) => {
-      const answer = answers.get(response.id);
-      answers.delete(response.id);
-      answer?.(response);
-    };
-    await import("./columnar-worker-entry.js");
-    const tables = new Map<string, Record<string, unknown>[]>(
-      WORKSPACE_CONTRACT.tables.map((table) => [table.name, []]),
-    );
-    tables.set(
-      "users",
-      USERS.map((user) => ({ ...user })),
-    );
-    const encoded = encodeWorkspace(tables, {
-      identity: { ...FIXTURE_ARTIFACT_IDENTITY, cursor: "cursor-0" },
-    });
-    // One hasher, as the page's would, passing the artifact's one chunk on.
-    const hasher = new MessageChannel();
-    const opening = ask<"open">({
-      type: "open",
-      trusted: {
-        byteLength: encoded.bytes.byteLength,
-        digest: encoded.digest,
-        chunks: artifactChunks(encoded.bytes),
-        identity: { ...FIXTURE_ARTIFACT_IDENTITY, cursor: "cursor-0" },
-        schema: WORKSPACE_CONTRACT,
-      },
-      hashers: [hasher.port2],
-      changeStream: CONTRACT,
-    });
-    const chunks = hashedArtifactChunks(encoded.bytes);
-    for (const chunk of chunks) hasher.port1.postMessage(chunk, [chunk.bytes]);
-    scope.onmessage?.({
-      data: { type: "artifact-end", chunks: chunks.length },
-    });
+    const { opening, finish } = await startOpen();
+    finish();
     const opened = await opening;
-    hasher.port1.close();
     expect(opened.state.live).toBe(true);
     expect(opened.tableRows.users).toBe(USERS.length);
   });

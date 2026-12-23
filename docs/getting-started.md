@@ -16,9 +16,23 @@ says what changes for a deployment.
   ([Publishing only some columns](postgresql.md#publishing-only-some-columns)).
   A table needs a primary key and supported column types
   ([What Calque needs from PostgreSQL](postgresql.md)).
-- A Vite app, with Vite 8.1.4 or newer, run in Chrome or another
+- A Vite app, with Vite 8.1.4 or newer in the 8.x series, run in Chrome or another
   Chromium-based browser. React pages also need React 19 or newer.
 - The `calque` binary, or Docker. [Install](../README.md#install) has both.
+
+The examples use `public.tasks`. If you already have a table, adapt the table
+and column names below and pick an unused ID for the insert in step 9.
+To follow along with the sample data, run this SQL in `app` as your
+application's table owner (`app_owner` in this guide).
+
+```sql title="tasks.sql"
+CREATE TABLE public.tasks (
+  id bigint PRIMARY KEY,
+  title text NOT NULL,
+  done boolean NOT NULL DEFAULT false
+);
+INSERT INTO public.tasks VALUES (1, 'Open the page', false);
+```
 
 ## 1. Check PostgreSQL
 
@@ -117,9 +131,11 @@ ALTER TABLE "User" RENAME TO users;
 
 ## 4. Describe the tables
 
-Run these from your application's root. `calque inspect` checks that every
-table can be served and prints its schema, and `calque init` turns that into
-`calque.config.json`, one collection per table:
+Run these commands from your application's root. If you use Docker, follow
+the [container recipes for `inspect` and `init`](cli.md#running-in-a-container).
+`calque inspect` checks that every table can be served and prints its schema.
+`calque init` turns that schema into `calque.config.json`, one collection per
+table.
 
 ```sh
 calque inspect --source primary --publication calque_app --table public.tasks > calque.inspection.json
@@ -145,7 +161,7 @@ npm install -D @calque/config
 
 `@calque/client` is the browser client and brings the Vite plugin.
 `@calque/config` renders the typed schema from `calque.config.json`.
-`@calque/client` needs Vite 8.1.4 or newer. React pages also install
+`@calque/client` needs Vite 8.1.4 or newer in the 8.x series. React pages also install
 `@calque/react`, which needs React 19 or newer.
 
 ## 6. Add the plugin and the client
@@ -178,6 +194,7 @@ Give the page somewhere to draw, in `index.html`, and create the client in
 <!doctype html>
 <html lang="en">
   <body>
+    <p id="status" role="status">Connecting…</p>
     <ul id="tasks"></ul>
     <script type="module" src="/main.ts"></script>
   </body>
@@ -197,21 +214,46 @@ const client = createSyncClient({
   schema,
 });
 
-// A live query. Its listener runs again whenever the rows change.
-const tasks = client.db.tasks.query().orderBy("id").subscribe();
-tasks.subscribe(() => {
+const tasks = client.db.tasks.query().orderBy("id").subscribeWindow(0, 100);
+const status = document.getElementById("status")!;
+const list = document.getElementById("tasks")!;
+
+function render() {
+  const sync = client.status;
   const snapshot = tasks.getSnapshot();
-  if (snapshot.status !== "ready") return;
-  const list = document.querySelector("#tasks");
-  list?.replaceChildren(
-    ...snapshot.result.map((task) => {
+  if (sync.state === "error" || sync.state === "locked") {
+    list.replaceChildren();
+    status.textContent = `${sync.state}: ${sync.error.code} — ${sync.error.message}`;
+    return;
+  }
+  if (snapshot.status !== "ready") {
+    list.replaceChildren();
+    status.textContent =
+      snapshot.status === "error"
+        ? `error: ${snapshot.error.code} — ${snapshot.error.message}`
+        : "Loading tasks…";
+    return;
+  }
+  const { rows, total } = snapshot.result;
+  status.textContent =
+    total === 0 ? "No tasks" : `Showing ${rows.length} of ${total}`;
+  list.replaceChildren(
+    ...rows.map((task) => {
       const item = document.createElement("li");
       item.textContent = `${task.done ? "done" : "open"}: ${task.title}`;
       return item;
     }),
   );
-});
+}
+
+client.subscribe(render);
+tasks.subscribe(render);
+render();
 ```
+
+`subscribeWindow(0, 100)` keeps the first 100 rows in ID order and the total
+count current. The browser has the whole collection, so changing the window
+doesn't request another page from PostgreSQL.
 
 `client.db.tasks` is typed from the `tasks` table. A key that is an `int8` is a
 `bigint`, so a row's key is `1n`, not `1`. The
@@ -278,8 +320,7 @@ docker run --rm -e CALQUE_DATABASE_URL -p 127.0.0.1:8787:8787 \
 ```
 
 PostgreSQL has to listen on an address the container can reach and allow it in
-`pg_hba.conf`. Steps 3 and 4 run the same way, without the port and the bind
-address; [the container recipes](cli.md#running-in-a-container) show them.
+`pg_hba.conf`.
 
 ## 8. Open the page
 
@@ -289,21 +330,26 @@ In a second terminal, from the application's root:
 npx vite
 ```
 
-Open `http://127.0.0.1:5173`. The page lists the rows of `tasks`. If it shows
-an error instead, the browser console and the terminal running `calque dev`
-name it.
+Open `http://127.0.0.1:5173`. With the sample data the page shows
+`open: Open the page`. An empty table shows `No tasks`. If the page stays
+on `Connecting…`, check the browser console and the terminal running Vite.
+If the page reports an error, check the terminal running `calque dev` for
+the same code.
 
 ## 9. Change a row
 
-Commit a change from `psql` while the page is open:
+In a third terminal, export `CALQUE_DATABASE_URL` from step 3 again. Use
+`127.0.0.1` for `psql` on your machine even if the Docker Desktop container
+uses `host.docker.internal`. Commit a change while the page is open.
 
 ```sh
 psql "$CALQUE_DATABASE_URL" -c "INSERT INTO tasks VALUES (2, 'Watch it arrive', false)"
 ```
 
-The new row appears without a reload, and so does an update or a delete. The
-page writes back with `client.db.tasks.update({ id: 1n }, { done: true })`,
-which shows at once and stays optimistic until PostgreSQL's change comes back.
+The sample row appears without a reload. With your own data, a row outside
+the first 100 changes the count. To update the sample task from the page,
+call `client.db.tasks.update({ id: 1n }, { done: true })`. The page shows
+the change immediately, before PostgreSQL confirms it.
 
 To remove what `calque dev` created, stop it and run
 `calque destroy --state-dir .calque-dev --yes`, which drops its publication

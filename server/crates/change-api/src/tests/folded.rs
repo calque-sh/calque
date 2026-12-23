@@ -539,6 +539,81 @@ fn a_batch_ends_before_the_transaction_that_would_outgrow_it() {
     );
 }
 
+fn text_patch(column_id: u32, bytes: usize) -> CanonicalOperation {
+    operation(
+        1,
+        CanonicalOperationKind::UpdatePatch {
+            changed_columns: vec![column(column_id, CellValue::Text("x".repeat(bytes)))],
+        },
+    )
+}
+
+#[test]
+fn a_row_too_large_for_one_frame_still_catches_up_in_separate_patches() {
+    let codec = CursorCodec::new([7; 32]).unwrap();
+    // Each update leaves the other large column unchanged and out of its patch.
+    let transactions = [2, 3].map(|id| vec![text_patch(id, MAX_FRAME_BYTES / 2)]);
+    let log = log_of(&transactions);
+    let authorization = fenced_authorization(&codec, 2, &[]);
+    let reads = read_to_fence(&log, &authorization, &codec, 2, |request| {
+        ChangeBatchRequest {
+            max_batch_bytes: MAX_BATCH_BYTES,
+            ..request
+        }
+    });
+    let expected = transactions
+        .into_iter()
+        .flatten()
+        .map(|operation| wire_operation(operation).unwrap())
+        .collect::<Vec<_>>();
+    assert!(reads.iter().flat_map(Read::operations).eq(&expected));
+}
+
+#[test]
+fn a_single_oversized_patch_still_fails() {
+    let codec = CursorCodec::new([7; 32]).unwrap();
+    let log = log_of(&[vec![text_patch(2, MAX_FRAME_BYTES)]]);
+    let authorization = fenced_authorization(&codec, 1, &[]);
+    let request = ChangeBatchRequest {
+        max_batch_bytes: MAX_BATCH_BYTES,
+        ..folded_request(&codec, 0, 1)
+    };
+    assert!(matches!(
+        ChangeBatchBuilder::new(&log, &authorization)
+            .unwrap()
+            .build_at(&request, 9_999),
+        Err(ChangeBatchError::OperationFrameTooLarge)
+    ));
+}
+
+#[test]
+fn acknowledgements_without_rows_must_fit_beside_the_folded_rows() {
+    let codec = CursorCodec::new([7; 32]).unwrap();
+    let ids = (0..12).map(|id| format!("{id:0500}")).collect::<Vec<_>>();
+    let pending = ids.iter().map(String::as_str).collect::<Vec<_>>();
+    let log = MemoryLog::new([
+        committed(1, vec![text_patch(2, 6_000)]),
+        CanonicalTransaction {
+            mutation_ids: mutation_ids(&pending).into_iter().collect(),
+            ..committed(2, vec![elsewhere()])
+        },
+    ]);
+    let authorization = fenced_authorization(&codec, 2, &pending);
+    // The row and the acknowledgements each fit alone, but not together.
+    let reads = read_to_fence(&log, &authorization, &codec, 2, |request| {
+        ChangeBatchRequest {
+            max_batch_bytes: 11_000,
+            pending_mutation_ids: mutation_ids(&pending),
+            ..request
+        }
+    });
+    assert_eq!(reads.len(), 2);
+    assert_eq!(reads[0].through, 1);
+    assert_eq!(reads[0].operations().count(), 1);
+    assert!(reads[0].end.acknowledged_mutation_ids.is_empty());
+    assert_eq!(reads[1].end.acknowledged_mutation_ids, ids);
+}
+
 #[test]
 fn transactions_a_receiver_refuses_are_sent_as_committed_for_it_to_refuse() {
     let codec = CursorCodec::new([7; 32]).unwrap();

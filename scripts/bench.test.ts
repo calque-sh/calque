@@ -138,7 +138,11 @@ import {
   type OraclePage,
   pageOracle,
 } from "./bench-oracle.ts";
-import { parseRssTable, selectProcessTree } from "./bench-processes.ts";
+import {
+  parseRssTable,
+  readProcessTable,
+  selectProcessTree,
+} from "./bench-processes.ts";
 import {
   achievedTransactionsPerSecond,
   artifactObjectLine,
@@ -2308,11 +2312,11 @@ test("a sample's stored-rows record reads its marks, its plan, its ledger and it
 test("the browser's memory is the RSS of its process tree", () => {
   const rows = parseRssTable(
     [
-      "  100     1  2048 /usr/local/bin/node",
-      "  200   100  4096 /Applications/Chromium",
-      "  300   200  1024 /Applications/Chromium Helper (Renderer)",
-      "  400     1   512 /usr/sbin/cfprefsd",
-      "  500   300   abc unreadable",
+      "  100     1  2048",
+      "  200   100  4096",
+      "  300   200  1024",
+      "  400     1   512",
+      "  500   300   abc",
       "",
     ].join("\n"),
   );
@@ -2325,13 +2329,19 @@ test("the browser's memory is the RSS of its process tree", () => {
       [400, 1, 524_288],
     ],
   );
-  assert.equal(rows[2]?.command, "/Applications/Chromium Helper (Renderer)");
   assert.deepEqual(
     selectProcessTree(rows, 200).map((row) => row.pid),
     [200, 300],
   );
   assert.deepEqual(selectProcessTree(rows, 999), []);
   assert.deepEqual(selectProcessTree(rows, 0), []);
+});
+
+test("the host's process table holds this process and its memory", async () => {
+  const rows = await readProcessTable({ timeoutMilliseconds: 10_000 });
+  const own = rows.find((row) => row.pid === process.pid);
+  assert.equal(own?.parentPid, process.ppid);
+  assert.ok(own.rssBytes > 0);
 });
 
 test("the benchmark's CPU time reads ps, cgroup and a pid that exits or is reused", () => {

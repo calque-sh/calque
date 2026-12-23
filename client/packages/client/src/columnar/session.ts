@@ -1,6 +1,5 @@
 import { create } from "@bufbuild/protobuf";
 import {
-  canonicalQuerySpecification,
   equalBytes,
   type QueryExecutionOptions,
   type QueryResult,
@@ -18,7 +17,6 @@ import {
   EngineWorkerClient,
   hasherCount,
   StoredRowsError,
-  type FrameCompletion,
   type ColumnarMountState,
   type StoredArtifact,
   type StoredCopy,
@@ -26,6 +24,7 @@ import {
 import type {
   ColumnarLivePublication,
   ColumnarLiveRequestOptions,
+  ColumnarLiveSession,
 } from "@calque/worker/columnar-live";
 
 import { isAbortSignalAborted } from "../abort-signal.js";
@@ -53,16 +52,11 @@ import type {
   GeneratedClientColumnKind,
   GeneratedClientCrudOperation,
 } from "../generated-schema.js";
-import {
-  freezeMutationResult,
-  freezeMutationStatus,
-  MutationSubmissionError,
-  type MutationAccepted,
-  type MutationResult,
-  type MutationRow,
-  type MutationStatus,
+import type {
+  MutationAccepted,
+  MutationResult,
+  MutationRow,
 } from "../mutation.js";
-import { assertMutationId } from "../mutation-id.js";
 import {
   assertObserver,
   ObserverRegistry,
@@ -108,24 +102,23 @@ import {
   sendStoredArtifact,
   type HandedChunks,
 } from "./artifact-download.js";
-import { BOOTSTRAP_RETRY_DELAYS_MS, PlanOutlived } from "./bootstrap-retry.js";
+import { BOOTSTRAP_RETRY_DELAYS_MS, Replan } from "./bootstrap-retry.js";
 import { encodeCrudOperation } from "./mutation-encoding.js";
+import {
+  MutationTracker,
+  type ResubmittableMutation,
+} from "./mutation-tracker.js";
 import {
   CRUD_COMMAND_PREFIX,
   CRUD_COMMAND_VERSION,
-  MAX_MUTATION_RETRY_AFTER_MS,
-  MAX_RESUBMITTABLE_MUTATIONS,
-  MAX_RETAINED_MUTATION_STATUSES,
-  mutationTarget,
   rowKey,
-  terminal,
-  type MutationTarget,
 } from "./mutation-tracking.js";
 import {
   bindColumnarPlan,
   checkRenewal,
   collectionRelations,
   renewablePlan,
+  sameSourceAndScope,
 } from "./plan-binding.js";
 import {
   nextRenewalAt,
@@ -133,12 +126,7 @@ import {
   renewalRetryable,
   waitUntil,
 } from "./plan-renewal.js";
-import {
-  LOADING,
-  QuerySubscription,
-  RELEASED_SUBSCRIPTIONS,
-  type SubscriptionResult,
-} from "./query-subscription.js";
+import { QueryFrames } from "./query-frames.js";
 import {
   activationError,
   cancelled,
@@ -170,20 +158,6 @@ type PublicationListener = (publication: SyncPublication) => void;
  * Every public call reads the mount of the current epoch, so a `reset()` or
  * `close()` in flight drops an older result rather than delivering it late.
  */
-/** One submission of a mutation. */
-interface MutationAttempt extends ResubmittableMutation {
-  /** Sends it and reads the answer. */
-  readonly send: () => Promise<MutationResult>;
-}
-
-/** What the client keeps of an undecided mutation, to send it again. */
-interface ResubmittableMutation {
-  readonly activation: Activation;
-  readonly target: MutationTarget;
-  /** Fetches what the next submission needs afresh. */
-  readonly prepare: () => Promise<MutationAttempt["send"]>;
-}
-
 export class ColumnarSession {
   readonly #options: SealedSyncClientOptions;
   readonly #workerFactory: () => ColumnarEngineWorker;
@@ -210,44 +184,15 @@ export class ColumnarSession {
   #started: StartedBootstrap | undefined;
   readonly #listeners = new ObserverRegistry<true>();
   readonly #publicationListeners = new Set<PublicationListener>();
-  readonly #subscriptions = new Map<string, QuerySubscription>();
-  /**
-   * The most recently released subscriptions, oldest first, which `subscribe`
-   * hands out again: a render React retries after the grace period gets its
-   * rows back instead of suspending on a second read.
-   */
-  readonly #released = new Map<string, QuerySubscription>();
-  #nextSubscriptionKey = 0;
-  /**
-   * Subscriptions with a read in flight, including one nobody listens to that
-   * a caller awaits.
-   */
-  readonly #reading = new Set<QuerySubscription>();
-  /** Whether `#frames` is running, and whether it should read once more. */
-  #framing = false;
-  #frameAgain = false;
-  /**
-   * A state every read the page listens to holds at, the newest known, or
-   * `undefined` while they hold at none.
-   */
-  #shown: Readonly<Record<string, number>> | undefined;
-  /** The state a read of the kept resources last failed at. */
-  #keptFailed: ColumnarMountState | undefined;
-  /**
-   * Whether a read of the kept resources waits for the next paint, whether
-   * one waits for the frames running now, and whether `#frames` should run
-   * one.
-   */
-  #keeping = false;
-  #keepAgain = false;
-  #keepNow = false;
-  /** The frame in the worker, withdrawn once none of its members is wanted. */
-  #frame:
-    | {
-        readonly members: readonly QuerySubscription[];
-        readonly controller: AbortController;
-      }
-    | undefined;
+  readonly #queries = new QueryFrames({
+    active: () => this.#readable(),
+    ready: () => this.#ready(undefined, "read"),
+    closed: () => this.#closed,
+    onFrame: (changed) => {
+      if (changed) this.#holdForPaint();
+      this.#unshown.clear();
+    },
+  });
   /** Optimistic writes applied since the page last adopted a frame. */
   readonly #unshown = new Set<string>();
   /**
@@ -257,17 +202,7 @@ export class ColumnarSession {
   #painting:
     | { readonly mutationIds: Set<string>; readonly held: PublishedBatch[] }
     | undefined;
-  readonly #mutations = new Map<string, MutationStatus>();
-  /** The calls settling each mutation the client is still submitting. */
-  readonly #settling = new Map<string, Promise<MutationAccepted>>();
-  /** Ends the wait before each automatic resend, for `retryMutation`. */
-  readonly #resendNow = new Map<string, () => void>();
-  readonly #mutationListeners = new Map<string, ObserverRegistry<true>>();
-  readonly #everyMutationListeners = new Set<
-    (status: MutationStatus) => void
-  >();
-  /** The mutations whose response never arrived, by identifier. */
-  readonly #resubmittable = new Map<string, ResubmittableMutation>();
+  readonly mutations: MutationTracker<Activation>;
   readonly db: Readonly<Record<string, object>>;
   /**
    * Aborted when the session moves to another epoch, which ends the load the
@@ -276,6 +211,10 @@ export class ColumnarSession {
   #epoch = new AbortController();
   #status: SyncStatus = { state: "initializing" };
   #activation: Activation | undefined;
+  /** Suspended until the replacement plan proves both workers can coexist. */
+  #previous: Activation | undefined;
+  #snapshotExpiry: AbortController | undefined;
+  #applying = 0;
   #pending: Promise<void> | undefined;
   #closed = false;
   /** Explicit snapshot rebuilds started inside the current window. */
@@ -288,8 +227,6 @@ export class ColumnarSession {
    * rather than reporting an error an application might retry.
    */
   #recovering: AuthorizationRecovery | undefined;
-  /** The last epoch that activated again for a plan a download outlived. */
-  #replanned: AbortSignal | undefined;
 
   constructor(
     options: SealedSyncClientOptions,
@@ -301,6 +238,19 @@ export class ColumnarSession {
     if (options.schema.collections.length === 0)
       throw new TypeError("the schema carries no generated collections");
     this.#options = options;
+    this.mutations = new MutationTracker<Activation>({
+      mutationResends: options.mutationResends,
+      active: () => this.#activation,
+      ready: () => this.#ready(undefined),
+      signal: () => this.#epoch.signal,
+      hasHeldEcho: (mutationId) =>
+        this.#painting?.held.some(({ applied }) =>
+          applied.acknowledgedMutationIds.includes(mutationId),
+        ) ?? false,
+      drop: (activation, mutationId) =>
+        this.#dropMutation(activation, mutationId),
+      fail: (error) => this.#fail(error),
+    });
     this.#deviceId = options.deviceId;
     this.#workerFactory = workerFactory;
     this.#hasherFactory = hasherFactory;
@@ -341,11 +291,11 @@ export class ColumnarSession {
     };
     this.db = createCollectionFacades(port, this.#collections);
     this.#started = takeStartedBootstrap();
-    this.#start(this.#epoch.signal);
+    this.#pending = this.#load(this.#epoch.signal, false);
   }
 
   get status(): SyncStatus {
-    return this.#status;
+    return Object.freeze(this.#status);
   }
 
   subscribe(listener: () => void): () => void {
@@ -365,108 +315,6 @@ export class ColumnarSession {
     });
   }
 
-  mutationStatus(mutationId: string): MutationStatus | undefined {
-    assertMutationId(mutationId);
-    return this.#mutations.get(mutationId);
-  }
-
-  subscribeMutation(mutationId: string, listener: () => void): () => void {
-    assertMutationId(mutationId);
-    assertObserver(listener);
-    let registry = this.#mutationListeners.get(mutationId);
-    if (!registry) {
-      registry = new ObserverRegistry<true>();
-      this.#mutationListeners.set(mutationId, registry);
-    }
-    registry.set(listener, true);
-    return once(() => {
-      registry.delete(listener);
-      if (registry.size === 0) this.#mutationListeners.delete(mutationId);
-    });
-  }
-
-  subscribeMutations(listener: (status: MutationStatus) => void): () => void {
-    assertObserver(listener);
-    this.#everyMutationListeners.add(listener);
-    return once(() => {
-      this.#everyMutationListeners.delete(listener);
-    });
-  }
-
-  /**
-   * Resends a mutation the server never decided, after a lost response or a
-   * `RETRYABLE_FAILURE`, and settles it as a write's call does. While the
-   * client is resending it on its own, the waiting resend goes now and this
-   * call settles with it.
-   */
-  async retryMutation(mutationId: string): Promise<MutationAccepted> {
-    assertMutationId(mutationId);
-    const settling = this.#settling.get(mutationId);
-    if (settling) {
-      this.#resendNow.get(mutationId)?.();
-      return settling;
-    }
-    return this.#track(
-      mutationId,
-      (async () => {
-        const resend = await this.#prepareResend(mutationId, false);
-        if ("accepted" in resend) return resend.accepted;
-        return this.#submitUntilDecided(mutationId, resend);
-      })(),
-    );
-  }
-
-  /**
-   * An undecided mutation, ready to resend under its original id so a server
-   * that committed it answers from its receipt instead of executing it again.
-   * A mutation the echo already confirmed returns that result instead. With
-   * `automatic`, a mutation the client no longer holds is ambiguous rather
-   * than rejected: the attempt before it may have committed.
-   */
-  async #prepareResend(
-    mutationId: string,
-    automatic: boolean,
-  ): Promise<{ readonly accepted: MutationAccepted } | MutationAttempt> {
-    const status = this.#mutations.get(mutationId);
-    if (status?.state === "canonical") return { accepted: status.result };
-    const resubmittable = this.#resubmittable.get(mutationId);
-    if (!resubmittable)
-      throw automatic
-        ? new MutationSubmissionError(
-            mutationId,
-            "MUTATION_AMBIGUOUS",
-            `mutation ${mutationId} is undecided and the client no longer holds it to resend; the rows show whether it landed`,
-            { recovery: "none" },
-          )
-        : new MutationSubmissionError(
-            mutationId,
-            "MUTATION_REJECTED",
-            `mutation ${mutationId} has no submission awaiting a retry`,
-          );
-    const activation = await this.#ready(undefined);
-    if (resubmittable.activation !== activation)
-      // The mount that held the delta is gone. Resubmitting against a new
-      // activation would carry a base cursor and a scope token from an epoch
-      // that no longer exists; the fresh mount's rows are the answer instead.
-      throw new MutationSubmissionError(
-        mutationId,
-        "MUTATION_AMBIGUOUS",
-        `mutation ${mutationId} was submitted before the current activation`,
-        { recovery: "none" },
-      );
-    const send = await resubmittable.prepare();
-    // Recovery `none`: the teardown that replaced the mount cleared the
-    // envelope, so a second retry would answer MUTATION_REJECTED.
-    if (this.#activation !== activation) throw cancelled("mutation", "none");
-    // The echo can confirm the mutation while this waits for the mount and
-    // the credentials. Resending then would put the status back to awaiting
-    // an echo that has already been applied, and nothing would move it again.
-    const confirmed = this.#mutations.get(mutationId);
-    if (confirmed?.state === "canonical") return { accepted: confirmed.result };
-    this.#setMutationStatus({ ...resubmittable.target, state: "submitting" });
-    return { ...resubmittable, send };
-  }
-
   async refresh(signal?: AbortSignal): Promise<void> {
     this.#assertOpen();
     if (this.#status.state === "error") {
@@ -481,44 +329,90 @@ export class ColumnarSession {
     // The application asked for a fresh start; a lock, or a rebuild that
     // would end in one, is over.
     this.#recovering = undefined;
-    await this.#restart(RESET_ABANDON_MESSAGE);
+    await this.#restart("reset");
   }
 
-  /**
-   * Tears the current activation down and activates a fresh one behind the
-   * same facades. The old engine closes before the new one opens, so no query
-   * can compose rows from two epochs.
-   */
-  async #restart(abandonMessage: string, revoked = false): Promise<void> {
+  /** Park writes immediately. Only an ordinary resnapshot can keep a reader. */
+  async #restart(
+    reason: "reset" | "snapshot" | AuthorizationRecovery,
+  ): Promise<void> {
     const epoch = this.#nextEpoch();
     const previous = this.#activation;
-    // Suspended before anything can yield: from here facade calls park on the
-    // gate and `#execute` drops rows a read already in the worker returns.
     this.#activation = undefined;
-    // Callers parked in #ready wait on this gate while the old change stream
-    // is torn down. Leaving #pending on the settled previous attempt would have
-    // them re-poll it on every microtask, starving the macrotask on which the
-    // aborted change request reports back, so the teardown could never finish.
+    if (
+      previous &&
+      reason === "snapshot" &&
+      !this.#recovering &&
+      this.#applying === 0 &&
+      !this.mutations.hasPending &&
+      previous.state.pendingMutationIds.length === 0 &&
+      !this.#painting &&
+      previous.grant.expiresAt > Date.now()
+    ) {
+      previous.renewal.abort();
+      previous.live?.stop();
+      this.#previous = previous;
+    }
+    // A settled #pending would starve teardown by polling on every microtask.
     const gate: PromiseWithResolvers<void> = Promise.withResolvers();
     this.#pending = gate.promise;
-    this.#setStatus({ state: "initializing" });
-    // Synchronous and on the suspend's turn, so nothing reads between them.
-    this.#abandonPendingMutations(abandonMessage);
-    if (revoked) this.#discardResidentQueryState();
+    this.#status = { state: "initializing" };
+    // An explicit reset can switch principals.
+    if (reason === "revoked" || reason === "reset") this.#queries.discard();
+    if (!epoch.aborted) this.#listeners.notify();
+    this.#abandonPendingMutations(
+      reason === "reset"
+        ? RESET_ABANDON_MESSAGE
+        : reason === "revoked"
+          ? REVOKED_ABANDON_MESSAGE
+          : REBUILD_ABANDON_MESSAGE,
+    );
     try {
-      if (previous) await teardownActivation(previous);
+      if (previous && previous !== this.#previous)
+        await teardownActivation(previous);
       if (epoch.aborted) return;
-      // Activates from a fresh `auth()` grant, not the one a barrier retired.
-      this.#start(epoch);
+      this.#pending = this.#load(epoch, true);
     } finally {
       gate.resolve();
     }
     await this.#pending;
   }
 
+  #retirePrevious(): void {
+    const previous = this.#previous;
+    this.#previous = undefined;
+    this.#snapshotExpiry?.abort();
+    this.#snapshotExpiry = undefined;
+    if (previous) void teardownActivation(previous);
+  }
+
+  /** The old stream has stopped, so it can no longer signal grant expiry. */
+  async #expireSnapshot(previous: Activation): Promise<void> {
+    const timer = new AbortController();
+    this.#snapshotExpiry = timer;
+    await waitUntil(previous.grant.expiresAt, timer.signal);
+    if (timer.signal.aborted || this.#previous !== previous) return;
+    this.#retirePrevious();
+    if (this.#status.state === "initializing")
+      this.#setStatus({ state: "initializing" });
+  }
+
+  #readable(): Activation | undefined {
+    if (this.#activation) return this.#activation;
+    const previous = this.#previous;
+    if (
+      previous &&
+      this.#snapshotExpiry &&
+      Date.now() < previous.grant.expiresAt
+    )
+      return previous;
+    return undefined;
+  }
+
   /** Ends the current epoch and returns the signal of the next one. */
   #nextEpoch(): AbortSignal {
     this.#epoch.abort(cancelled("sync"));
+    this.#retirePrevious();
     this.#epoch = new AbortController();
     return this.#epoch.signal;
   }
@@ -552,14 +446,8 @@ export class ColumnarSession {
       "none",
       "the client is closed",
     );
-    for (const subscription of this.#resident()) {
-      subscription.stopIdle();
-      subscription.publish(
-        Object.freeze({ status: "error", error: closedError }),
-      );
-    }
-    this.#subscriptions.clear();
-    this.#released.clear();
+    this.#queries.close(closedError);
+    this.mutations.close(closedError);
     if (previous) await teardownActivation(previous);
     this.#setStatus({ state: "closed" });
   }
@@ -574,7 +462,7 @@ export class ColumnarSession {
     specification: QuerySpecification,
     options: SealedQueryRunOptions,
   ): Promise<QueryResult> {
-    const activation = await this.#ready(options.signal);
+    const activation = await this.#ready(options.signal, "read");
     const executionOptions: QueryExecutionOptions = {
       ...(options.maxRows === undefined ? {} : { maxRows: options.maxRows }),
       ...(options.maxBytes === undefined ? {} : { maxBytes: options.maxBytes }),
@@ -591,7 +479,7 @@ export class ColumnarSession {
     window: QueryWindow,
     options: SealedQueryWindowOptions,
   ): Promise<QueryWindowResult> {
-    const activation = await this.#ready(options.signal);
+    const activation = await this.#ready(options.signal, "read");
     return (
       await this.#execute(activation, (engine) =>
         engine.window(
@@ -610,7 +498,8 @@ export class ColumnarSession {
     options: QueryExecutionOptions,
     readers: CellReaders,
   ): LiveQueryResource<readonly QueryRow[]> {
-    return this.#subscribe<readonly QueryRow[]>(
+    this.#assertOpen();
+    return this.#queries.subscribe<readonly QueryRow[]>(
       specification,
       dependencies,
       options,
@@ -626,53 +515,14 @@ export class ColumnarSession {
     options: QueryExecutionOptions,
     readers: CellReaders,
   ): LiveQueryResource<QueryWindowRows> {
-    return this.#subscribe<QueryWindowRows>(
-      specification,
-      dependencies,
-      options,
-      window,
-      readers,
-    );
-  }
-
-  #subscribe<Result extends SubscriptionResult>(
-    specification: QuerySpecification,
-    dependencies: readonly string[],
-    options: QueryExecutionOptions,
-    window: QueryWindow | undefined,
-    readers: CellReaders,
-  ): LiveQueryResource<Result> {
     this.#assertOpen();
-    // Each subscription keeps its canonical text, so subscribing again
-    // canonicalizes one specification, not every live one. An invalid
-    // specification throws here, before any rows.
-    const canonical = canonicalQuerySpecification(specification);
-    for (const candidate of this.#resident())
-      if (
-        candidate.options.maxRows === options.maxRows &&
-        candidate.options.maxBytes === options.maxBytes &&
-        candidate.window?.offset === window?.offset &&
-        candidate.window?.count === window?.count &&
-        candidate.canonical === canonical
-      ) {
-        this.#released.delete(candidate.key);
-        this.#subscriptions.set(candidate.key, candidate);
-        candidate.touch();
-        return candidate as unknown as LiveQueryResource<Result>;
-      }
-    const key = `subscription-${this.#nextSubscriptionKey++}`;
-    const subscription = new QuerySubscription<Result>(
-      this,
-      key,
+    return this.#queries.subscribe<QueryWindowRows>(
       specification,
-      canonical,
       dependencies,
       options,
       window,
       readers,
     );
-    this.#subscriptions.set(key, subscription);
-    return subscription;
   }
 
   async slice(
@@ -682,7 +532,7 @@ export class ColumnarSession {
     columns: readonly string[],
     signal: AbortSignal | undefined,
   ): Promise<readonly (readonly unknown[])[]> {
-    const activation = await this.#ready(signal);
+    const activation = await this.#ready(signal, "read");
     const total = activation.state.collectionRows[collection] ?? 0;
     const available = Math.max(0, Math.min(count, total - start));
     if (available === 0) return Object.freeze([]);
@@ -861,7 +711,7 @@ export class ColumnarSession {
    * confirms it.
    */
   async #mutate(
-    written: ResubmittableMutation,
+    written: ResubmittableMutation<Activation>,
     operations: readonly Uint8Array[],
   ): Promise<MutationAccepted> {
     const { activation, target } = written;
@@ -869,273 +719,23 @@ export class ColumnarSession {
     const send = await written.prepare();
     if (this.#activation !== activation) throw cancelled("mutation");
     let applied: { readonly state: ColumnarMountState };
+    this.#applying += 1;
     try {
       applied = await activation.engine.mutate(mutationId, operations);
     } catch (error) {
       if (this.#activation !== activation) throw cancelled("mutation");
       throw optimismRefused(error);
+    } finally {
+      this.#applying -= 1;
     }
     if (this.#activation !== activation) throw cancelled("mutation");
     activation.state = applied.state;
     if (operations.length > 0) this.#unshown.add(mutationId);
-    this.#setMutationStatus({ ...target, state: "submitting" });
-    this.#rerun(activation, false);
+    this.mutations.submitting(target);
+    this.#queries.rerun(activation);
     if (target.command === undefined) activation.live?.nudgeForWrite();
     else activation.live?.nudge();
-    return this.#track(
-      mutationId,
-      this.#submitUntilDecided(mutationId, { ...written, send }),
-    );
-  }
-
-  /** Keeps `settling` as the answer to a `retryMutation` while it runs. */
-  #track(
-    mutationId: string,
-    settling: Promise<MutationAccepted>,
-  ): Promise<MutationAccepted> {
-    this.#settling.set(mutationId, settling);
-    const forget = () => {
-      if (this.#settling.get(mutationId) === settling)
-        this.#settling.delete(mutationId);
-    };
-    settling.then(forget, forget);
-    return settling;
-  }
-
-  /**
-   * Submits a mutation until the server decides it, resending an undecided
-   * one under the same id: after a lost or unreadable response, waiting a
-   * delay that doubles each time, and after a retry-later answer, waiting
-   * what the server asked for. Resolves once the server committed it, and
-   * rejects when the server refused it or it stays undecided through every
-   * resend.
-   */
-  async #submitUntilDecided(
-    mutationId: string,
-    first: MutationAttempt,
-  ): Promise<MutationAccepted> {
-    const { count, delayMs } = this.#options.mutationResends;
-    let attempt = first;
-    for (let resend = 0; ; resend += 1) {
-      const decision = await this.#submitOnce(
-        attempt,
-        mutationId,
-        resend < count ? delayMs * 2 ** resend : undefined,
-        resend,
-      );
-      if (typeof decision !== "number") return decision;
-      await this.#waitToResend(attempt.activation, mutationId, decision);
-      const next = await this.#prepareResend(mutationId, true);
-      if ("accepted" in next) return next.accepted;
-      attempt = next;
-    }
-  }
-
-  /**
-   * One submission, read as a decision: the accepted result, a throw for a
-   * refusal or for an undecided mutation with no resend left, or the wait
-   * before the next resend. `lostResponseWaitMs` is the wait after a lost
-   * response, `undefined` once the resends are spent.
-   */
-  async #submitOnce(
-    attempt: MutationAttempt,
-    mutationId: string,
-    lostResponseWaitMs: number | undefined,
-    resend: number,
-  ): Promise<MutationAccepted | number> {
-    let result: MutationResult;
-    try {
-      result = await this.#submitMutation(attempt);
-    } catch (error) {
-      if (
-        lostResponseWaitMs !== undefined &&
-        error instanceof MutationSubmissionError &&
-        error.code === "MUTATION_AMBIGUOUS" &&
-        error.recovery === "retry"
-      )
-        return lostResponseWaitMs;
-      throw error;
-    }
-    switch (result.state) {
-      case "awaiting_canonical_echo":
-      case "already_canonical":
-        return result;
-      case "rejected":
-        throw new MutationSubmissionError(
-          mutationId,
-          "MUTATION_REJECTED",
-          result.message,
-          result.rejectionCode === undefined
-            ? undefined
-            : { rejectionCode: result.rejectionCode },
-        );
-      case "conflict":
-        throw new MutationSubmissionError(
-          mutationId,
-          "MUTATION_CONFLICT",
-          result.message,
-          { conflict: result.conflict },
-        );
-      case "retryable":
-        if (lostResponseWaitMs === undefined)
-          throw this.#activation === attempt.activation
-            ? new MutationSubmissionError(
-                mutationId,
-                "MUTATION_AMBIGUOUS",
-                `the server was temporarily unavailable for ${resend + 1} attempt${resend === 0 ? "" : "s"}; retryMutation resends it`,
-              )
-            : new MutationSubmissionError(
-                mutationId,
-                "MUTATION_AMBIGUOUS",
-                "the server was temporarily unavailable, and the mount this mutation was submitted on was torn down; the rebuilt rows show whether it landed",
-                { recovery: "none" },
-              );
-        return Math.min(
-          Number(result.retryAfterMs),
-          MAX_MUTATION_RETRY_AFTER_MS,
-        );
-    }
-  }
-
-  /**
-   * Waits `ms` before a resend, and rejects as soon as the mount the
-   * mutation was submitted on is torn down: its envelope went with it.
-   */
-  async #waitToResend(
-    activation: Activation,
-    mutationId: string,
-    ms: number,
-  ): Promise<void> {
-    const signal = this.#epoch.signal;
-    if (this.#activation === activation && !signal.aborted)
-      await new Promise<void>((resolve) => {
-        const done = (): void => {
-          clearTimeout(timer);
-          signal.removeEventListener("abort", done);
-          this.#resendNow.delete(mutationId);
-          resolve();
-        };
-        const timer = setTimeout(done, ms);
-        signal.addEventListener("abort", done, { once: true });
-        this.#resendNow.set(mutationId, done);
-      });
-    if (this.#activation !== activation)
-      throw new MutationSubmissionError(
-        mutationId,
-        "MUTATION_AMBIGUOUS",
-        "the mount this mutation was submitted on was torn down before the server decided it; the rebuilt rows show whether it landed",
-        { recovery: "none" },
-      );
-  }
-
-  /**
-   * Sends one mutation and reconciles the answer, for the first submission
-   * and for every resend alike.
-   */
-  async #submitMutation(attempt: MutationAttempt): Promise<MutationResult> {
-    const { activation, target } = attempt;
-    const { mutationId } = target;
-    let result: MutationResult;
-    try {
-      result = await attempt.send();
-    } catch (error) {
-      const failure =
-        error instanceof MutationSubmissionError
-          ? error
-          : new MutationSubmissionError(
-              mutationId,
-              "MUTATION_AMBIGUOUS",
-              "mutation submission failed; the mutation may have committed",
-              { cause: error },
-            );
-      if (failure.code === "MUTATION_REJECTED") {
-        // A definitive refusal of the batch itself: nothing was committed.
-        this.#resubmittable.delete(mutationId);
-        await this.#dropMutation(activation, mutationId);
-        this.#setMutationStatus({
-          ...target,
-          state: "rejected",
-          result: freezeMutationResult({
-            mutationId,
-            state: "rejected",
-            message: failure.message,
-          }),
-        });
-      } else if (this.#activation !== activation) {
-        // Tearing the mount down already told the application why the
-        // mutation is over, so a late answer neither reopens it for retry nor
-        // replaces that reason.
-        if (failure.code === "MUTATION_AMBIGUOUS")
-          throw new MutationSubmissionError(
-            mutationId,
-            "MUTATION_AMBIGUOUS",
-            "the mount this mutation was submitted on was torn down before its submission settled; the mutation may have committed",
-            { cause: failure, recovery: "none" },
-          );
-      } else {
-        // Ambiguous, or the credentials failed: the delta stays so an echo
-        // can still confirm it, and the mutation stays for a resend under the
-        // same id, unless no resend can decide it.
-        if (failure.recovery === "none") this.#resubmittable.delete(mutationId);
-        else this.#retain(attempt);
-        this.#setMutationStatus({
-          ...target,
-          state: "ambiguous",
-          error: failure,
-        });
-        if (failure.code === "AUTH_FAILED") this.#fail(failure);
-      }
-      throw failure;
-    }
-    // A retryable outcome settles nothing, so its envelope survives for a
-    // resend; every other outcome leaves nothing to resend.
-    if (result.state !== "retryable") this.#resubmittable.delete(mutationId);
-    if (this.#activation !== activation) return result;
-    if (
-      result.state === "awaiting_canonical_echo" ||
-      result.state === "already_canonical"
-    ) {
-      // Committed: the delta stays until the echo applies the canonical row
-      // and drops it in the same step. `already_canonical` answers a resend,
-      // which races the echo of the attempt it repeats: dropping here would
-      // hide the row until that echo, or fail the session if the echo had
-      // already dropped it. An echo that arrived first made the status
-      // canonical.
-      if (this.#mutations.get(mutationId)?.state === "submitting")
-        this.#setMutationStatus({
-          ...target,
-          state: "awaiting_canonical_echo",
-          result,
-        });
-    } else if (result.state === "retryable") {
-      // A first submission answered RETRYABLE_FAILURE never passed the
-      // ambiguous branch, which retains the others.
-      this.#retain(attempt);
-      this.#setMutationStatus({ ...target, state: "retryable", result });
-    } else {
-      await this.#dropMutation(activation, mutationId);
-      if (result.state === "conflict")
-        this.#setMutationStatus({ ...target, state: "conflict", result });
-      else this.#setMutationStatus({ ...target, state: "rejected", result });
-    }
-    return result;
-  }
-
-  /**
-   * Retains one mutation for a later `retryMutation`, dropping the oldest past
-   * the bound. A dropped one costs the retry, not correctness: the echo still
-   * confirms a mutation that committed.
-   */
-  #retain({ activation, target, prepare }: ResubmittableMutation): void {
-    const { mutationId } = target;
-    if (
-      !this.#resubmittable.has(mutationId) &&
-      this.#resubmittable.size >= MAX_RESUBMITTABLE_MUTATIONS
-    ) {
-      const oldest = this.#resubmittable.keys().next();
-      if (!oldest.done) this.#resubmittable.delete(oldest.value);
-    }
-    this.#resubmittable.set(mutationId, { activation, target, prepare });
+    return this.mutations.submit({ ...written, send });
   }
 
   async #dropMutation(
@@ -1148,7 +748,7 @@ export class ColumnarSession {
       const dropped = await activation.engine.drop(mutationId);
       if (this.#activation !== activation) return;
       activation.state = dropped.state;
-      this.#rerun(activation, false);
+      this.#queries.rerun(activation);
     } catch (error) {
       if (this.#activation !== activation) return;
       const reported = this.#rebuildOrReport(activationError(error));
@@ -1156,49 +756,9 @@ export class ColumnarSession {
     }
   }
 
-  #setMutationStatus(status: MutationStatus): void {
-    if (!this.#mutations.has(status.mutationId))
-      this.#forgetOldestTerminalStatus();
-    const frozen = freezeMutationStatus(status);
-    this.#mutations.set(status.mutationId, frozen);
-    this.#mutationListeners.get(status.mutationId)?.notify();
-    for (const listener of [...this.#everyMutationListeners])
-      try {
-        listener(frozen);
-      } catch (error) {
-        reportObserverError(error);
-      }
-  }
-
-  #forgetOldestTerminalStatus(): void {
-    if (this.#mutations.size < MAX_RETAINED_MUTATION_STATUSES) return;
-    for (const [mutationId, status] of this.#mutations) {
-      if (!terminal(status) || this.#mutationListeners.has(mutationId))
-        continue;
-      this.#mutations.delete(mutationId);
-      return;
-    }
-  }
-
-  /** The echo named this mutation: canonical, whatever the POST said. */
   #confirmMutation(mutationId: string): void {
-    this.#resubmittable.delete(mutationId);
     this.#unshown.delete(mutationId);
-    const status = this.#mutations.get(mutationId);
-    if (!status || status.state === "canonical") return;
-    const result =
-      status.state === "awaiting_canonical_echo"
-        ? status.result
-        : freezeMutationResult({
-            mutationId,
-            state: "already_canonical" as const,
-            message: "mutation was observed in the canonical change stream",
-          });
-    this.#setMutationStatus({
-      ...mutationTarget(status),
-      state: "canonical",
-      result,
-    });
+    this.mutations.confirm(mutationId);
   }
 
   /**
@@ -1209,240 +769,7 @@ export class ColumnarSession {
     // A held echo has confirmed its mutations already.
     this.#painted();
     this.#unshown.clear();
-    // Every retained envelope names the activation being torn down, so none
-    // may be resent.
-    this.#resubmittable.clear();
-    for (const [mutationId, status] of this.#mutations) {
-      if (terminal(status)) continue;
-      this.#setMutationStatus({
-        ...mutationTarget(status),
-        state: "ambiguous",
-        // Recovery `none`: the envelope went with the map cleared above, so
-        // `retryMutation` would answer MUTATION_REJECTED.
-        error: new MutationSubmissionError(
-          mutationId,
-          "MUTATION_AMBIGUOUS",
-          message,
-          { recovery: "none" },
-        ),
-      });
-    }
-  }
-
-  /** Reads `subscription` in the next frame, after the one in flight. */
-  frame(subscription: QuerySubscription): void {
-    this.#reading.add(subscription);
-    this.#frameAgain = true;
-    if (this.#framing) return;
-    this.#framing = true;
-    void this.#frames();
-  }
-
-  /**
-   * Reads every stale subscription somebody wants in one frame, which the
-   * worker answers at one state, and publishes them all on one turn: no
-   * frame of the page holds two source states. Frames repeat until no read
-   * is left behind the newest published state. Kept resources nobody listens
-   * to are read between frames, never in one.
-   */
-  async #frames(): Promise<void> {
-    try {
-      while (this.#frameAgain || this.#keepNow)
-        if (this.#frameAgain) {
-          this.#frameAgain = false;
-          await this.#readFrame();
-        } else {
-          this.#keepNow = false;
-          await this.#readKept();
-        }
-    } finally {
-      this.#framing = false;
-    }
-    // A change that came while the frames ran may have moved kept rows that
-    // no read the page listens to depends on.
-    const activation = this.#activation;
-    if (activation) this.#show(activation.state.collectionGenerations);
-    if (this.#keepAgain) {
-      this.#keepAgain = false;
-      this.#keepUp();
-    }
-  }
-
-  /** Starts keeping `subscription` current between the page's frames. */
-  keep(subscription: QuerySubscription): void {
-    if (this.#closed || !subscription.kept) return;
-    this.retain(subscription);
-    subscription.show(this.#shown);
-    this.#keepUp();
-  }
-
-  /**
-   * Records the newer of `generations` and the state recorded before that
-   * every read the page listens to still holds at, shows each kept resource
-   * only where its rows are that state's, and reads again the ones behind.
-   */
-  #show(generations: Readonly<Record<string, number>>): void {
-    const before = this.#shown;
-    const still = before !== undefined && this.#pageAt(before);
-    const shown =
-      this.#pageAt(generations) && !(still && ahead(before, generations))
-        ? generations
-        : still
-          ? before
-          : undefined;
-    this.#shown = shown;
-    let behind = false;
-    for (const subscription of this.#subscriptions.values())
-      if (subscription.kept) {
-        subscription.show(shown);
-        behind ||=
-          subscription.isStale(generations) ||
-          (shown !== undefined && subscription.isStale(shown));
-      }
-    if (behind) this.#keepUp();
-  }
-
-  /** Whether every read the page listens to or awaits holds at `generations`. */
-  #pageAt(generations: Readonly<Record<string, number>>): boolean {
-    for (const subscription of this.#subscriptions.values())
-      if (subscription.listenerCount > 0 && !subscription.holdsAt(generations))
-        return false;
-    for (const subscription of this.#reading)
-      if (subscription.wanted && !subscription.holdsAt(generations))
-        return false;
-    return true;
-  }
-
-  /**
-   * Reads the kept resources once the browser has painted and no frame is
-   * running, so the read delays no frame that paints a change, including one
-   * the paint's own render asks for.
-   */
-  #keepUp(): void {
-    if (this.#keeping || this.#closed) return;
-    // A read that failed is tried again once the state moves.
-    const failed = this.#keptFailed;
-    if (failed !== undefined && this.#activation?.state === failed) return;
-    this.#keeping = true;
-    const read = (): void => {
-      this.#keeping = false;
-      if (this.#framing) {
-        this.#keepAgain = true;
-        return;
-      }
-      this.#keepNow = true;
-      this.#framing = true;
-      void this.#frames();
-    };
-    if (!afterNextPaint(read)) setTimeout(read, 0);
-  }
-
-  async #readKept(): Promise<void> {
-    const activation = this.#activation;
-    if (!activation) return;
-    const shown = this.#shown;
-    const kept = [...this.#subscriptions.values()].filter(
-      (subscription) =>
-        subscription.kept &&
-        (subscription.isStale(activation.state.collectionGenerations) ||
-          (shown !== undefined && subscription.isStale(shown))),
-    );
-    if (kept.length === 0) return;
-    const state = activation.state;
-    let answer: FrameCompletion;
-    try {
-      answer = await this.#execute(activation, (engine) =>
-        engine.frame(kept.map((subscription) => subscription.member(true))),
-      );
-    } catch {
-      // A component that subscribes one of them reads it in a frame, which
-      // reports the failure.
-      this.#keptFailed = state;
-      return;
-    }
-    kept.forEach((subscription, index) => {
-      // One that gained a listener meanwhile waits for the page's frame.
-      if (subscription.kept)
-        subscription.adoptKept(
-          answer.generations,
-          answer.results[index] ?? null,
-          this.#shown,
-        );
-    });
-  }
-
-  async #readFrame(): Promise<void> {
-    let activation: Activation;
-    try {
-      activation = await this.#ready(undefined);
-    } catch (error) {
-      const reported = queryError(error);
-      for (const subscription of this.#reading) subscription.fail(reported);
-      this.#reading.clear();
-      return;
-    }
-    const members = [...this.#subscriptions.values()].filter(
-      (subscription) => subscription.listenerCount > 0,
-    );
-    for (const subscription of this.#reading)
-      if (!subscription.wanted) {
-        subscription.drop();
-        this.#reading.delete(subscription);
-      } else if (!members.includes(subscription)) members.push(subscription);
-    const published = activation.state.collectionGenerations;
-    // A kept resource that gained a listener while its rows were not those
-    // of the page's state is read again with the rest.
-    const stale = new Set(
-      members.filter(
-        (subscription) =>
-          subscription.isStale(published) || subscription.hidden,
-      ),
-    );
-    if (stale.size === 0) {
-      this.#show(published);
-      this.#settleReads(published);
-      return;
-    }
-    const controller = new AbortController();
-    this.#frame = { members, controller };
-    let answer: FrameCompletion;
-    try {
-      answer = await this.#execute(activation, (engine) =>
-        engine.frame(
-          members.map((subscription) =>
-            subscription.member(stale.has(subscription)),
-          ),
-          controller.signal,
-        ),
-      );
-    } catch (error) {
-      if (controller.signal.aborted || this.#activation !== activation) {
-        this.#frameAgain = true;
-        return;
-      }
-      const reported = queryError(error);
-      for (const subscription of stale) {
-        subscription.fail(reported);
-        this.#reading.delete(subscription);
-      }
-      this.#settleReads(activation.state.collectionGenerations);
-      return;
-    } finally {
-      this.#frame = undefined;
-    }
-    const changed: QuerySubscription[] = [];
-    members.forEach((subscription, index) => {
-      if (
-        subscription.wanted &&
-        subscription.adopt(answer.generations, answer.results[index] ?? null)
-      )
-        changed.push(subscription);
-    });
-    if (changed.length > 0) this.#holdForPaint();
-    this.#unshown.clear();
-    this.#show(answer.generations);
-    this.#settleReads(activation.state.collectionGenerations);
-    for (const subscription of changed) subscription.notify();
+    this.mutations.abandon(message);
   }
 
   /**
@@ -1478,51 +805,6 @@ export class ColumnarSession {
           this.#confirmMutation(mutationId);
   }
 
-  /**
-   * Settles every read the newest state has not moved past, drops the ones
-   * nobody wants, and asks for another frame for the rest.
-   */
-  #settleReads(published: Readonly<Record<string, number>>): void {
-    for (const subscription of this.#reading)
-      if (!subscription.wanted) {
-        subscription.drop();
-        this.#reading.delete(subscription);
-      } else if (subscription.settle(published))
-        this.#reading.delete(subscription);
-    if (this.#reading.size > 0) this.#frameAgain = true;
-  }
-
-  release(subscription: QuerySubscription): void {
-    if (this.#subscriptions.get(subscription.key) === subscription) {
-      this.#subscriptions.delete(subscription.key);
-      this.#released.set(subscription.key, subscription);
-      for (const key of this.#released.keys()) {
-        if (this.#released.size <= RELEASED_SUBSCRIPTIONS) break;
-        this.#released.delete(key);
-      }
-    }
-    // Nobody is left to read the frame's rows, so the worker stops computing
-    // them and gives back their share of the query pool.
-    const frame = this.#frame;
-    if (frame?.members.every((member) => !member.wanted))
-      frame.controller.abort();
-  }
-
-  /**
-   * Puts a released subscription back among the ones publications re-run,
-   * and says whether its rows are older than the state last published.
-   */
-  retain(subscription: QuerySubscription): boolean {
-    if (this.#closed) return false;
-    this.#released.delete(subscription.key);
-    this.#subscriptions.set(subscription.key, subscription);
-    const activation = this.#activation;
-    return (
-      activation !== undefined &&
-      subscription.isStale(activation.state.collectionGenerations)
-    );
-  }
-
   async #execute<Answer>(
     activation: Activation,
     run: (engine: EngineWorkerClient) => Promise<Answer>,
@@ -1531,10 +813,10 @@ export class ColumnarSession {
     try {
       answer = await run(activation.engine);
     } catch (error) {
-      if (this.#activation !== activation) throw cancelled("query");
+      if (this.#readable() !== activation) throw cancelled("query");
       throw queryError(error);
     }
-    if (this.#activation !== activation) throw cancelled("query");
+    if (this.#readable() !== activation) throw cancelled("query");
     return answer;
   }
 
@@ -1543,12 +825,15 @@ export class ColumnarSession {
       throw new SyncError("CLOSED", "client", "none", "the client is closed");
   }
 
-  async #ready(signal: AbortSignal | undefined): Promise<Activation> {
+  async #ready(
+    signal: AbortSignal | undefined,
+    mode: "read" | "live" = "live",
+  ): Promise<Activation> {
     while (true) {
       this.#assertOpen();
       if (signal && isAbortSignalAborted(signal))
         throw new SyncError("CANCELLED", "query", "none", "query cancelled");
-      const activation = this.#activation;
+      const activation = mode === "read" ? this.#readable() : this.#activation;
       if (activation) return activation;
       const status = this.#status;
       if (status.state === "error" || status.state === "locked")
@@ -1561,7 +846,19 @@ export class ColumnarSession {
           "reset",
           "the session has no activation in flight",
         );
-      await pending;
+      // auth() and a replacement worker can both be waiting indefinitely.
+      // Recheck the caller and the current epoch as soon as either changes.
+      const wake = signal
+        ? AbortSignal.any([signal, this.#epoch.signal])
+        : this.#epoch.signal;
+      const interrupted: PromiseWithResolvers<void> = Promise.withResolvers();
+      const resume = () => interrupted.resolve();
+      wake.addEventListener("abort", resume, { once: true });
+      try {
+        await Promise.race([pending, interrupted.promise]);
+      } finally {
+        wake.removeEventListener("abort", resume);
+      }
     }
   }
 
@@ -1570,62 +867,73 @@ export class ColumnarSession {
     this.#listeners.notify();
   }
 
-  #start(epoch: AbortSignal): void {
-    const attempt = this.#activate(epoch).then(
-      (activation) => {
-        if (epoch.aborted) {
-          void teardownActivation(activation);
-          return;
-        }
-        if (activation.failure !== undefined) {
-          // The change stream failed on the fence's own turn, before this
-          // handler ran.
-          void teardownActivation(activation);
-          const reported = this.#rebuildOrReport(
-            activationError(activation.failure),
+  async #load(
+    epoch: AbortSignal,
+    rebuilding: boolean,
+    retry?: Replan,
+  ): Promise<void> {
+    let activation: Activation | undefined;
+    let changed: ReturnType<QueryFrames["install"]>;
+    try {
+      activation = await this.#activate(epoch, retry);
+      // Private batches can advance the worker while it reads. Check the
+      // answer and publish on the same turn, including any returning views.
+      do {
+        epoch.throwIfAborted();
+        if (activation.failure !== undefined) throw activation.failure;
+        if (!rebuilding) break;
+        const frame = await this.#queries.prepare(activation, epoch);
+        epoch.throwIfAborted();
+        if (activation.failure !== undefined) throw activation.failure;
+        if (activation.grant.expiresAt <= Date.now())
+          throw new SyncError(
+            "AUTHORIZATION_EXPIRED",
+            "auth",
+            "reset",
+            "the replacement plan expired while preparing its queries",
           );
-          if (reported) this.#settle(reported);
-          return;
+        changed = this.#queries.install(activation, frame);
+      } while (!changed);
+    } catch (error) {
+      if (activation) void teardownActivation(activation);
+      if (epoch.aborted) return;
+      if (error instanceof Replan && !retry) {
+        mark("artifact:replan");
+        if (this.#snapshotExpiry) {
+          this.#snapshotExpiry.abort();
+          this.#snapshotExpiry = undefined;
+          this.#setStatus({ state: "initializing" });
         }
-        // An authorized plan is live again: whatever revoked or expired the
-        // previous one is behind it.
-        this.#recovering = undefined;
-        this.#activation = activation;
-        this.#rerun(activation, true);
-        mark("ready");
-        this.#setStatus({ state: "ready" });
-        void this.#keepRenewing(activation);
-      },
-      (error: unknown) => {
         if (epoch.aborted) return;
-        if (error instanceof PlanOutlived && this.#replanned !== epoch) {
-          // A fresh grant and plan, and so a fresh capability: a plan
-          // expires no later than the grant it was issued under.
-          this.#replanned = epoch;
-          mark("artifact:replan");
-          this.#start(epoch);
-          // This attempt settles with the new one, so a reset() or rebuild
-          // awaiting it waits for the activation that replaced it.
-          return this.#pending;
-        }
-        const reported = this.#rebuildOrReport(
-          activationError(error instanceof PlanOutlived ? error.error : error),
-        );
-        if (reported) this.#settle(reported);
-      },
-    );
-    this.#pending = attempt;
+        return this.#load(epoch, rebuilding, error);
+      }
+      const reported = this.#rebuildOrReport(
+        activationError(
+          activation?.failure ??
+            (error instanceof Replan ? error.error : error),
+        ),
+      );
+      if (reported) {
+        this.#retirePrevious();
+        this.#settle(reported);
+      }
+      return;
+    }
+    this.#recovering = undefined;
+    this.#activation = activation;
+    if (!changed) this.#queries.rerun(activation, true);
+    this.#retirePrevious();
+    mark("ready");
+    this.#setStatus({ state: "ready" });
+    if (changed)
+      for (const member of changed) {
+        if (epoch.aborted) return;
+        member.notify();
+      }
+    if (!epoch.aborted) void this.#keepRenewing(activation);
   }
 
-  /**
-   * Starts a rebuild for `RESNAPSHOT_REQUIRED`, `AUTHORIZATION_REVOKED` or
-   * `AUTHORIZATION_EXPIRED` and returns `undefined`. Any other error, or one of
-   * those once the window's rebuild budget is spent, is returned for the
-   * caller to report, a spent budget with recovery `reset`. A revocation discards the revoked scope's rows before
-   * rebuilding; an expiry keeps painting them until the rebuilt mount replaces
-   * them, since they were authorized when they arrived. A rebuild after either
-   * authorization code that then fails locks the session.
-   */
+  /** Start recovery within the retry budget, or return the error to report. */
   #rebuildOrReport(error: SyncError): SyncError | undefined {
     const revoked = error.code === "AUTHORIZATION_REVOKED";
     const expired = error.code === "AUTHORIZATION_EXPIRED";
@@ -1651,27 +959,8 @@ export class ColumnarSession {
     this.#rebuilds += 1;
     if (revoked) this.#recovering = "revoked";
     else if (expired) this.#recovering ??= "expired";
-    void this.#restart(
-      revoked ? REVOKED_ABANDON_MESSAGE : REBUILD_ABANDON_MESSAGE,
-      revoked,
-    );
+    void this.#restart(revoked ? "revoked" : expired ? "expired" : "snapshot");
     return undefined;
-  }
-
-  /**
-   * Publishes `loading` to every subscription, so the synchronous
-   * `getSnapshot()` stops returning the revoked scope's rows on the turn the
-   * barrier arrived. Rows already returned to application code cannot be
-   * retracted.
-   */
-  #discardResidentQueryState(): void {
-    for (const subscription of this.#resident()) subscription.publish(LOADING);
-    this.#released.clear();
-  }
-
-  /** Every subscription a query can still be served from. */
-  #resident(): QuerySubscription[] {
-    return [...this.#subscriptions.values(), ...this.#released.values()];
   }
 
   /**
@@ -1701,7 +990,7 @@ export class ColumnarSession {
     const activation = this.#activation;
     this.#eraseStoredRows();
     this.#recovering = undefined;
-    this.#nextEpoch();
+    const epoch = this.#nextEpoch();
     this.#activation = undefined;
     this.#pending = undefined;
     const error = new SyncError(
@@ -1711,11 +1000,10 @@ export class ColumnarSession {
       `${reason === "revoked" ? "this session's authorization generation was revoked" : "this session's grant expired"} and auth() did not yield a grant the server accepts; the session is locked until reset() (${cause.message})`,
       { cause },
     );
+    this.#status = { state: "locked", reason, error };
+    this.#queries.discard(error);
     this.#abandonPendingMutations(LOCKED_ABANDON_MESSAGE);
-    for (const subscription of this.#resident())
-      subscription.publish(Object.freeze({ status: "error", error }));
-    this.#released.clear();
-    this.#setStatus({ state: "locked", reason, error });
+    if (!epoch.aborted) this.#listeners.notify();
     if (activation) void teardownActivation(activation);
   }
 
@@ -1732,24 +1020,6 @@ export class ColumnarSession {
       `the session failed before the canonical echo (${error.code}); the mutation may have committed`,
     );
     if (activation) void teardownActivation(activation);
-  }
-
-  #rerun(activation: Activation, everything: boolean): void {
-    if (everything) {
-      for (const subscription of [...this.#resident(), ...this.#reading])
-        subscription.forget();
-      this.#released.clear();
-      this.#shown = undefined;
-    }
-    for (const subscription of this.#subscriptions.values())
-      if (
-        subscription.listenerCount > 0 &&
-        subscription.isStale(activation.state.collectionGenerations)
-      )
-        void subscription.run();
-    // Where no read the page listens to moved, no frame follows, and the
-    // page shows this state already.
-    if (!this.#framing) this.#show(activation.state.collectionGenerations);
   }
 
   /**
@@ -1792,7 +1062,7 @@ export class ColumnarSession {
   }: PublishedBatch): void {
     for (const mutationId of applied.acknowledgedMutationIds)
       this.#confirmMutation(mutationId);
-    this.#rerun(activation, false);
+    this.#queries.rerun(activation);
     for (const listener of [...this.#publicationListeners]) {
       if (this.#activation !== activation) return;
       try {
@@ -1910,6 +1180,7 @@ export class ColumnarSession {
     transport: ReturnType<typeof artifactTransportProfile>,
     epoch: AbortSignal,
     adopted: Promise<Response> | undefined,
+    newestCut: boolean,
   ): Promise<BootstrapPlan> {
     let preparingSince: number | undefined;
     // An adopted request is the first attempt; every later one is the
@@ -1932,7 +1203,7 @@ export class ColumnarSession {
           clientHeapReserveBytes: this.#options.clientHeapReserveBytes,
           clientInstanceId: this.#clientInstanceId,
           deviceId: this.#deviceId,
-          held: this.#held(),
+          held: newestCut ? undefined : this.#held(),
         });
       } catch (error) {
         if (error instanceof ArtifactPreparingError) {
@@ -1967,7 +1238,7 @@ export class ColumnarSession {
     }
   }
 
-  async #activate(epoch: AbortSignal): Promise<Activation> {
+  async #activate(epoch: AbortSignal, retry?: Replan): Promise<Activation> {
     const started = this.#started;
     this.#started = undefined;
     mark("activate");
@@ -1989,7 +1260,7 @@ export class ColumnarSession {
     const closeHashers = (): void => hashers.close();
     epoch.addEventListener("abort", closeHashers, { once: true });
     try {
-      return await this.#mount(epoch, auth, transport, hashers, adopted);
+      return await this.#mount(epoch, auth, transport, hashers, adopted, retry);
     } finally {
       epoch.removeEventListener("abort", closeHashers);
       hashers.close();
@@ -2143,6 +1414,7 @@ export class ColumnarSession {
     transport: ReturnType<typeof artifactTransportProfile>,
     hashers: ArtifactHashers,
     adopted: Promise<Response> | undefined,
+    retry?: Replan,
   ): Promise<Activation> {
     mark("bootstrap:request");
     const plan = await this.#requestPlan(
@@ -2150,6 +1422,7 @@ export class ColumnarSession {
       transport,
       epoch,
       adopted,
+      retry?.exhaustedCut !== undefined,
     );
     mark("bootstrap:plan");
     epoch.throwIfAborted();
@@ -2161,6 +1434,7 @@ export class ColumnarSession {
       contract: planContract,
       enumLabels,
     } = bindColumnarPlan(this.#collections, plan);
+    if (retry?.exhaustedCut === artifact.snapshotCursor) throw retry.error;
     // With no key configured, the mount refuses every barrier.
     const contract = this.#options.grantVerificationKey
       ? {
@@ -2175,9 +1449,25 @@ export class ColumnarSession {
         "none",
         `the working set needs a memoryBudgetBytes of at least ${String(plan.memory.minimumSafeBudgetBytes)}; this client has ${String(this.#options.memoryBudgetBytes)}`,
       );
+    const previous = this.#previous;
+    if (previous) {
+      if (
+        previous.budgetBytes <=
+          this.#options.memoryBudgetBytes -
+            plan.memory.minimumSafeBudgetBytes &&
+        previous.grant.expiresAt > Date.now() &&
+        sameSourceAndScope(previous.plan, plan)
+      ) {
+        void this.#expireSnapshot(previous);
+        this.#setStatus({ state: "initializing", servingSnapshot: true });
+        epoch.throwIfAborted();
+      } else {
+        this.#retirePrevious();
+      }
+    }
     const capacity = {
       capacityBytes: this.#options.memoryBudgetBytes,
-      residentBytes: 0,
+      residentBytes: this.#previous?.budgetBytes ?? 0,
       standbyBytes: 0,
       safetyBytes:
         plan.memory.queryResultReserveBytes +
@@ -2192,7 +1482,7 @@ export class ColumnarSession {
     // The plan bound every table start to the artifact's snapshot cursor, and
     // the catch-up from there to the fence asks for its first batches as soon
     // as the change stream's module has loaded, so that its round trip
-    // overlaps the open. Nothing is read from it before the mount opened.
+    // overlaps the stored copy lookup as well as the open.
     const snapshotCursor = encoder.encode(artifact.snapshotCursor);
     // The change stream names every table the artifact serves, those the
     // page reads and those it ignores.
@@ -2251,19 +1541,67 @@ export class ColumnarSession {
     // `brotli-large-window` or `packed-brotli-large-window`. No other plan
     // spawns one.
     let decoder: ArtifactDecoder | undefined;
-    let refusal: { readonly error: unknown } | undefined;
-    const refuse = (error: unknown): void => {
-      refusal ??= { error };
+    let refusal:
+      { readonly error: unknown; readonly ofRows: boolean } | undefined;
+    const refuse = (error: unknown, ofRows = true): void => {
+      refusal ??= { error, ofRows };
       download.abort();
       hashers.fail(error);
       decoder?.close();
     };
-    hashers.failed.catch(refuse);
-    receiving.opened.catch(refuse);
+    hashers.failed.catch((error: unknown) => refuse(error));
+    receiving.opened.catch((error: unknown) => refuse(error));
+    let activation: Activation | undefined;
+    let live: ColumnarLiveSession | undefined;
+    const connecting = awaitedLater(
+      Promise.all([liveModule, sent]).then(
+        ([{ ColumnarLiveSession, CatchUpLimitError }, pending]) => {
+          catchUp.signal.throwIfAborted();
+          const session = new ColumnarLiveSession(engine, {
+            ...changeRequest,
+            ...(pending ? { sent: pending } : {}),
+            // A new mount has no optimistic writes until it is published.
+            pendingMutationIds: () =>
+              activation?.state.pendingMutationIds ?? [],
+            onPublished: (applied) => {
+              if (!activation) throw new Error("change applied before open");
+              if (this.#activation === activation) this.published(applied);
+              else recordPublication(activation, applied);
+            },
+            onFailed: (error) => {
+              // Until then, `session.live` ends the load.
+              if (!activation) return;
+              if (this.#activation !== activation) {
+                activation.failure = error;
+                activation.engine.close();
+                return;
+              }
+              const reported = this.#rebuildOrReport(activationError(error));
+              if (reported) this.#fail(reported);
+            },
+          });
+          live = session;
+          // A catch-up that fails ends the load at once, open or not, so a
+          // revocation never waits behind the rest of the download.
+          session.live.catch((error: unknown) => {
+            if (catchUp.signal.aborted) return;
+            refuse(
+              error instanceof CatchUpLimitError
+                ? new Replan(activationError(error), artifact.snapshotCursor)
+                : error,
+              false,
+            );
+          });
+          if (pending) session.start();
+          return session;
+        },
+      ),
+    );
     const abandon = (): void => {
       download.abort();
       decoder?.close();
       catchUp.abort();
+      live?.stop();
     };
     epoch.addEventListener("abort", abandon, { once: true });
     try {
@@ -2365,8 +1703,7 @@ export class ColumnarSession {
           // The server no longer honours the plan's capability, so the load
           // goes back to `auth()` and the bootstrap, which refuses a revoked
           // grant before it names any URL.
-          if (error instanceof ArtifactCapabilityError)
-            throw new PlanOutlived(error);
+          if (error instanceof ArtifactCapabilityError) throw new Replan(error);
           const delayMs = BOOTSTRAP_RETRY_DELAYS_MS[attempt];
           if (
             refusal ||
@@ -2380,7 +1717,7 @@ export class ColumnarSession {
           // is. A retry that would go out at or after that goes back to the
           // bootstrap instead.
           if (Date.now() + delayMs >= Date.parse(plan.expiresAt))
-            throw new PlanOutlived(error);
+            throw new Replan(error);
           // A harness keeps the first mark of each name, so this mark and
           // `artifact:replan` show that the load asked again.
           mark(`artifact:retry:${attempt + 1}`);
@@ -2405,9 +1742,6 @@ export class ColumnarSession {
           "reset",
           "the mount opened away from the artifact's snapshot cursor",
         );
-      const { ColumnarLiveSession } = await liveModule;
-      mark("live:module");
-      epoch.throwIfAborted();
       // What each collection's mutations encode against, fixed here so a
       // reset cannot encode one activation's row against another's schema.
       const tables = new Map<string, MutationTable>();
@@ -2425,8 +1759,9 @@ export class ColumnarSession {
       // activation fence, and the activation resolves only once the mount
       // stands on the fence, so the artifact's cut is never read as live
       // state.
-      const activation: Activation = {
+      activation = {
         engine,
+        budgetBytes: plan.memory.minimumSafeBudgetBytes,
         state,
         cursor: artifact.snapshotCursor,
         failure: undefined,
@@ -2441,45 +1776,17 @@ export class ColumnarSession {
         renewal: new AbortController(),
         tables,
       };
-      const pending = await sent;
-      const live = new ColumnarLiveSession(engine, {
-        ...changeRequest,
-        cursor: state.cursor,
-        ...(pending ? { sent: pending } : {}),
-        // Every poll names the deltas this mount still holds, so the server
-        // can acknowledge them on the echo.
-        pendingMutationIds: () => activation.state.pendingMutationIds,
-        // A batch always moves this activation's own record, and reaches the
-        // subscriptions only once the session adopted the activation.
-        onPublished: (applied) => {
-          if (this.#activation === activation) this.published(applied);
-          else recordPublication(activation, applied);
-        },
-        onFailed: (error) => {
-          if (this.#activation !== activation) {
-            activation.failure = error;
-            return;
-          }
-          // A mount that can no longer be advanced is rebuilt.
-          const reported = this.#rebuildOrReport(activationError(error));
-          if (reported) this.#fail(reported);
-        },
-      });
-      activation.live = live;
-      live.start();
-      // The epoch ending stops the change stream, which ends the wait for the
-      // fence.
-      const stopLive = (): void => live.stop();
-      epoch.addEventListener("abort", stopLive, { once: true });
-      try {
-        await live.live;
-      } finally {
-        epoch.removeEventListener("abort", stopLive);
-      }
+      const session = await connecting;
+      mark("live:module");
+      epoch.throwIfAborted();
+      activation.live = session;
+      if (session.status.failure === null) session.start();
+      await session.live;
       if (writer) this.#keep(writer, artifact.decodedSha256);
       return activation;
     } catch (error) {
       catchUp.abort();
+      live?.stop();
       if (writer) {
         writer.abandon();
         this.#storing.delete(writer);
@@ -2488,12 +1795,10 @@ export class ColumnarSession {
       // opened away from the artifact's cut, are not kept for the next load.
       if (
         copy &&
-        (refusal ||
+        (refusal?.ofRows ||
           (error instanceof SyncError && error.code === "INTEGRITY_FAILED"))
       )
         await this.#store.erase().catch(() => undefined);
-      // `live` rejects only once the change stream stopped or failed, so the
-      // engine is all that is left to release.
       engine.close();
       throw refusal ? refusal.error : error;
     } finally {
@@ -2502,14 +1807,4 @@ export class ColumnarSession {
       copy?.release();
     }
   }
-}
-
-/** Whether `state` is past `than` in some collection. */
-function ahead(
-  state: Readonly<Record<string, number>>,
-  than: Readonly<Record<string, number>>,
-): boolean {
-  return Object.entries(state).some(
-    ([collection, generation]) => generation > (than[collection] ?? -1),
-  );
 }
