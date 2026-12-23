@@ -47,7 +47,7 @@ use source_control::{
     inspect_source, ActivatedSource, EnrollmentRequirements, QualifiedTable, SchemaRegistry,
 };
 use sync_types::{ArtifactId, CursorCodec, SourceEpoch, SourceId};
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::{error::SqlState, Client, NoTls};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -580,24 +580,17 @@ impl CutMirror {
     }
 }
 
-/// An aborted mirror's backend can hold the slot for a moment after its
-/// client is dropped.
+/// An aborted mirror's last query can still take the slot, even after the slot
+/// reads as inactive, so the drop itself is what is retried.
 async fn drop_slot(control: &Client, slot: &str) {
     for _ in 0..100 {
-        let active: bool = control
-            .query_one(
-                "SELECT active FROM pg_catalog.pg_replication_slots WHERE slot_name = $1",
-                &[&slot],
-            )
+        match control
+            .query_one("SELECT pg_catalog.pg_drop_replication_slot($1)", &[&slot])
             .await
-            .unwrap()
-            .get(0);
-        if !active {
-            control
-                .query_one("SELECT pg_catalog.pg_drop_replication_slot($1)", &[&slot])
-                .await
-                .unwrap();
-            return;
+        {
+            Ok(_) => return,
+            Err(error) if error.code() == Some(&SqlState::OBJECT_IN_USE) => {}
+            Err(error) => panic!("cannot drop persistent slot {slot}: {error:?}"),
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
