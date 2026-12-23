@@ -137,6 +137,17 @@ interface RunOutcome {
   readonly restoreRefusedWithoutTheObjectHalf: string;
 }
 
+/**
+ * Whether the server took the page's write: `already_canonical` when the
+ * change stream brought the commit back before the write's own answer.
+ */
+function accepted(write: { readonly state: string }): boolean {
+  return (
+    write.state === "awaiting_canonical_echo" ||
+    write.state === "already_canonical"
+  );
+}
+
 function hex(bytes: number): string {
   return randomBytes(bytes).toString("hex");
 }
@@ -1140,11 +1151,20 @@ async function main(): Promise<RunOutcome> {
     );
     const publishedContainer = compose("ps", "-q", "calque").trim();
     const fromStateFormat = stateFormat();
-    const before = await openPage("/previous/index.html");
+    let before = await openPage("/previous/index.html");
+    let reopened = false;
     const pageState = async () => {
       const state = await before.page.evaluate(() =>
         globalThis.__calqueSelfhostState(),
       );
+      // A container joining the network makes Chrome cut the requests in
+      // flight, and 0.7.0 and before never ask again for a worker's script.
+      if (!reopened && state.failure?.endsWith("worker failed")) {
+        reopened = true;
+        await before.page.context().close();
+        before = await openPage("/previous/index.html");
+        return state;
+      }
       if (state.state === "error")
         throw new Error(
           `the page opened before the upgrade failed: ${state.failure ?? "unknown"}; failed requests: ${JSON.stringify(before.failedRequests)}`,
@@ -1157,11 +1177,7 @@ async function main(): Promise<RunOutcome> {
           globalThis.__calqueSelfhostUpdateTask(taskId, taskTitle),
         [id, title] as const,
       );
-      assert.equal(
-        write.state,
-        "awaiting_canonical_echo",
-        JSON.stringify(write),
-      );
+      assert.ok(accepted(write), JSON.stringify(write));
       await waitFor(
         `the write of task ${String(id)} to become canonical`,
         CHANGE_TIMEOUT_MS,
@@ -1495,9 +1511,8 @@ async function main(): Promise<RunOutcome> {
       ([id, title]) => globalThis.__calqueSelfhostUpdateTask(id, title),
       [1001, renamedTitle] as const,
     );
-    assert.equal(
-      write.state,
-      "awaiting_canonical_echo",
+    assert.ok(
+      accepted(write),
       `the server did not accept the page's write: ${JSON.stringify(write)}`,
     );
     await waitFor(

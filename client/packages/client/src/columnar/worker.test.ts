@@ -74,7 +74,7 @@ describe.each(workers)(
       // A bundler recognises a worker entry only by the literal `new
       // Worker(new URL("…", import.meta.url), …)`. Any other spelling inlines
       // the unbundled entry, whose bare `@calque/worker` import cannot
-      // resolve, and `createSyncClient` fails with "engine worker failed".
+      // resolve, and `createSyncClient` fails with "the engine worker did not load".
       const source = readFileSync(
         new URL("./worker.ts", import.meta.url),
         "utf8",

@@ -251,6 +251,18 @@ describe("engine worker client", () => {
     );
   });
 
+  // Nothing waits on the worker while the load looks for a stored copy, and a
+  // worker whose script did not load answers nothing posted to it later.
+  test("a worker whose script did not load refuses the requests made after it", async () => {
+    const worker = new FakeWorker();
+    const client = new EngineWorkerClient(worker as unknown as Worker);
+    worker.dispatchEvent(new Event("error"));
+    await expect(client.rows("events", 0, 32, ["id"])).rejects.toMatchObject({
+      code: "WORKER_NOT_LOADED",
+      message: "the engine worker did not load",
+    });
+  });
+
   test("returns sealed data query results without row indexes", async () => {
     const worker = new FakeWorker();
     const client = new EngineWorkerClient(worker as unknown as Worker);

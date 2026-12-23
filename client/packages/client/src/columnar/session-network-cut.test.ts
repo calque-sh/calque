@@ -916,4 +916,57 @@ describe("direct-columnar session", () => {
       await client.close();
     });
   });
+
+  describe("a worker whose script the network cut", () => {
+    // The browser fires a bare `error` event at a worker whose script it could
+    // not load, and asks for the script again only for a new worker.
+    const replans = (): number =>
+      performance.getEntriesByName("calque:artifact:replan").length;
+
+    for (const [name, cut] of [
+      ["a hasher worker", ({ hashers }) => hashers.at(-1)],
+      ["the engine worker", ({ workers }) => workers.at(-1)],
+    ] satisfies [
+      string,
+      (
+        made: Pick<
+          ReturnType<typeof makeAttemptedClient>,
+          "hashers" | "workers"
+        >,
+      ) => EventTarget | undefined,
+    ][]) {
+      it(`starts the load over once when it is ${name}`, async () => {
+        performance.clearMarks();
+        let cuts = 0;
+        const made = makeAttemptedClient((inner) => async (input, init) => {
+          if (String(input).endsWith("/artifact-1") && (cuts += 1) === 1)
+            cut(made)?.dispatchEvent(new Event("error"));
+          return inner(input, init);
+        });
+        expect(await settled(made.client)).toEqual({ state: "ready" });
+        expect(made.requests("/v1/bootstrap")).toBe(2);
+        expect(made.workers.map(({ terminated }) => terminated)).toEqual([
+          true,
+          false,
+        ]);
+        expect(replans()).toBe(1);
+        await made.client.close();
+      });
+
+      it(`reports ${name} that did not load the second time either`, async () => {
+        const made = makeAttemptedClient((inner) => async (input, init) => {
+          if (String(input).endsWith("/artifact-1"))
+            cut(made)?.dispatchEvent(new Event("error"));
+          return inner(input, init);
+        });
+        const status = await settled(made.client);
+        expect(status).toMatchObject({
+          state: "error",
+          error: { message: `${name} did not load` },
+        });
+        expect(made.requests("/v1/bootstrap")).toBe(2);
+        await made.client.close();
+      });
+    }
+  });
 });

@@ -15,8 +15,9 @@ export const BOOTSTRAP_RETRY_DELAYS_MS: readonly number[] = Object.freeze([
 ]);
 
 /**
- * A fresh plan can replace an expired capability or shorten an overlong
- * catch-up. Only the latter needs a different snapshot cursor.
+ * A load that starts over, once: a fresh plan can replace an expired
+ * capability or shorten an overlong catch-up, and fresh workers one whose
+ * script did not load. Only the catch-up needs a different snapshot cursor.
  */
 export class Replan {
   readonly error: SyncError;

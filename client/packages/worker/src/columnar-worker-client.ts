@@ -32,6 +32,7 @@ export type {
   ColumnarMountState,
   FrameMember,
 } from "./columnar-worker-protocol.js";
+import { RuntimeError, workerFailure } from "./runtime-error.js";
 export {
   ArtifactHashers,
   HASHER_CREDIT_MS,
@@ -190,6 +191,8 @@ type RequestWithoutId = WorkerRequest extends infer Request
 export class EngineWorkerClient {
   #nextId = 1;
   readonly #pending = new Map<number, Pending>();
+  /** Set once the worker's script did not load: it answers no request. */
+  #notLoaded: RuntimeError | undefined;
   /** The source of the artifact being received, credited as chunks land. */
   #chunks: ArtifactChunkSource | undefined;
 
@@ -210,9 +213,11 @@ export class EngineWorkerClient {
         else pending.reject(workerError(response.error));
       },
     );
-    worker.addEventListener("error", (event) =>
-      this.#failAll(new Error(event.message || "engine worker failed")),
-    );
+    worker.addEventListener("error", (event) => {
+      const failure = workerFailure(event, "the engine worker");
+      if (failure instanceof RuntimeError) this.#notLoaded = failure;
+      this.#failAll(failure);
+    });
     worker.addEventListener("messageerror", () =>
       this.#failAll(new Error("engine worker message could not be decoded")),
     );
@@ -507,6 +512,10 @@ export class EngineWorkerClient {
     return new Promise((resolve, reject) => {
       if (signal?.aborted) {
         reject(new DOMException("The operation was aborted", "AbortError"));
+        return;
+      }
+      if (this.#notLoaded) {
+        reject(this.#notLoaded);
         return;
       }
       const abort = () => {

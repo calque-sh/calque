@@ -4,6 +4,7 @@ import {
   type DecoderRequest,
   type DecoderResponse,
 } from "./columnar-decoder-protocol.js";
+import { workerFailure } from "./runtime-error.js";
 
 /**
  * A decoder worker as the page drives it; a DOM `Worker` fits. Its `message`
@@ -82,11 +83,7 @@ export class ArtifactDecoder {
       this.#receive((event as MessageEvent<DecoderResponse>).data);
     });
     worker.addEventListener("error", (event) => {
-      this.#fail(
-        new Error(
-          (event as Partial<ErrorEvent>).message || "the decoder worker failed",
-        ),
-      );
+      this.#fail(workerFailure(event, "the decoder worker"));
     });
     worker.addEventListener("messageerror", () => {
       this.#fail(new Error("a decoder worker message could not be decoded"));

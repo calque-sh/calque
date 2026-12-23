@@ -214,7 +214,7 @@ describe("the page's decoder", () => {
       },
       (worker: FakeWorker) => {
         worker.dispatchEvent(new Event("error"));
-        return "the decoder worker failed";
+        return "the decoder worker did not load";
       },
       (worker: FakeWorker) => {
         worker.dispatchEvent(new MessageEvent("messageerror"));

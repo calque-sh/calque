@@ -3,6 +3,7 @@ import type {
   HasherFailure,
   HasherRequest,
 } from "./columnar-hasher-protocol.js";
+import { workerFailure } from "./runtime-error.js";
 
 /** The most hasher workers one load spawns. */
 const MAX_HASHERS = 3;
@@ -99,11 +100,7 @@ export class ArtifactHashers {
         );
       });
       worker.addEventListener("error", (event) => {
-        this.fail(
-          new Error(
-            (event as Partial<ErrorEvent>).message || "a hasher worker failed",
-          ),
-        );
+        this.fail(workerFailure(event, "a hasher worker"));
       });
       worker.addEventListener("messageerror", () => {
         this.fail(new Error("a hasher worker message could not be decoded"));

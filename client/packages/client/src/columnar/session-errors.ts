@@ -8,6 +8,11 @@ function errorCode(value: Error | undefined): string | undefined {
     : undefined;
 }
 
+/** Whether `error` is a worker whose script the browser could not load. */
+export function workerNotLoaded(error: unknown): boolean {
+  return error instanceof Error && errorCode(error) === "WORKER_NOT_LOADED";
+}
+
 /** A refusal from the overlay before anything was applied. */
 export function optimismRefused(error: unknown): SyncError {
   const value = error instanceof Error ? error : undefined;

@@ -31,7 +31,9 @@ type RuntimeErrorCode =
    * batch is applied: the mount holds state the barrier retires, so it must
    * suspend and rebuild rather than advance.
    */
-  | "AUTHORIZATION_REVOKED";
+  | "AUTHORIZATION_REVOKED"
+  /** The browser could not load a worker's script, so none of it ran. */
+  | "WORKER_NOT_LOADED";
 
 export class RuntimeError extends Error {
   readonly code: RuntimeErrorCode;
@@ -41,4 +43,16 @@ export class RuntimeError extends Error {
     this.name = "RuntimeError";
     this.code = code;
   }
+}
+
+/**
+ * Why `worker` fired `event`, its `error` event. An exception its script threw
+ * carries a message; a script the browser could not load, as when the network
+ * cut its request, fires a bare event.
+ */
+export function workerFailure(event: Event, worker: string): Error {
+  const { message } = event as Partial<ErrorEvent>;
+  return message
+    ? new Error(message)
+    : new RuntimeError("WORKER_NOT_LOADED", `${worker} did not load`);
 }

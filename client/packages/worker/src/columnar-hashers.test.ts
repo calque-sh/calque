@@ -174,7 +174,7 @@ describe("the page's hasher workers", () => {
       fail: (hasher) => {
         hasher.dispatchEvent(new Event("error"));
       },
-      error: "a hasher worker failed",
+      error: "a hasher worker did not load",
     },
     {
       name: "a messageerror event",

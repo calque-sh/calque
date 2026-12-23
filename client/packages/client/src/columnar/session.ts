@@ -132,6 +132,7 @@ import {
   cancelled,
   optimismRefused,
   queryError,
+  workerNotLoaded,
 } from "./session-errors.js";
 import {
   LOCKED_ABANDON_MESSAGE,
@@ -897,7 +898,10 @@ export class ColumnarSession {
     } catch (error) {
       if (activation) void teardownActivation(activation);
       if (epoch.aborted) return;
-      if (error instanceof Replan && !retry) {
+      const again = workerNotLoaded(error)
+        ? new Replan(activationError(error))
+        : error;
+      if (again instanceof Replan && !retry) {
         mark("artifact:replan");
         if (this.#snapshotExpiry) {
           this.#snapshotExpiry.abort();
@@ -905,7 +909,7 @@ export class ColumnarSession {
           this.#setStatus({ state: "initializing" });
         }
         if (epoch.aborted) return;
-        return this.#load(epoch, rebuilding, error);
+        return this.#load(epoch, rebuilding, again);
       }
       const reported = this.#rebuildOrReport(
         activationError(
@@ -1543,7 +1547,7 @@ export class ColumnarSession {
     let decoder: ArtifactDecoder | undefined;
     let refusal:
       { readonly error: unknown; readonly ofRows: boolean } | undefined;
-    const refuse = (error: unknown, ofRows = true): void => {
+    const refuse = (error: unknown, ofRows = !workerNotLoaded(error)): void => {
       refusal ??= { error, ofRows };
       download.abort();
       hashers.fail(error);

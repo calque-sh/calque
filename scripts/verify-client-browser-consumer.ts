@@ -177,10 +177,45 @@ try {
     if (fault !== undefined) throw new Error(fault);
     hashersPerLoad = hasherCount(evidence.threads);
   }
+  // Chromium reports a worker script whose request the network cut as a bare
+  // `error` event at the worker; the load starts over with new workers.
+  for (const script of [
+    "columnar-browser-worker-entry",
+    "columnar-browser-hasher-entry",
+  ]) {
+    let cuts = 0;
+    // Cut in the browser: Chromium itself sends a request again when a kept
+    // connection drops under it, so a cut at the server may not reach the page.
+    await page.route(
+      `**/${script}*`,
+      async (route) => {
+        cuts += 1;
+        await route.abort("connectionreset");
+      },
+      { times: 1 },
+    );
+    await page.goto(`http://127.0.0.1:${address.port}/?cut=${script}`, {
+      waitUntil: "load",
+    });
+    await page.waitForFunction(
+      () => Object.hasOwn(globalThis, "__calqueConsumerResult"),
+      undefined,
+      { timeout: 60_000 },
+    );
+    const { result, replans } = await page.evaluate(() => ({
+      result: globalThis.__calqueConsumerResult,
+      replans: performance.getEntriesByName("calque:artifact:replan").length,
+    }));
+    if (cuts !== 1 || !result?.ok || replans !== 1)
+      throw new Error(
+        `a load whose ${script} request was cut did not start over once: ${JSON.stringify({ result, replans, cuts })}`,
+      );
+  }
   process.stdout.write(
     [
       "Client browser consumer lifecycle: PASS (create -> ready -> reset -> ready -> close, x2)",
       "Client browser consumer native artifact decode: PASS (identity, zstd)",
+      "Client browser consumer cut worker script: PASS (engine, hasher; each load started over once)",
       "Client browser consumer collection-less schema refusal: PASS (createSyncClient throws a TypeError)",
       `Client browser consumer worker ownership: PASS (2 generations, 2 owned engine workers and ${String(2 * hashersPerLoad)} hashers terminated, x2)`,
       `Client browser consumer verification: PASS (2 representations; create -> ready -> reset -> ready -> close; ${String(2 + 2 * hashersPerLoad)} owned workers terminated each)`,

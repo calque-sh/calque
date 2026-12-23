@@ -209,6 +209,29 @@ describe("the rows a page keeps between visits", () => {
     await made.client.close();
   });
 
+  it("are kept, and read, when a worker's script did not load the first time", async () => {
+    const store = storeHolding(patternBytes(ARTIFACT_BYTES));
+    let bootstraps = 0;
+    const made = makeClient(
+      keyedPlan(),
+      undefined,
+      undefined,
+      (inner) => async (input, init) => {
+        if (String(input).endsWith("/v1/bootstrap") && (bootstraps += 1) === 1)
+          made.hashers[0]?.dispatchEvent(new Event("error"));
+        return inner(input, init);
+      },
+      {},
+      store,
+    );
+    expect(await settled(made.client)).toEqual({ state: "ready" });
+
+    expect(bootstraps).toBe(2);
+    expect(artifactRequests(made.fetcher)).toBe(0);
+    expect(store.erasures).toBe(0);
+    await made.client.close();
+  });
+
   it("are read by the next load after a re-encode published their cut under a new id", async () => {
     const store = new FakeRowStore();
     const first = makeClient(
