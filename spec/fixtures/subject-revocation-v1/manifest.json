@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "wire": {
+    "artifact": "subject revocation v1: the order that ends every grant one subject was issued until now",
+    "framing": "base64url(payload).base64url(ed25519-signature), unpadded",
+    "signing_domains": ["calque.subject-revocation.v1\\0"],
+    "producers": ["rust", "node"],
+    "note": "Signed with ../dataset-grant-v1/test-only-grant-key.pk8 under keyId grant-vectors-key. Ed25519 is deterministic, so both producers must write these bytes."
+  },
+  "fixtures": [
+    {
+      "file": "order.payload.json",
+      "bytes": 160,
+      "sha256": "99c63628d1690871f585c88019e61c91760eb4db5c8c36ee0d2e0c28659367f2",
+      "coverage": [
+        "a subject of non-ASCII UTF-8",
+        "a validity window of exactly MAX_SUBJECT_REVOCATION_LIFETIME_SECONDS",
+        "the exact bytes dataset-grant-issuer serializes"
+      ]
+    },
+    {
+      "file": "order.token",
+      "bytes": 301,
+      "sha256": "914af73fbf5f56eddbf8a9374d9d4a3c5b412ab28e8d5e629712a6a637072fcc",
+      "signs": "order.payload.json",
+      "key": "../dataset-grant-v1/test-only-grant-key.pk8",
+      "coverage": [
+        "the exact order for order.payload.json",
+        "verifies one second after issue"
+      ]
+    }
+  ]
+}

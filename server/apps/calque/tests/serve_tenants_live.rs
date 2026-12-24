@@ -57,6 +57,7 @@ const CHANGE_CONTENT_TYPE: &str = "application/vnd.calque.change.v1+protobuf";
 /// The most decoded bytes one tenant may hold in these tests: the small
 /// tenants fit, the large one does not.
 const TENANT_BOUND_BYTES: u64 = 256 * 1024;
+const MEMBER: &str = "tenant-member";
 const SMALL_TENANT: i64 = 1;
 const OTHER_TENANT: i64 = 2;
 const EMPTY_TENANT: i64 = 3;
@@ -184,9 +185,18 @@ impl Fixture {
         let attributes = tenant
             .map(|tenant| BTreeMap::from([("tenant_id".to_owned(), tenant)]))
             .unwrap_or_default();
+        self.grant_of(MEMBER, attributes, generation)
+    }
+
+    fn grant_of(
+        &self,
+        subject: &str,
+        attributes: BTreeMap<String, GrantAttributeValue>,
+        generation: u64,
+    ) -> String {
         self.issuer
             .issue_with_commands(
-                "tenant-member".to_owned(),
+                subject.to_owned(),
                 attributes,
                 vec![GrantCommandCapability {
                     collection: self.table("tasks"),
@@ -1043,6 +1053,8 @@ fn change_request(plan: &Plan, from: &str) -> change::ChangeRequest {
 /// One change response as this test reads it.
 #[derive(Debug, Default)]
 struct Batch {
+    /// Every response body, as the page received it.
+    bytes: Vec<u8>,
     /// Every text an inserted or updated row carried, in delivery order.
     texts: Vec<String>,
     /// Every operation's table and kind, in delivery order.
@@ -1096,7 +1108,16 @@ fn send(port: u16, request: &change::ChangeRequest) -> (u16, Batch) {
             _ => {}
         }
     }
+    batch.bytes = response.body;
     (response.status, batch)
+}
+
+/// Whether `batch` deletes a row.
+fn deletes(batch: &Batch) -> bool {
+    batch
+        .operations
+        .iter()
+        .any(|(_, kind)| *kind == OperationKind::DeleteByKey as i32)
 }
 
 /// Polls `plan` from `from` until it is at the durable head, and returns every
@@ -1111,6 +1132,19 @@ fn drain(port: u16, plan: &Plan, from: &str) -> (Vec<String>, String) {
 /// carries `text` if there is one, and returns everything delivered on the way
 /// and the cursor it ended at, or the status and error code of a refusal.
 fn follow(port: u16, plan: &Plan, from: &str, text: Option<&str>) -> Result<Batch, (u16, i32)> {
+    follow_until(port, plan, from, |followed| match text {
+        None => followed.up_to_date,
+        Some(text) => followed.texts.iter().any(|delivered| delivered == text),
+    })
+}
+
+/// [`follow`] until `done` says so of everything delivered so far.
+fn follow_until(
+    port: u16,
+    plan: &Plan,
+    from: &str,
+    done: impl Fn(&Batch) -> bool,
+) -> Result<Batch, (u16, i32)> {
     let deadline = Instant::now() + DELIVERY_TIMEOUT;
     let mut followed = Batch {
         through: from.to_owned(),
@@ -1124,18 +1158,17 @@ fn follow(port: u16, plan: &Plan, from: &str, text: Option<&str>) -> Result<Batc
         assert_eq!(status, 200, "a poll was refused: {batch:?}");
         followed.texts.extend(batch.texts);
         followed.operations.extend(batch.operations);
+        followed.bytes.extend(batch.bytes);
         followed.through = batch.through;
-        let done = match text {
-            None => batch.up_to_date,
-            Some(text) => followed.texts.iter().any(|delivered| delivered == text),
-        };
-        if done {
+        followed.up_to_date = batch.up_to_date;
+        if done(&followed) {
             return Ok(followed);
         }
         assert!(
             Instant::now() < deadline,
-            "the plan never reached {}",
-            text.unwrap_or("the head")
+            "the plan never got there: {:?} {:?}",
+            followed.texts,
+            followed.operations
         );
         if batch.up_to_date {
             std::thread::sleep(Duration::from_millis(50));
@@ -1158,25 +1191,6 @@ fn wait_for(port: u16, plan: &Plan, from: &str, text: &str) -> String {
         assert!(
             Instant::now() < deadline,
             "{text} was not delivered within {DELIVERY_TIMEOUT:?}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// Polls `plan` from `from` until the change endpoint refuses it, and returns
-/// the status and the error code.
-fn wait_for_refusal(port: u16, plan: &Plan, from: &str) -> (u16, i32) {
-    let deadline = Instant::now() + DELIVERY_TIMEOUT;
-    let mut cursor = from.to_owned();
-    loop {
-        let (status, batch) = poll(port, plan, &cursor);
-        if let Some(code) = batch.error {
-            return (status, code);
-        }
-        cursor = batch.through;
-        assert!(
-            Instant::now() < deadline,
-            "the plan was not refused within {DELIVERY_TIMEOUT:?}"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1528,7 +1542,8 @@ fn isolation(keys: Keys) {
         1,
         "borrowed",
     );
-    assert_eq!(borrowed.status, 403, "{}", borrowed.text());
+    assert_eq!(borrowed.status, 401, "{}", borrowed.text());
+    assert_eq!(borrowed.text(), "PLAN_ENDED");
     let small_head = wait_for(port, &small, &small_head, "tenant-1-only renamed");
     assert_eq!(
         fixture.title_of(OTHER_TENANT, 1).as_deref(),
@@ -1561,24 +1576,21 @@ fn isolation(keys: Keys) {
     assert_only_tenant(port, &refreshed, Some(OTHER_TENANT));
     let _ = other_head;
 
-    // A row that moves between tenants is a rebuild boundary for both.
+    // A row that moves between tenants reaches both open pages, as a delete
+    // and an insert.
     let (_, other_head) = drain(port, &refreshed, &refreshed.activation_cursor);
     fixture.execute(&format!(
         "UPDATE {} SET tenant_id = 2, title = 'tenant-2-only moved' WHERE tenant_id = 1 AND id = 5",
         fixture.table("tasks"),
     ));
-    for (plan, from) in [(&small, &small_head), (&refreshed, &other_head)] {
-        let (status, code) = wait_for_refusal(port, plan, from);
-        assert_eq!(status, 409);
-        assert_eq!(code, StreamErrorCode::PartitionMoved as i32);
-    }
+    wait_for(port, &refreshed, &other_head, "tenant-2-only moved");
+    let left = follow_until(port, &small, &small_head, deletes).unwrap();
+    assert!(!holds(&left.bytes, "tenant-2-only"));
+    // The ratio may refresh either tenant here; the move retires neither.
+    assert_eq!(serving.logged(&["a row moved into the tenant"]), 0);
     let (small_after, _) = bootstrap(&fixture, port, &small_grant);
-    assert_ne!(small_after.artifact_id, small.artifact_id);
-    assert_eq!(small_after.rows(&tasks), 4);
     assert_only_tenant(port, &small_after, Some(SMALL_TENANT));
     let (other_after, _) = bootstrap(&fixture, port, &other_grant);
-    assert_ne!(other_after.artifact_id, refreshed.artifact_id);
-    assert_eq!(other_after.rows(&tasks), 6);
     assert_only_tenant(port, &other_after, Some(OTHER_TENANT));
 
     // Every open is recorded, cold or warm, with the size served.
@@ -1697,10 +1709,11 @@ fn a_grant_naming_two_tenants_holds_and_receives_the_rows_of_both() {
     assert!(!accepted(&foreign), "a third tenant's row was written");
     // A grant of one of the two cannot write through the plan of both.
     let borrowed = rename(&fixture, port, &both, &small_grant, SMALL_TENANT, 1, "x");
-    assert_eq!(borrowed.status, 403, "{}", borrowed.text());
+    assert_eq!(borrowed.status, 401, "{}", borrowed.text());
+    assert_eq!(borrowed.text(), "PLAN_ENDED");
 
     // A row that moves between the two stays in the page that holds both, and
-    // is a rebuild boundary for the page that holds one.
+    // leaves the page that holds the first alone.
     let head = wait_for(port, &both, &live.through, "tenant-2-only by both");
     fixture.execute(&format!(
         "UPDATE {} SET tenant_id = 2, id = 300, title = 'tenant-2-only moved'
@@ -1708,35 +1721,28 @@ fn a_grant_naming_two_tenants_holds_and_receives_the_rows_of_both() {
         fixture.table("tasks"),
     ));
     let head = wait_for(port, &both, &head, "tenant-2-only moved");
-    let (status, code) = wait_for_refusal(port, &small, &small_head);
-    assert_eq!(status, 409);
-    assert_eq!(code, StreamErrorCode::PartitionMoved as i32);
+    let left = follow_until(port, &small, &small_head, deletes).unwrap();
+    assert!(!holds(&left.bytes, "tenant-2-only"));
     let (kept, _) = bootstrap(&fixture, port, &grant);
     assert_eq!(kept.artifact_id, both.artifact_id);
 
-    // One that leaves for a third tenant is a boundary for both pages.
+    // One that leaves for a third tenant leaves the page of both.
     fixture.execute(&format!(
         "UPDATE {} SET tenant_id = 4, id = 301, title = 'tenant-4-only moved'
              WHERE tenant_id = 2 AND id = 300",
         fixture.table("tasks"),
     ));
-    let (status, code) = wait_for_refusal(port, &both, &head);
-    assert_eq!(status, 409);
-    assert_eq!(code, StreamErrorCode::PartitionMoved as i32);
-    let (rebuilt, _) = bootstrap(&fixture, port, &grant);
-    assert_ne!(rebuilt.artifact_id, both.artifact_id);
-    assert_eq!(rebuilt.rows(&tasks), 10);
-    assert!(!holds(
-        &artifact_bytes(port, &rebuilt),
-        &marker(WARMED_TENANT)
-    ));
+    let left = follow_until(port, &both, &head, deletes).unwrap();
+    assert!(!holds(&left.bytes, &marker(WARMED_TENANT)));
+    let (kept, _) = bootstrap(&fixture, port, &grant);
+    assert_eq!(kept.artifact_id, both.artifact_id);
 
     // Evicting one tenant drops every copy that holds its rows.
     let evicted = tenant_order(port, &fixture.order(TenantAction::Evict, OTHER_TENANT));
     assert_eq!(evicted.status, 200, "{}", evicted.text());
     let (after, _) = bootstrap(&fixture, port, &grant);
     assert_ne!(
-        after.artifact_id, rebuilt.artifact_id,
+        after.artifact_id, both.artifact_id,
         "the copy of both outlived the eviction of one"
     );
     assert_eq!(after.rows(&tasks), 10);
@@ -1747,6 +1753,125 @@ fn a_grant_naming_two_tenants_holds_and_receives_the_rows_of_both() {
     let (restarted, waits) = bootstrap(&fixture, serving.port, &grant);
     assert_eq!(waits, 0, "the set was rebuilt after a restart");
     assert_eq!(restarted.artifact_id, after.artifact_id);
+    serving.shutdown();
+}
+
+/// Revoking one member ends what they hold, at once and across a restart, and
+/// nothing of a colleague who reads the same rows from the same copy.
+#[test]
+#[ignore = "requires TEST_DATABASE_URL"]
+fn revoking_one_member_ends_their_plans_and_no_one_elses() {
+    let _exclusive = exclusive();
+    let fixture = Fixture::new("revoked");
+    fixture.seed();
+    let serving = serve(&fixture);
+    let port = serving.port;
+    let colleague_grant = fixture.grant_of(
+        "colleague",
+        BTreeMap::from([("tenant_id".to_owned(), int8(SMALL_TENANT))]),
+        1,
+    );
+    let grant = fixture.tenant_grant(SMALL_TENANT, 1);
+    let (plan, _) = bootstrap(&fixture, port, &grant);
+    let (colleague, _) = bootstrap(&fixture, port, &colleague_grant);
+    assert_eq!(plan.artifact_id, colleague.artifact_id);
+    let (_, head) = drain(port, &plan, &plan.activation_cursor);
+    let held_open = std::thread::spawn({
+        let mut request = change_request(&plan, &head);
+        request.stream = true;
+        request.long_poll_timeout_ms = 20_000;
+        move || {
+            let started = Instant::now();
+            let (status, _) = send(port, &request);
+            (status, started.elapsed())
+        }
+    });
+    std::thread::sleep(Duration::from_secs(1));
+
+    let order = fixture
+        .issuer
+        .issue_subject_revocation(MEMBER, unix_seconds(), 300)
+        .unwrap();
+    let revoke = |port: u16| {
+        let response = http(
+            port,
+            "POST",
+            "/v1/authorization/revocations",
+            &[("content-type", "application/json".to_owned())],
+            Some(
+                serde_json::to_vec(&serde_json::json!({ "order": order }))
+                    .unwrap()
+                    .as_slice(),
+            ),
+        );
+        assert_eq!(response.status, 200, "{}", response.text());
+        response.json()["revokedThroughUnixSeconds"]
+            .as_u64()
+            .unwrap()
+    };
+    let through = revoke(port);
+    // An open stream ends, and what the page asks next is refused.
+    let (status, after) = held_open.join().unwrap();
+    assert_eq!(status, 200);
+    assert!(
+        after < Duration::from_secs(10),
+        "the open stream ended after {after:?}"
+    );
+
+    let ended = |port: u16| {
+        let (status, batch) = poll(port, &plan, &head);
+        assert_eq!(status, 401);
+        assert_eq!(
+            batch.error,
+            Some(StreamErrorCode::AuthorizationChanged as i32)
+        );
+        let artifact = http(port, "GET", &plan.download, &[], None);
+        assert_eq!(artifact.status, 404);
+        let write = rename(&fixture, port, &plan, &grant, SMALL_TENANT, 1, "revoked");
+        assert_eq!(write.status, 401, "{}", write.text());
+        assert_eq!(write.text(), "PLAN_ENDED");
+        let again = bootstrap_response(&fixture, port, &grant);
+        assert_eq!(again.status, 401);
+        assert!(again.text().contains("GRANT_REVOKED"), "{}", again.text());
+        // The colleague's plan of the same rows goes on.
+        assert_eq!(poll(port, &colleague, &head).0, 200);
+        artifact_bytes(port, &colleague);
+    };
+    ended(port);
+    let title = "tenant-1-only by a colleague";
+    let write = rename(
+        &fixture,
+        port,
+        &colleague,
+        &colleague_grant,
+        SMALL_TENANT,
+        1,
+        title,
+    );
+    assert!(accepted(&write), "{}", write.text());
+    wait_for(port, &colleague, &head, title);
+
+    // The same order again, as after a lost answer, revokes nothing more: the
+    // grant signed since is good.
+    while unix_seconds() <= through {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let fresh_grant = fixture.tenant_grant(SMALL_TENANT, 1);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(revoke(port), through);
+    let (fresh, _) = bootstrap(&fixture, port, &fresh_grant);
+    assert_eq!(poll(port, &fresh, &fresh.activation_cursor).0, 200);
+    // The grant revoked cannot write through the plan of the one that is not.
+    let borrowed = rename(&fixture, port, &fresh, &grant, SMALL_TENANT, 1, "revoked");
+    assert_eq!(borrowed.status, 401, "{}", borrowed.text());
+    let write = rename(&fixture, port, &fresh, &fresh_grant, SMALL_TENANT, 1, title);
+    assert!(accepted(&write), "{}", write.text());
+
+    serving.shutdown();
+    let serving = serve(&fixture);
+    ended(serving.port);
+    assert_eq!(revoke(serving.port), through);
+    bootstrap(&fixture, serving.port, &fresh_grant);
     serving.shutdown();
 }
 
@@ -2637,9 +2762,9 @@ fn aged_warm_orders_hold_back_a_waiting_request_by_one_start_at_most() {
     serving.shutdown();
 }
 
-/// A row that moves into or out of a tenant while it is built ends that
-/// build, and the tenant is built again, five times at most; past that it is
-/// built only when it is asked for again.
+/// A row that moves into a tenant while it is built, without its value stored
+/// out of line, ends that build, and the tenant is built again, five times at
+/// most; past that it is built only when it is asked for again.
 #[test]
 #[ignore = "requires TEST_DATABASE_URL"]
 fn a_tenant_whose_rows_move_during_its_builds_is_built_again_up_to_a_bound() {
@@ -2660,7 +2785,8 @@ fn moving_builds(keys: Keys) {
     fixture.seed();
     let tasks = fixture.table("tasks");
     fixture.execute(&format!(
-        "INSERT INTO {tasks} VALUES ({MOVING_TENANT}, 1, 1, 'tenant-7-only task', false)"
+        "ALTER TABLE {tasks} ALTER COLUMN title SET STORAGE EXTERNAL;
+         INSERT INTO {tasks} VALUES ({MOVING_TENANT}, 1, 1, repeat('t', 3000), false)"
     ));
     let serving = serve(&fixture);
     let port = serving.port;
@@ -2668,7 +2794,7 @@ fn moving_builds(keys: Keys) {
     let stop = std::sync::atomic::AtomicBool::new(false);
     let gave_up = || {
         serving.logged(&[
-            "rows kept moving into or out of the tenant during its builds",
+            "rows kept moving into the tenant during its builds without all their values",
             &format!("tenant={MOVING_TENANT} "),
         ])
     };
@@ -2718,7 +2844,7 @@ fn moving_builds(keys: Keys) {
     let lines = serving.tenant_lines();
     let during = |text: &str| lines.iter().filter(|line| line.contains(text)).count();
     assert!(
-        during("a row moved into or out of the tenant during its build") >= 1
+        during("a row moved into the tenant during its build without all its values") >= 1
             && during("tenant built again after a move") >= 5,
         "{lines:#?}"
     );
@@ -2865,7 +2991,9 @@ fn a_table_keyed_by_an_identity_index_routes_every_write_to_its_tenants_alone() 
     struct Write {
         name: &'static str,
         sql: &'static str,
-        moves: bool,
+        /// The write moves a row to tenant 2 without a value stored out of
+        /// line, which the log then does not hold.
+        rebuilds: bool,
         /// A text the write leaves in one tenant's working set.
         text: Option<(i64, &'static str)>,
     }
@@ -2873,67 +3001,67 @@ fn a_table_keyed_by_an_identity_index_routes_every_write_to_its_tenants_alone() 
         Write {
             name: "an insert",
             sql: "INSERT INTO {projects} VALUES (1, 'p1-new', 'tenant-1-only inserted')",
-            moves: false,
+            rebuilds: false,
             text: Some((SMALL_TENANT, "tenant-1-only inserted")),
         },
         Write {
             name: "an update that leaves the key alone",
             sql: "UPDATE {projects} SET name = 'tenant-1-only updated' WHERE id = 'p1-new'",
-            moves: false,
+            rebuilds: false,
             text: Some((SMALL_TENANT, "tenant-1-only updated")),
         },
         Write {
             name: "an update beside a key stored out of line",
             sql: "UPDATE {projects} SET name = 'tenant-1-only long updated'
                    WHERE id = repeat('k', 2500)",
-            moves: false,
+            rebuilds: false,
             text: Some((SMALL_TENANT, "tenant-1-only long updated")),
         },
         Write {
             name: "a change of id",
             sql: "UPDATE {projects} SET id = 'p1-renamed', name = 'tenant-1-only id changed'
                    WHERE id = 'p1-new'",
-            moves: false,
+            rebuilds: false,
             text: Some((SMALL_TENANT, "tenant-1-only id changed")),
         },
         Write {
             name: "a change of an id stored out of line",
             sql: "UPDATE {projects} SET id = repeat('m', 2500), name = 'tenant-1-only long renamed'
                    WHERE id = repeat('k', 2500)",
-            moves: false,
+            rebuilds: false,
             text: Some((SMALL_TENANT, "tenant-1-only long renamed")),
         },
         Write {
             name: "an upsert of the tenant's own row",
             sql: "INSERT INTO {projects} VALUES (1, 'p1-1', 'tenant-1-only upserted')
                   ON CONFLICT (id) DO UPDATE SET name = excluded.name",
-            moves: false,
+            rebuilds: false,
             text: Some((SMALL_TENANT, "tenant-1-only upserted")),
         },
         Write {
             name: "an upsert in another tenant's name",
             sql: "INSERT INTO {projects} VALUES (2, 'p1-1', 'tenant-1-only claimed')
                   ON CONFLICT (id) DO UPDATE SET name = excluded.name",
-            moves: false,
+            rebuilds: false,
             text: Some((SMALL_TENANT, "tenant-1-only claimed")),
         },
         Write {
             name: "a delete",
             sql: "DELETE FROM {projects} WHERE id = 'p1-renamed'",
-            moves: false,
+            rebuilds: false,
             text: None,
         },
         Write {
             name: "a delete of a key stored out of line",
             sql: "DELETE FROM {projects} WHERE id = repeat('m', 2500)",
-            moves: false,
+            rebuilds: false,
             text: None,
         },
         Write {
             name: "a move of tenant",
             sql: "UPDATE {projects} SET tenant_id = 2, name = 'tenant-2-only moved'
                    WHERE id = 'p1-2'",
-            moves: true,
+            rebuilds: false,
             text: Some((OTHER_TENANT, "tenant-2-only moved")),
         },
         Write {
@@ -2941,7 +3069,7 @@ fn a_table_keyed_by_an_identity_index_routes_every_write_to_its_tenants_alone() 
             sql: "UPDATE {projects} SET tenant_id = 1, id = 'p1-back',
                          name = 'tenant-1-only moved back'
                    WHERE id = 'p1-2'",
-            moves: true,
+            rebuilds: false,
             text: Some((SMALL_TENANT, "tenant-1-only moved back")),
         },
         Write {
@@ -2949,7 +3077,7 @@ fn a_table_keyed_by_an_identity_index_routes_every_write_to_its_tenants_alone() 
             sql: "UPDATE {projects} SET tenant_id = 2,
                          name = replace(name, 'tenant-1-only', 'tenant-2-only')
                    WHERE tenant_id = 1 AND id IN ('p1-1', 'p1-back')",
-            moves: true,
+            rebuilds: false,
             text: Some((OTHER_TENANT, "tenant-2-only moved back")),
         },
         Write {
@@ -2957,13 +3085,21 @@ fn a_table_keyed_by_an_identity_index_routes_every_write_to_its_tenants_alone() 
             sql: "INSERT INTO {projects} VALUES (1, 'p1-1', 'tenant-1-only upsert moved')
                   ON CONFLICT (id) DO UPDATE SET tenant_id = excluded.tenant_id,
                                                  name = excluded.name",
-            moves: true,
+            rebuilds: false,
             text: Some((SMALL_TENANT, "tenant-1-only upsert moved")),
+        },
+        Write {
+            name: "a move without a value stored out of line",
+            sql: "INSERT INTO {projects} VALUES (1, repeat('n', 2500), 'tenant-1-only long');
+                  UPDATE {projects} SET tenant_id = 2, name = 'tenant-2-only long moved'
+                   WHERE id = repeat('n', 2500)",
+            rebuilds: true,
+            text: Some((OTHER_TENANT, "tenant-2-only long moved")),
         },
         Write {
             name: "a truncate",
             sql: "TRUNCATE {projects}",
-            moves: false,
+            rebuilds: false,
             text: None,
         },
     ];
@@ -3039,11 +3175,11 @@ fn a_table_keyed_by_an_identity_index_routes_every_write_to_its_tenants_alone() 
 
         match follow(port, &other.plan, &other.cursor.clone(), Some(&barrier)) {
             Ok(followed) => {
-                assert!(!write.moves, "{event}: tenant 2 was not stopped");
+                assert!(!write.rebuilds, "{event}: tenant 2 was not stopped");
                 other.fold(followed);
             }
             Err((status, code)) => {
-                assert!(write.moves, "{event}: tenant 2 was refused with {code}");
+                assert!(write.rebuilds, "{event}: tenant 2 was refused with {code}");
                 assert_eq!(
                     (status, code),
                     (409, StreamErrorCode::PartitionMoved as i32)

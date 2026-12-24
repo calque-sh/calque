@@ -231,6 +231,128 @@ delivery at the table's next change, refuses the table with
 `REPLICA_IDENTITY_INDEX_UNUSABLE` until a valid unique index is its replica
 identity again, and then serves it under the next schema generation.
 
+## Child tables
+
+A comment belongs to a task, and the task names its project. Under
+`--tenant-column project_id`, the comments need a `project_id` of their own:
+Calque decides who reads a row from that row alone. `calque init` and
+`calque dev` read the foreign keys, refuse a table that would be shared while
+it references a tenant's table, however many references away the tenant is, and
+print these statements for it:
+
+```sql
+ALTER TABLE public.comment ADD COLUMN project_id int8;
+CREATE FUNCTION public.comment_fill_project_id() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.task_id IS NOT NULL THEN
+    SELECT parent.project_id INTO NEW.project_id FROM public.task AS parent WHERE parent.id = NEW.task_id;
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER comment_fill_project_id BEFORE INSERT OR UPDATE OF task_id ON public.comment
+  FOR EACH ROW EXECUTE FUNCTION public.comment_fill_project_id();
+ALTER TABLE public.comment ADD CONSTRAINT comment_project_id_fkey
+  FOREIGN KEY (project_id, task_id) REFERENCES public.task (project_id, id)
+  ON UPDATE CASCADE ON DELETE CASCADE NOT VALID;
+UPDATE public.comment AS child SET project_id = parent.project_id
+  FROM public.task AS parent WHERE parent.id = child.task_id AND child.project_id IS NULL;
+ALTER TABLE public.comment VALIDATE CONSTRAINT comment_project_id_fkey;
+```
+
+The statements that key the table by `(project_id, id)` follow. The application
+keeps writing comments as before: the trigger fills `project_id`. The foreign
+key on both columns keeps it right afterwards. When a task moves to another
+project, PostgreSQL moves its comments in the same transaction, and it refuses
+a comment whose project is not its task's. A comment inserted while its task
+moves can fail on that key; retry it, as after any serialization failure.
+
+The `UPDATE` rewrites every row of the table in one transaction and locks them
+until it commits. On a large table that is being written, run it in batches of
+keys. A publication with a column list for the table has to name the new column
+too.
+
+A row that references two tenants' rows, such as a link between tasks of two
+projects, is read by one of the tenants alone, and the statements say which
+reference gives it. [Rows of two tenants](#rows-of-two-tenants) gives it to
+both. A table that references a tenant's table and holds nothing private takes
+`--shared-table public.badge` instead, and every tenant reads it whole.
+
+## Rows of two tenants
+
+A link between two tasks belongs to both of their projects. Serve a second
+table that holds one row per end of the link, each in its own task's project,
+and leave the first one out of the publication:
+
+```sql
+CREATE TABLE public.task_link_end (
+  project_id int8 NOT NULL,
+  link_id int8 NOT NULL REFERENCES public.task_link(id) ON DELETE CASCADE,
+  task_is text NOT NULL CHECK (task_is IN ('source', 'target')),
+  task_id int8 NOT NULL,
+  other_task_id int8 NOT NULL,
+  PRIMARY KEY (project_id, link_id, task_is),
+  UNIQUE (link_id, task_is),
+  FOREIGN KEY (project_id, task_id) REFERENCES public.task (project_id, id)
+    ON UPDATE CASCADE ON DELETE CASCADE
+);
+CREATE INDEX ON public.task_link_end (project_id, task_id);
+
+CREATE FUNCTION public.fill_task_link_ends() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP = 'UPDATE' THEN
+    DELETE FROM public.task_link_end WHERE link_id = OLD.id;
+  END IF;
+  INSERT INTO public.task_link_end
+  SELECT task.project_id, NEW.id, link_end.task_is, task.id, link_end.other_task_id
+  FROM (VALUES ('source', NEW.source_task_id, NEW.target_task_id),
+               ('target', NEW.target_task_id, NEW.source_task_id))
+         AS link_end(task_is, task_id, other_task_id)
+  JOIN public.task ON task.id = link_end.task_id
+  FOR KEY SHARE OF task;
+  RETURN NULL;
+END $$;
+CREATE TRIGGER fill_task_link_ends AFTER INSERT OR UPDATE ON public.task_link
+  FOR EACH ROW EXECUTE FUNCTION public.fill_task_link_ends();
+
+UPDATE public.task_link SET id = id;
+```
+
+The foreign key on both columns needs a unique index on `task (project_id, id)`.
+It moves an end when its task changes project, and the other end stays where it
+is. The role that writes links needs `INSERT` and `DELETE` on
+`task_link_end`, and `SELECT` and `UPDATE` on `task`, which `FOR KEY SHARE`
+asks for. The last statement fills the table from the links that exist.
+
+A page reads a task's links from the ends whose `task_id` is that task. It
+receives the id of a task it may not read when only one end is in its project,
+so an end holds nothing else about the other task.
+## Rows that change tenant
+
+A row whose tenant column changes leaves the pages of one tenant and enters
+those of the other, as a delete and an insert, and nothing is downloaded
+again. The insert needs every value of the row, and PostgreSQL leaves one out
+of its log when it is long enough to be stored out of line, about 2 KB, and
+the update did not write it. The pages the row enters then load their rows
+again. When such rows change tenant often, have a trigger write the long
+column back, which puts it in the log. The same goes for a child table that
+moves with its parent, whose cascaded update writes the tenant column alone:
+
+```sql
+CREATE FUNCTION public.log_moved_task() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.description := NEW.description || '';
+  RETURN NEW;
+END $$;
+
+CREATE TRIGGER log_moved_task BEFORE UPDATE OF tenant_id ON public.tasks
+FOR EACH ROW WHEN (OLD.tenant_id IS DISTINCT FROM NEW.tenant_id)
+EXECUTE FUNCTION public.log_moved_task();
+```
+
+`BEFORE UPDATE OF tenant_id` fires only for an update that names the column.
+Where another trigger sets it, declare the trigger `BEFORE UPDATE` and give it
+a name that sorts after the other's.
+
 ## Schema changes
 
 The tables and columns a source serves are its schema generation. A change to

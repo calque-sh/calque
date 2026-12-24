@@ -439,15 +439,15 @@ impl AuthorizationPolicy {
         if self.partition.is_none() {
             return Ok(None);
         }
-        let Some(column) = self
+        let Some((column, permitted)) = self
             .tables
             .iter()
             .find(|permit| permit.table_id == operation.table_id)
-            .and_then(|permit| permit.partition_column)
+            .and_then(|permit| Some((permit.partition_column?, &permit.permitted_columns)))
         else {
             return Ok(None);
         };
-        partition::partition_touch(operation, column).map(Some)
+        partition::partition_touch(operation, column, permitted).map(Some)
     }
 }
 
@@ -521,10 +521,11 @@ pub enum CanonicalAuthorizationError {
     MissingPermittedColumn,
     #[error("canonical key of a partitioned table does not lead with its partition value")]
     InvalidPartitionKey,
-    /// An update moved a row into or out of the scope's partition. Neither
-    /// partition's state can take it as a patch, so both rebuild from a base
-    /// cut after it.
-    #[error("a row moved between partitions; the partition must rebuild from a fresh base")]
+    /// An update moved a row into the scope's partitions without writing one
+    /// of its values that PostgreSQL stores out of line, so the canonical log
+    /// does not hold the whole row. The scope rebuilds from a base cut after
+    /// it.
+    #[error("a row moved into the scope's partitions without all its values; the scope must rebuild from a fresh base")]
     PartitionMoved,
 }
 
@@ -724,8 +725,10 @@ impl AuthorizedScope {
 
     /// Projects one operation onto this scope, or returns `None` when its table
     /// is outside the scope, its row belongs to another partition, or an
-    /// update changes only withheld columns. A row moving into or out of this
-    /// scope's partitions is [`CanonicalAuthorizationError::PartitionMoved`].
+    /// update changes only withheld columns. A row that moves out of this
+    /// scope's partitions is a delete, and one that moves in an insert, or
+    /// [`CanonicalAuthorizationError::PartitionMoved`] when the update left a
+    /// value of it out.
     /// Snapshot roll-forward and change delivery share this implementation.
     pub fn route_operation(
         &self,
@@ -740,7 +743,7 @@ impl AuthorizedScope {
     /// [`Self::route_operation`] for an operation the caller owns.
     pub fn route_owned_operation(
         &self,
-        operation: CanonicalOperation,
+        mut operation: CanonicalOperation,
     ) -> Result<Option<CanonicalOperation>, CanonicalAuthorizationError> {
         let Some(permit) = self.permits.get(&operation.table_id) else {
             return Ok(None);
@@ -750,9 +753,12 @@ impl AuthorizedScope {
                 .partitions
                 .as_ref()
                 .ok_or(CanonicalAuthorizationError::InvalidPartitionKey)?;
-            if !partition::routes_to(&operation, column, partitions)? {
+            let Some(routed) =
+                partition::route(operation, column, &permit.permitted_columns, partitions)?
+            else {
                 return Ok(None);
-            }
+            };
+            operation = routed;
         }
         project_operation(operation, permit)
     }

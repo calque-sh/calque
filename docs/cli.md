@@ -66,6 +66,10 @@ Repeat the flag as `--tenant-column public.project=workspace_id` for a table
 whose tenant column has another name; with several names, `--tenant-attribute`
 is required. `init` prints the tables it left shared: every tenant reads them
 whole, so check that none holds one tenant's rows.
+`init` refuses to share a table that references a tenant's table, such as the
+comments of a task, and prints the statements that give its rows their tenant
+(see [Child tables](postgresql.md#child-tables)). Pass
+`--shared-table public.badge` for such a table that every tenant may read whole.
 `init` refuses a table that has the column anywhere but first in its key, and
 prints the statements that key it by a unique index leading with the column
 instead (see [Keying a table by an index](postgresql.md#keying-a-table-by-an-index)).

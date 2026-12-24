@@ -8,11 +8,13 @@ use std::collections::BTreeMap;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use dataset_grant::{
-    encode_grant_token, fence_order_signing_input, grant_signing_input, tenant_order_signing_input,
-    DatasetGrantClaims, FenceOrderClaims, GrantAttributeValue, GrantCommandCapability,
-    GrantVerificationKey, TenantAction, TenantOrderClaims, FENCE_ORDER_VERSION, GRANT_VERSION,
+    encode_grant_token, fence_order_signing_input, grant_signing_input,
+    subject_revocation_signing_input, tenant_order_signing_input, DatasetGrantClaims,
+    FenceOrderClaims, GrantAttributeValue, GrantCommandCapability, GrantVerificationKey,
+    SubjectRevocationClaims, TenantAction, TenantOrderClaims, FENCE_ORDER_VERSION, GRANT_VERSION,
     MAX_FENCE_ORDER_LIFETIME_SECONDS, MAX_GRANT_LIFETIME_SECONDS,
-    MAX_TENANT_ORDER_LIFETIME_SECONDS, TENANT_ORDER_VERSION,
+    MAX_SUBJECT_REVOCATION_LIFETIME_SECONDS, MAX_TENANT_ORDER_LIFETIME_SECONDS,
+    SUBJECT_REVOCATION_VERSION, TENANT_ORDER_VERSION,
 };
 use ring::{
     rand::SystemRandom,
@@ -199,6 +201,42 @@ impl GrantIssuer {
     ) -> Result<String, IssuerError> {
         let payload = serde_json::to_vec(claims).map_err(|_| IssuerError::Serialization)?;
         let signature = self.key_pair.sign(&fence_order_signing_input(&payload));
+        Ok(encode_grant_token(&payload, signature.as_ref()))
+    }
+
+    /// Orders the deployment to withdraw every grant `subject` was issued
+    /// until now, valid for `lifetime_seconds` from `issued_at_unix_seconds`.
+    pub fn issue_subject_revocation(
+        &self,
+        subject: &str,
+        issued_at_unix_seconds: u64,
+        lifetime_seconds: u64,
+    ) -> Result<String, IssuerError> {
+        if lifetime_seconds == 0 || lifetime_seconds > MAX_SUBJECT_REVOCATION_LIFETIME_SECONDS {
+            return Err(IssuerError::LifetimeOutOfRange);
+        }
+        self.issue_subject_revocation_claims(&SubjectRevocationClaims {
+            version: SUBJECT_REVOCATION_VERSION,
+            key_id: self.key_id.clone(),
+            audience: self.audience.clone(),
+            subject: subject.to_owned(),
+            issued_at_unix_seconds,
+            expires_at_unix_seconds: issued_at_unix_seconds
+                .checked_add(lifetime_seconds)
+                .ok_or(IssuerError::LifetimeOutOfRange)?,
+        })
+    }
+
+    /// Signs exactly the order given, for the verifier's negative vectors;
+    /// see [`Self::issue_claims`].
+    pub fn issue_subject_revocation_claims(
+        &self,
+        claims: &SubjectRevocationClaims,
+    ) -> Result<String, IssuerError> {
+        let payload = serde_json::to_vec(claims).map_err(|_| IssuerError::Serialization)?;
+        let signature = self
+            .key_pair
+            .sign(&subject_revocation_signing_input(&payload));
         Ok(encode_grant_token(&payload, signature.as_ref()))
     }
 

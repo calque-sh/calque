@@ -58,6 +58,7 @@ impl LocalCredentialPolicy {
                     return Err(BootstrapHttpError::Unauthorized);
                 }
                 Ok(ResolvedCredential {
+                    grantee: Grantee::new(principal.subject(), now_unix_seconds),
                     principal: principal.clone(),
                     expires_at_unix_seconds: None,
                     // A shared secret carries no signed capability. What the
@@ -80,8 +81,11 @@ impl LocalCredentialPolicy {
                         tracing::info!(%error, "a dataset grant was refused");
                         BootstrapHttpError::Unauthorized
                     })?;
-                let (principal, expires_at_unix_seconds, commands) = verified.into_parts();
+                let expires_at_unix_seconds = verified.expires_at_unix_seconds();
+                let grantee = Grantee::new(verified.subject(), verified.issued_at_unix_seconds());
+                let (principal, commands) = verified.into_principal_and_commands();
                 Ok(ResolvedCredential {
+                    grantee,
                     principal,
                     expires_at_unix_seconds: Some(expires_at_unix_seconds),
                     commands,
@@ -93,6 +97,7 @@ impl LocalCredentialPolicy {
 
 #[derive(Debug)]
 pub(super) struct ResolvedCredential {
+    pub(super) grantee: Grantee,
     pub(super) principal: Principal,
     pub(super) expires_at_unix_seconds: Option<u64>,
     /// The authenticated command capability the grant carried, empty for every

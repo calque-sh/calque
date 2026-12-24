@@ -37,6 +37,7 @@ use mutation_api::{
     CommandCapability, CommandOperation, MutationAuthorization, ResolvedMutationAcknowledgements,
 };
 use mutation_http::MutationHttpError;
+use sha2::{Digest, Sha256};
 use snapshot_pipeline::{CanonicalHeadSignal, PublicationAdmission};
 use source_control::ActivatedSource;
 use subtle::ConstantTimeEq;
@@ -71,8 +72,9 @@ use crate::{
     },
     revocation::{
         FenceWrite, FencedGeneration, LocalRevocationConfig, RevocationError, SignedBarrier,
-        StoredRetirement,
+        StoredRetirement, SubjectRevocationWrite,
     },
+    revoked_subjects::{Grantee, RevokedSubjects, SubjectDigest},
     signing::PlanKey,
     snapshot::published_query_for,
     tail::{self, ChangeTail},
@@ -402,6 +404,11 @@ impl LocalBackend {
                 );
             }
         }
+        let revoked_subjects = config
+            .revocation
+            .as_ref()
+            .map(|revocation| revocation.revoked_subjects.clone())
+            .unwrap_or_default();
         let plan_key = PlanKey::new(&config.plan_secret);
         let plans = Plans {
             tokens: PlanTokens::new(
@@ -411,6 +418,7 @@ impl LocalBackend {
             ),
             verified: VerifiedPlans::new(config.max_active_plans),
             retirements: StdRwLock::new(retirements),
+            revoked_subjects: revoked_subjects.clone(),
             source_id: config.source_id.clone(),
             activated: config.prepared.activated.clone(),
         };
@@ -470,7 +478,11 @@ impl LocalBackend {
                 changes_end: CancellationToken::new(),
                 log_batch_room: LogBatchRoom::new(LOG_BATCH_ROOM_BYTES),
                 artifact_resolver: config.artifact_resolver,
-                artifact_capabilities: ArtifactCapabilities::new(plan_key, generation),
+                artifact_capabilities: ArtifactCapabilities::new(
+                    plan_key,
+                    generation,
+                    revoked_subjects,
+                ),
                 plans,
                 planner_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_PLANNERS)),
                 parked_polls: Arc::default(),
@@ -613,7 +625,11 @@ impl BootstrapHttpBackend for LocalBackend {
                         .metrics
                         .record_error(OperationErrorClass::Capacity);
                 }
-                Err(BootstrapHttpError::Unauthorized | BootstrapHttpError::Forbidden) => backend
+                Err(
+                    BootstrapHttpError::Unauthorized
+                    | BootstrapHttpError::GrantRevoked
+                    | BootstrapHttpError::Forbidden,
+                ) => backend
                     .inner
                     .metrics
                     .record_error(OperationErrorClass::Authorization),

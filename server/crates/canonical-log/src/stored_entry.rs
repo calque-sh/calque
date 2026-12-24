@@ -229,26 +229,33 @@ fn stored_columns(columns: &[ColumnValue]) -> Vec<change::ColumnValue> {
         .iter()
         .map(|column| change::ColumnValue {
             column_id: column.column_id.get(),
-            value: Some(change::CellValue {
-                kind: Some(match &column.value {
-                    CellValue::Null => Kind::NullValue(change::NullValue::NullValue as i32),
-                    CellValue::Int64(value) => Kind::Int64Value(*value),
-                    CellValue::Uint64(value) => Kind::Uint64Value(*value),
-                    CellValue::Float64(value) => Kind::Float64Value(*value),
-                    CellValue::Text(value) => Kind::TextValue(value.clone()),
-                    CellValue::Blob(value) => Kind::BlobValue(value.clone()),
-                    CellValue::Bool(value) => Kind::BoolValue(*value),
-                    CellValue::DecimalText(value) => Kind::DecimalText(value.clone()),
-                    CellValue::TimestampUnixMicros(value) => Kind::TimestampUnixMicros(*value),
-                    CellValue::Uuid16(value) => Kind::Uuid16(value.to_vec()),
-                    CellValue::JsonText(value) => Kind::JsonText(value.clone()),
-                    CellValue::DateIso8601(value) => Kind::DateIso8601(value.clone()),
-                    CellValue::TimeIso8601(value) => Kind::TimeIso8601(value.clone()),
-                    CellValue::IntervalIso8601(value) => Kind::IntervalIso8601(value.clone()),
-                }),
-            }),
+            value: Some(column.value.wire()),
         })
         .collect()
+}
+
+impl CellValue {
+    /// The value as change frames and primary keys carry it.
+    pub fn wire(&self) -> change::CellValue {
+        change::CellValue {
+            kind: Some(match self {
+                CellValue::Null => Kind::NullValue(change::NullValue::NullValue as i32),
+                CellValue::Int64(value) => Kind::Int64Value(*value),
+                CellValue::Uint64(value) => Kind::Uint64Value(*value),
+                CellValue::Float64(value) => Kind::Float64Value(*value),
+                CellValue::Text(value) => Kind::TextValue(value.clone()),
+                CellValue::Blob(value) => Kind::BlobValue(value.clone()),
+                CellValue::Bool(value) => Kind::BoolValue(*value),
+                CellValue::DecimalText(value) => Kind::DecimalText(value.clone()),
+                CellValue::TimestampUnixMicros(value) => Kind::TimestampUnixMicros(*value),
+                CellValue::Uuid16(value) => Kind::Uuid16(value.to_vec()),
+                CellValue::JsonText(value) => Kind::JsonText(value.clone()),
+                CellValue::DateIso8601(value) => Kind::DateIso8601(value.clone()),
+                CellValue::TimeIso8601(value) => Kind::TimeIso8601(value.clone()),
+                CellValue::IntervalIso8601(value) => Kind::IntervalIso8601(value.clone()),
+            }),
+        }
+    }
 }
 
 fn canonical_operation(

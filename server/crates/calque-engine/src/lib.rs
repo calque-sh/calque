@@ -19,6 +19,7 @@ mod recovery;
 mod recut;
 mod reencode;
 mod revocation;
+mod revoked_subjects;
 mod service;
 mod signing;
 mod slot_lag;
@@ -65,6 +66,7 @@ pub use revocation::{
     AuthorizationFenceError, AuthorizationFenceStore, GenerationArtifactPublisher,
     LocalRevocationConfig, RecompileAuthorization, StoredRetirement,
 };
+pub use revoked_subjects::RevokedSubjects;
 pub use service::{
     generation_routes, local_router, metrics_router, moving_routes, switched_local_router,
     GenerationRoutes, MountedWrites,
@@ -76,8 +78,8 @@ pub use snapshot::{ArtifactBuilder, LocalSnapshotError, LocalSnapshotOutcome};
 /// here, from a `DatabaseUrl`.
 pub use snapshot_pipeline::CanonicalHeadSignal;
 pub use source::{
-    destroy_local_source, inspect_local_column_defaults, inspect_local_identity,
-    inspect_local_source, inspect_slot_wal_bound, prepare_local_source,
+    destroy_local_source, inspect_local_column_defaults, inspect_local_foreign_keys,
+    inspect_local_identity, inspect_local_source, inspect_slot_wal_bound, prepare_local_source,
     prepare_moving_local_source, prepare_selected_local_source, start_local_source_runtime,
     CdcStopRemedy, Destroyed, LocalSourceError, LocalSourceHealth, LocalSourceRuntime,
     LocalSourceRuntimeConfig, PreparedLocalSource, SelectedColumns, LOCAL_DEVELOPMENT_SUBJECT,

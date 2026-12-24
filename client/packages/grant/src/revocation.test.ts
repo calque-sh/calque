@@ -7,15 +7,19 @@ import { loadSigningKey } from "./key.js";
 import {
   FENCE_ORDER_SIGNING_DOMAIN,
   MAX_FENCE_ORDER_LIFETIME_SECONDS,
+  MAX_SUBJECT_REVOCATION_LIFETIME_SECONDS,
   mintFenceOrder,
+  mintSubjectRevocation,
   REVOCATION_BARRIER_SIGNING_DOMAIN,
   signRevocationBarrier,
+  SUBJECT_REVOCATION_SIGNING_DOMAIN,
   type FenceOrderClaims,
   type RevocationBarrierDraft,
 } from "./revocation.js";
 import {
   fenceText,
   fenceVector,
+  revocationVector,
   KEY_FILE,
   KEY_ID,
   vector,
@@ -246,5 +250,72 @@ describe("signRevocationBarrier", () => {
       /barrierId must be a string/u,
     );
     refuses(() => signRevocationBarrier(draft, "a.b", key), /other than "\."/u);
+  });
+});
+
+describe("mintSubjectRevocation", () => {
+  const revocation = {
+    keyId: KEY_ID,
+    audience: "calque.vectors.test",
+    subject: "Zoë/7",
+    issuedAtUnixSeconds: 1_800_000_000,
+    expiresAtUnixSeconds: 1_800_000_300,
+  };
+
+  it("signs the frozen v1 vector, byte for byte", () => {
+    const manifest = JSON.parse(
+      revocationVector("manifest.json").toString("utf8"),
+    ) as {
+      wire: { signing_domains: string[] };
+      fixtures: readonly { file: string; bytes: number; sha256: string }[];
+    };
+    expect(manifest.wire.signing_domains).toEqual([
+      SUBJECT_REVOCATION_SIGNING_DOMAIN.replace("\0", "\\0"),
+    ]);
+    for (const { file, bytes, sha256 } of manifest.fixtures) {
+      expect(revocationVector(file).length, file).toBe(bytes);
+      expect(
+        createHash("sha256").update(revocationVector(file)).digest("hex"),
+        file,
+      ).toBe(sha256);
+    }
+    const token = mintSubjectRevocation(revocation, key);
+    expect(token).toBe(revocationVector("order.token").toString("utf8"));
+    expect(Buffer.from(token.split(".")[0] ?? "", "base64url")).toEqual(
+      revocationVector("order.payload.json"),
+    );
+  });
+
+  it("is valid for 1 to 300 seconds", () => {
+    expect(MAX_SUBJECT_REVOCATION_LIFETIME_SECONDS).toBe(300);
+    mintSubjectRevocation(
+      { ...revocation, expiresAtUnixSeconds: 1_800_000_001 },
+      key,
+    );
+    for (const expires of [1_800_000_301, 1_800_000_000])
+      refuses(
+        () =>
+          mintSubjectRevocation(
+            { ...revocation, expiresAtUnixSeconds: expires },
+            key,
+          ),
+        /valid for 1 to 300 s/u,
+      );
+  });
+
+  it("refuses claims Calque's verifier would", () => {
+    for (const subject of ["", "a\nb", "x".repeat(513)])
+      refuses(
+        () => mintSubjectRevocation({ ...revocation, subject }, key),
+        /subject must be/u,
+      );
+    refuses(
+      () =>
+        mintSubjectRevocation(
+          { ...revocation, tenant: "apollo" } as typeof revocation,
+          key,
+        ),
+      /tenant is not a subject revocation claim/u,
+    );
   });
 });

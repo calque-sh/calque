@@ -80,6 +80,7 @@ import {
   ArtifactPreparingError,
   ArtifactCapabilityError,
   AuthUnavailableError,
+  GrantRevokedError,
   MAX_PREPARING_WAIT_MS,
   PlanEndedError,
   artifactTransportProfile,
@@ -275,6 +276,16 @@ export class ColumnarSession {
       drop: (activation, mutationId) =>
         this.#dropMutation(activation, mutationId),
       fail: (error) => this.#fail(error),
+      planEnded: (error) =>
+        this.#streamFailed(
+          new SyncError(
+            "AUTHORIZATION_EXPIRED",
+            "auth",
+            "reset",
+            error.message,
+            { cause: error },
+          ),
+        ),
     });
     this.#deviceId = options.deviceId;
     this.#workerFactory = workerFactory;
@@ -1361,7 +1372,8 @@ export class ColumnarSession {
    * second request, and so is a failure while the session is `reporting` one:
    * a preparation it already reported does not go back to `preparing`. A
    * grant that ended, which an `auth()` with a cache hands back for a second or
-   * more after its plan did, goes back to `auth()` on the same delays.
+   * more after its plan did, goes back to `auth()` on the same delays, and so
+   * does a revoked one.
    */
   async #requestPlan(
     bearerToken: string,
@@ -1398,14 +1410,19 @@ export class ColumnarSession {
         if (!epoch.aborted) this.#accepted = bearerToken;
         return plan;
       } catch (thrown) {
+        const revoked = thrown instanceof GrantRevokedError;
         const ended =
-          this.#recovering === "expired" &&
-          bearerToken === this.#accepted &&
-          (thrown instanceof PlanEndedError ||
-            (thrown instanceof SyncError && thrown.code === "AUTH_FAILED"));
+          revoked ||
+          (this.#recovering === "expired" &&
+            bearerToken === this.#accepted &&
+            (thrown instanceof PlanEndedError ||
+              (thrown instanceof SyncError && thrown.code === "AUTH_FAILED")));
         const error = ended
           ? new AuthUnavailableError(
-              new Error("it returned the grant that ended", { cause: thrown }),
+              new Error(
+                `it returned ${revoked ? "a grant the application revoked" : "the grant that ended"}`,
+                { cause: thrown },
+              ),
             )
           : thrown;
         if (error instanceof AuthUnavailableError) this.#countUnanswered(error);

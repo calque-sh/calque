@@ -25,11 +25,17 @@ use thiserror::Error;
 use authz::{is_text_attribute, Principal, PrincipalResolver, PrincipalValue, MAX_PARTITIONS};
 
 mod fence;
+mod subject_revocation;
 mod tenant_order;
 
 pub use fence::{
     fence_order_signing_input, FenceOrderClaims, FenceOrderError, VerifiedFenceOrder,
     FENCE_ORDER_SIGNING_DOMAIN, FENCE_ORDER_VERSION, MAX_FENCE_ORDER_LIFETIME_SECONDS,
+};
+pub use subject_revocation::{
+    subject_revocation_signing_input, SubjectRevocationClaims, SubjectRevocationError,
+    VerifiedSubjectRevocation, MAX_SUBJECT_REVOCATION_LIFETIME_SECONDS,
+    SUBJECT_REVOCATION_SIGNING_DOMAIN, SUBJECT_REVOCATION_VERSION,
 };
 pub use tenant_order::{
     tenant_order_signing_input, TenantAction, TenantOrderClaims, TenantOrderError,
@@ -245,6 +251,7 @@ impl GrantVerifier {
             Principal::new(claims.subject, attributes).map_err(GrantError::Principal)?;
         Ok(VerifiedDatasetGrant {
             principal,
+            issued_at_unix_seconds: claims.issued_at_unix_seconds,
             expires_at_unix_seconds: claims.expires_at_unix_seconds,
             commands: verify_command_capabilities(claims.commands)?,
         })
@@ -302,6 +309,7 @@ fn verify_command_capabilities(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedDatasetGrant {
     principal: Principal,
+    issued_at_unix_seconds: u64,
     expires_at_unix_seconds: u64,
     commands: GrantCommandCapabilities,
 }
@@ -315,6 +323,10 @@ impl VerifiedDatasetGrant {
         self.principal
     }
 
+    pub const fn issued_at_unix_seconds(&self) -> u64 {
+        self.issued_at_unix_seconds
+    }
+
     pub const fn expires_at_unix_seconds(&self) -> u64 {
         self.expires_at_unix_seconds
     }
@@ -326,8 +338,8 @@ impl VerifiedDatasetGrant {
         &self.commands
     }
 
-    pub fn into_parts(self) -> (Principal, u64, GrantCommandCapabilities) {
-        (self.principal, self.expires_at_unix_seconds, self.commands)
+    pub fn into_principal_and_commands(self) -> (Principal, GrantCommandCapabilities) {
+        (self.principal, self.commands)
     }
 }
 

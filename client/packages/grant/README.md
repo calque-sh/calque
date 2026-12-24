@@ -148,12 +148,12 @@ order posted again, before it expires or after a restart, is answered `409`
 
 ## Revoke access
 
-A grant ends on its own within 15 minutes. To end access at once, retire the
-authorization generation every outstanding grant carries, in two requests
-signed with the grant key:
+A grant ends on its own within 15 minutes. When someone's access changes, end
+the grants they hold at once: commit the change, then post an order that names
+their subject.
 
 ```ts
-import { mintFenceOrder, signRevocationBarrier } from "@calque/grant";
+import { mintSubjectRevocation } from "@calque/grant";
 
 const post = async (path: string, body: unknown) => {
   const response = await fetch(`${calque}${path}`, {
@@ -164,6 +164,31 @@ const post = async (path: string, body: unknown) => {
   if (!response.ok) throw new Error(`${path}: ${response.status}`);
   return response.json();
 };
+
+const order = mintSubjectRevocation(
+  {
+    keyId: "app-1",
+    audience: "app.example.com",
+    subject: user.id,
+    issuedAtUnixSeconds: now,
+    expiresAtUnixSeconds: now + 120,
+  },
+  key,
+);
+await post("/v1/authorization/revocations", { order });
+```
+
+Their pages call `auth()` and load what the new grant covers; nobody else's
+page notices. A grant signed in the same second as the revocation is refused
+with it, and the page asks `auth()` again. If `auth()` caches grants, drop that
+user's before you post the order. Post the same order again if you lose the
+answer: it revokes nothing more.
+
+To end everyone's access, retire the authorization generation every outstanding
+grant carries, in two requests:
+
+```ts
+import { mintFenceOrder, signRevocationBarrier } from "@calque/grant";
 
 // 1. The fence: Calque refuses generation 1 from here on.
 const order = mintFenceOrder(
@@ -197,6 +222,10 @@ has the routes' other answers.
 From a shell, each command prints the body its route takes:
 
 ```sh
+npx calque-grant revoke --key-file grant-key.pem --key-id app-1 \
+  --audience app.example.com --subject user-7 |
+  curl --fail-with-body --json @- "$CALQUE/v1/authorization/revocations"
+
 npx calque-grant fence --key-file grant-key.pem --key-id app-1 \
   --audience app.example.com --revoked-generation 1 --effective-generation 2 |
   curl --fail-with-body --json @- "$CALQUE/v1/authorization/fence" |
@@ -206,6 +235,10 @@ npx calque-grant fence --key-file grant-key.pem --key-id app-1 \
 
 | Command    | Flag                         | What it takes                                                   |
 | ---------- | ---------------------------- | --------------------------------------------------------------- |
+| `revoke`   | `--key-file`, `--key-id`     | As for `mint`.                                                  |
+|            | `--audience <audience>`      | The audience `calque serve` was started with.                   |
+|            | `--subject <subject>`        | Whose grants to revoke.                                         |
+|            | `--lifetime-seconds <n>`     | How long the order is valid, at most 300, and 120 unless given. |
 | `fence`    | `--key-file`, `--key-id`     | As for `mint`.                                                  |
 |            | `--audience <audience>`      | The audience `calque serve` was started with.                   |
 |            | `--revoked-generation <n>`   | The generation in force.                                        |

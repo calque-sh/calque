@@ -12,6 +12,7 @@ use serde::Serialize;
 use source_control::{PostgresTypeCodec, QualifiedTable, MAX_POSTGRES_IDENTIFIER_BYTES};
 
 use crate::{
+    child_tables::{self, name, ServedTable},
     inspect::{InspectionOutput, INSPECTION_SCHEMA_VERSION},
     tenant_columns::TenantColumns,
 };
@@ -124,6 +125,8 @@ pub struct InitOptions {
 pub struct Tenants {
     pub columns: TenantColumns,
     pub attribute: String,
+    /// The tables that reference a tenant's rows and are shared all the same.
+    pub shared: Vec<QualifiedTable>,
 }
 
 const PARTITION_TYPES: [&str; 6] = ["int2", "int4", "int8", "uuid", "text", "varchar"];
@@ -201,6 +204,31 @@ fn partitioning(
     Ok(Some((tenant.to_owned(), column.type_name.clone())))
 }
 
+fn served_table(
+    relation: &crate::inspect::RelationOutput,
+    primary_key: &[String],
+    tenant: Option<(String, String)>,
+) -> Result<ServedTable, String> {
+    let table = qualified(relation);
+    let Some(foreign_keys) = &relation.foreign_keys else {
+        return Err(format!(
+            "the inspection document does not say what table {} references, which --tenant-column needs; run `calque inspect` again",
+            table.display_name()
+        ));
+    };
+    Ok(ServedTable {
+        table,
+        tenant,
+        key: primary_key.to_vec(),
+        columns: relation
+            .columns
+            .iter()
+            .map(|column| (column.name.clone(), column.nullable))
+            .collect(),
+        foreign_keys: foreign_keys.iter().map(Into::into).collect(),
+    })
+}
+
 /// The statements that key `schema.table` by `column` and the rest of `key`:
 /// a unique index on them, made the table's replica identity, which needs
 /// `column` to be NOT NULL.
@@ -215,21 +243,27 @@ pub(crate) fn tenant_key_statements(
     while index.len() > 63 {
         index.pop();
     }
+    let index = name(&index);
+    let table = format!("{}.{}", name(schema), name(table));
     let columns = std::iter::once(column)
         .chain(
             key.iter()
                 .map(String::as_str)
                 .filter(|name| *name != column),
         )
+        .map(name)
         .collect::<Vec<_>>()
         .join(", ");
     let not_null = if nullable {
-        format!("ALTER TABLE {schema}.{table} ALTER COLUMN {column} SET NOT NULL; ")
+        format!(
+            "ALTER TABLE {table} ALTER COLUMN {} SET NOT NULL; ",
+            name(column)
+        )
     } else {
         String::new()
     };
     format!(
-        "{not_null}CREATE UNIQUE INDEX CONCURRENTLY {index} ON {schema}.{table} ({columns}); ALTER TABLE {schema}.{table} REPLICA IDENTITY USING INDEX {index};"
+        "{not_null}CREATE UNIQUE INDEX CONCURRENTLY {index} ON {table} ({columns}); ALTER TABLE {table} REPLICA IDENTITY USING INDEX {index};"
     )
 }
 
@@ -415,6 +449,7 @@ pub fn build(
     let mut tenant_types = std::collections::BTreeSet::new();
     let mut collections = Vec::with_capacity(inspection.relations.len());
     let mut commands = Vec::new();
+    let mut served = Vec::with_capacity(inspection.relations.len());
     for relation in &inspection.relations {
         // The client binds a collection only to the artifact table of the same
         // name, so the collection id is the table name; a lowered
@@ -448,13 +483,17 @@ pub fn build(
         }
 
         let (partition_column, shared) = match &options.tenants {
-            Some(tenants) => match partitioning(relation, &primary_key, tenants)? {
-                Some((column, type_name)) => {
-                    tenant_types.insert(type_name);
-                    (Some(column), None)
+            Some(tenants) => {
+                let tenant = partitioning(relation, &primary_key, tenants)?;
+                served.push(served_table(relation, &primary_key, tenant.clone())?);
+                match tenant {
+                    Some((column, type_name)) => {
+                        tenant_types.insert(type_name);
+                        (Some(column), None)
+                    }
+                    None => (None, Some(true)),
                 }
-                None => (None, Some(true)),
-            },
+            }
             None => (None, None),
         };
 
@@ -564,6 +603,9 @@ pub fn build(
             )
             .into());
         }
+        child_tables::check(&served, &tenants.shared, &tenants.columns).map_err(|refusal| {
+            format!("{refusal}. Then run `calque inspect` and `calque init` again")
+        })?;
     }
 
     let slot = match &options.slot {
@@ -735,6 +777,7 @@ mod tests {
                 table: "issues".to_owned(),
                 replica_identity: "default".to_owned(),
                 unlisted_required_columns: Vec::new(),
+                foreign_keys: Some(Vec::new()),
                 columns: vec![column("id", "uuid", Some(1)), column("title", "text", None)],
             }])
         };
@@ -819,6 +862,7 @@ mod tests {
             table: name.to_owned(),
             replica_identity: "default".to_owned(),
             unlisted_required_columns: Vec::new(),
+            foreign_keys: Some(Vec::new()),
             columns,
         };
         inspection(vec![
@@ -869,6 +913,7 @@ mod tests {
         let tenants = Tenants {
             columns: tenant_columns(&["tenant_id", &named]),
             attribute: "org".to_owned(),
+            shared: Vec::new(),
         };
         assert_eq!(
             shared_tables(&inspection, &tenants),
@@ -898,6 +943,7 @@ mod tests {
             let error = build(Tenants {
                 columns: tenant_columns(&["tenant_id", value]),
                 attribute: "org".to_owned(),
+                shared: Vec::new(),
             })
             .unwrap_err()
             .to_string();
@@ -910,6 +956,7 @@ mod tests {
             tenants: Some(Tenants {
                 columns: tenant_columns(&["tenant_id"]),
                 attribute: "org".to_owned(),
+                shared: Vec::new(),
             }),
             ..options()
         }
@@ -943,6 +990,36 @@ mod tests {
             assert!(collection.get("partitionColumn").is_none());
             assert!(collection.get("shared").is_none());
         }
+    }
+
+    #[test]
+    fn a_shared_table_that_references_a_tenants_rows_is_refused_unless_named() {
+        let mut inspection = tenant_inspection("int8");
+        let build_with = |inspection: &InspectionOutput, shared: Vec<QualifiedTable>| {
+            let mut options = tenant_options();
+            options.tenants.as_mut().unwrap().shared = shared;
+            build(inspection, &options).map_err(|error| error.to_string())
+        };
+        inspection.relations[0].foreign_keys = Some(vec![crate::inspect::ForeignKeyOutput {
+            columns: vec!["id".to_owned()],
+            referenced_schema: "public".to_owned(),
+            referenced_table: "tasks".to_owned(),
+            referenced_columns: vec!["id".to_owned()],
+            on_delete: "CASCADE".to_owned(),
+        }]);
+        let refusal = build_with(&inspection, Vec::new()).unwrap_err();
+        assert!(
+            refusal.contains("ALTER TABLE public.priorities ADD COLUMN tenant_id int8;"),
+            "{refusal}"
+        );
+        let priorities = QualifiedTable::parse_dotted("public.priorities").unwrap();
+        build_with(&inspection, vec![priorities]).unwrap();
+
+        // A document that does not say what a table references cannot tell.
+        inspection.relations[0].foreign_keys = None;
+        let refusal = build_with(&inspection, Vec::new()).unwrap_err();
+        assert!(refusal.contains("run `calque inspect` again"), "{refusal}");
+        build(&inspection, &options()).unwrap();
     }
 
     #[test]
@@ -991,6 +1068,7 @@ mod tests {
             table: "projects".to_owned(),
             replica_identity: "default".to_owned(),
             unlisted_required_columns: Vec::new(),
+            foreign_keys: Some(Vec::new()),
             columns: vec![
                 column("tenant_id", "int4", Some(1)),
                 column("id", "int8", Some(2)),
@@ -1012,6 +1090,7 @@ mod tests {
                 tenants: Some(Tenants {
                     columns: tenant_columns(&["tenant_id"]),
                     attribute: attribute.to_owned(),
+                    shared: Vec::new(),
                 }),
                 ..options()
             };
@@ -1029,6 +1108,7 @@ mod tests {
             table: "issue_tags".to_owned(),
             replica_identity: "default".to_owned(),
             unlisted_required_columns: Vec::new(),
+            foreign_keys: Some(Vec::new()),
             columns: vec![
                 column("bench_index", "int8", Some(1)),
                 column("tag", "text", None),
@@ -1056,6 +1136,7 @@ mod tests {
                 table: table.to_owned(),
                 replica_identity: "default".to_owned(),
                 unlisted_required_columns: Vec::new(),
+                foreign_keys: Some(Vec::new()),
                 columns: vec![column("id", "uuid", Some(1)), column("title", "text", None)],
             }]);
             let error = build(&document, &options())
@@ -1084,6 +1165,7 @@ mod tests {
             table: "issues".to_owned(),
             replica_identity: "default".to_owned(),
             unlisted_required_columns: Vec::new(),
+            foreign_keys: Some(Vec::new()),
             columns: vec![column("id", "uuid", Some(1)), column("title", "text", None)],
         }]);
         let options = InitOptions {
@@ -1117,6 +1199,7 @@ mod tests {
             table: "issues".to_owned(),
             replica_identity: "default".to_owned(),
             unlisted_required_columns: Vec::new(),
+            foreign_keys: Some(Vec::new()),
             columns: vec![column("id", "uuid", Some(1)), column("title", "text", None)],
         }]);
         let rendered = build(&document, &options()).unwrap();
@@ -1145,6 +1228,7 @@ mod tests {
                 table: "issues".to_owned(),
                 replica_identity: "default".to_owned(),
                 unlisted_required_columns: Vec::new(),
+                foreign_keys: Some(Vec::new()),
                 columns: vec![column("id", "uuid", Some(1)), column("title", "text", None)],
             },
             RelationOutput {
@@ -1152,6 +1236,7 @@ mod tests {
                 table: "issues".to_owned(),
                 replica_identity: "default".to_owned(),
                 unlisted_required_columns: Vec::new(),
+                foreign_keys: Some(Vec::new()),
                 columns: vec![column("id", "uuid", Some(1)), column("note", "text", None)],
             },
         ]);
@@ -1169,6 +1254,7 @@ mod tests {
             table: "events".to_owned(),
             replica_identity: "default".to_owned(),
             unlisted_required_columns: Vec::new(),
+            foreign_keys: Some(Vec::new()),
             columns: vec![column("payload", "jsonb", None)],
         }]);
         let error = build(&document, &options()).unwrap_err().to_string();
@@ -1246,6 +1332,7 @@ mod tests {
                 table: "tasks".to_owned(),
                 replica_identity: "default".to_owned(),
                 unlisted_required_columns: Vec::new(),
+                foreign_keys: Some(Vec::new()),
                 columns: vec![
                     column("id", "int8", Some(1)),
                     column("title", "text", None),
@@ -1257,6 +1344,7 @@ mod tests {
                 table: "invoices".to_owned(),
                 replica_identity: "default".to_owned(),
                 unlisted_required_columns: Vec::new(),
+                foreign_keys: Some(Vec::new()),
                 columns: vec![
                     column("id", "uuid", Some(1)),
                     column("amount", "int4", None),
@@ -1271,6 +1359,7 @@ mod tests {
                 table: "issue_tags".to_owned(),
                 replica_identity: "full".to_owned(),
                 unlisted_required_columns: Vec::new(),
+                foreign_keys: Some(Vec::new()),
                 columns: vec![
                     column("issue_id", "uuid", Some(1)),
                     column("tag_id", "uuid", Some(2)),
@@ -1281,6 +1370,7 @@ mod tests {
                 table: "shapes".to_owned(),
                 replica_identity: "default".to_owned(),
                 unlisted_required_columns: Vec::new(),
+                foreign_keys: Some(Vec::new()),
                 columns: vec![
                     column("id", "int8", Some(1)),
                     column("outline", "polygon", None),
@@ -1384,6 +1474,7 @@ mod tests {
             replica_identity: "default".to_owned(),
             columns,
             unlisted_required_columns: Vec::new(),
+            foreign_keys: Some(Vec::new()),
         };
         let command = |relation: &RelationOutput| {
             let relation = serde_json::from_value(serde_json::to_value(relation).unwrap()).unwrap();
@@ -1410,6 +1501,7 @@ mod tests {
             table: "ledger".to_owned(),
             replica_identity: "default".to_owned(),
             unlisted_required_columns: Vec::new(),
+            foreign_keys: Some(Vec::new()),
             columns: vec![
                 column("id", "numeric", Some(1)),
                 column("memo", "text", None),
@@ -1434,6 +1526,7 @@ mod tests {
             table: "issues".to_owned(),
             replica_identity: "default".to_owned(),
             unlisted_required_columns: Vec::new(),
+            foreign_keys: Some(Vec::new()),
             columns: vec![column("id", "uuid", Some(1)), column("title", "text", None)],
         }]);
         document.schema_version = "calque.pg-inspection.v0".to_owned();

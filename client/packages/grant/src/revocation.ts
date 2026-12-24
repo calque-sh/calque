@@ -1,7 +1,14 @@
 import { Buffer } from "node:buffer";
 import { type KeyObject } from "node:crypto";
 
-import { audience, keyId, refuse, unsigned, wellFormed } from "./claims.js";
+import {
+  audience,
+  keyId,
+  name,
+  refuse,
+  unsigned,
+  wellFormed,
+} from "./claims.js";
 import { signatureUnder, signUnder } from "./mint.js";
 
 /**
@@ -12,6 +19,16 @@ export const FENCE_ORDER_SIGNING_DOMAIN = "calque.authorization-fence.v1\0";
 
 /** The longest validity window Calque accepts for a fence order: 5 minutes. */
 export const MAX_FENCE_ORDER_LIFETIME_SECONDS = 5 * 60;
+
+/**
+ * Prefixed to a subject revocation's payload before signing, so that no other
+ * signature of the grant key verifies as one.
+ */
+export const SUBJECT_REVOCATION_SIGNING_DOMAIN =
+  "calque.subject-revocation.v1\0";
+
+/** The longest validity window Calque accepts for a revocation: 5 minutes. */
+export const MAX_SUBJECT_REVOCATION_LIFETIME_SECONDS = 5 * 60;
 
 /** Prefixed to a revocation barrier's preimage before signing. */
 export const REVOCATION_BARRIER_SIGNING_DOMAIN =
@@ -29,6 +46,16 @@ export interface FenceOrderClaims {
   readonly revokedGeneration: number;
   /** The generation to put in force, later than `revokedGeneration`. */
   readonly effectiveGeneration: number;
+  readonly issuedAtUnixSeconds: number;
+  readonly expiresAtUnixSeconds: number;
+}
+
+/** Everything a subject revocation states except its version, always 1. */
+export interface SubjectRevocationClaims {
+  readonly keyId: string;
+  readonly audience: string;
+  /** Whose grants to revoke, exactly as their `subject` spells it. */
+  readonly subject: string;
   readonly issuedAtUnixSeconds: number;
   readonly expiresAtUnixSeconds: number;
 }
@@ -58,6 +85,53 @@ const FENCE_ORDER_CLAIMS = new Set([
   "issuedAtUnixSeconds",
   "expiresAtUnixSeconds",
 ]);
+
+const SUBJECT_REVOCATION_CLAIMS = new Set([
+  "keyId",
+  "audience",
+  "subject",
+  "issuedAtUnixSeconds",
+  "expiresAtUnixSeconds",
+]);
+
+/**
+ * The order the backend posts as `{"order": …}` to
+ * `POST /v1/authorization/revocations`: it ends every grant `subject` was
+ * issued until now, and nobody else's. Post it once the subject's new access
+ * is committed, so that every grant `auth()` gives after it carries that.
+ */
+export function mintSubjectRevocation(
+  claims: SubjectRevocationClaims,
+  key: KeyObject,
+): string {
+  for (const field of Object.keys(claims))
+    if (!SUBJECT_REVOCATION_CLAIMS.has(field))
+      refuse(
+        `${field} is not a subject revocation claim; Calque refuses a payload with an unknown field`,
+      );
+  const issued = unsigned("issuedAtUnixSeconds", claims.issuedAtUnixSeconds);
+  const expires = unsigned("expiresAtUnixSeconds", claims.expiresAtUnixSeconds);
+  if (
+    expires <= issued ||
+    expires - issued > MAX_SUBJECT_REVOCATION_LIFETIME_SECONDS
+  )
+    refuse(
+      `a subject revocation is valid for 1 to ${String(MAX_SUBJECT_REVOCATION_LIFETIME_SECONDS)} s`,
+    );
+  const payload = [
+    `"version":1`,
+    `"keyId":${JSON.stringify(keyId(claims.keyId))}`,
+    `"audience":${JSON.stringify(audience(claims.audience))}`,
+    `"subject":${JSON.stringify(name("subject", claims.subject))}`,
+    `"issuedAtUnixSeconds":${String(issued)}`,
+    `"expiresAtUnixSeconds":${String(expires)}`,
+  ].join(",");
+  return signUnder(
+    SUBJECT_REVOCATION_SIGNING_DOMAIN,
+    Buffer.from(`{${payload}}`, "utf8"),
+    key,
+  );
+}
 
 /**
  * The order the backend posts as `{"order": …}` to

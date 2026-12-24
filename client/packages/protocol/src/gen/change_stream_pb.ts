@@ -1037,8 +1037,9 @@ export enum StreamErrorCode {
   REQUEST_INVALID = 9,
 
   /**
-   * A row moved between the partitions of a partitioned scope. The plan's
-   * state cannot take the move as a patch, so the client takes a fresh base.
+   * A row moved into the plan's partitions by an update that did not log the
+   * whole row, so it cannot be sent as an insert. The client takes a fresh
+   * base.
    *
    * @generated from enum value: PARTITION_MOVED = 10;
    */

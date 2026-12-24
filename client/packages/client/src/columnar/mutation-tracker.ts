@@ -24,7 +24,7 @@ import {
   terminal,
   type MutationTarget,
 } from "./mutation-tracking.js";
-import { AuthUnavailableError } from "../transport.js";
+import { AuthUnavailableError, WritePlanEndedError } from "../transport.js";
 import { cancelled } from "./session-errors.js";
 
 type Send = () => Promise<MutationResult>;
@@ -48,6 +48,8 @@ interface MutationSession<Mount> {
   hasHeldEcho(mutationId: string): boolean;
   drop(activation: Mount, mutationId: string): Promise<void>;
   fail(error: MutationSubmissionError): void;
+  /** Rebuilds the mount from a new plan: the server ended the one it had. */
+  planEnded(error: WritePlanEndedError): void;
 }
 
 /** Reconciles the server's reply and the canonical echo in either arrival order. */
@@ -470,6 +472,8 @@ export class MutationTracker<Mount> {
         if (result.state === "conflict")
           this.#publish({ ...target, state: "conflict", result });
         else this.#publish({ ...target, state: "rejected", result });
+        if (refusal instanceof WritePlanEndedError)
+          this.#session.planEnded(refusal);
       }
     }
     if (result.state === "conflict")

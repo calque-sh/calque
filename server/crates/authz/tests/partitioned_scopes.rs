@@ -255,35 +255,60 @@ fn a_shared_table_and_a_truncate_reach_every_tenant() {
     }
 }
 
+fn route(
+    policy: &AuthorizationPolicy,
+    principal: &Principal,
+    operation: &CanonicalOperation,
+) -> Result<Option<CanonicalOperation>, CanonicalAuthorizationError> {
+    policy
+        .scope_for(principal)
+        .unwrap()
+        .route_operation(operation)
+}
+
+/// `update_issue` as the canonical log holds it when `title` is stored out of
+/// line and the update did not write it.
+fn move_without_title(from: i64, to: i64, id: i64) -> CanonicalOperation {
+    let mut moved = update_issue(from, to, id);
+    let CanonicalOperationKind::UpdatePatch { changed_columns } = &mut moved.kind else {
+        unreachable!()
+    };
+    changed_columns.pop();
+    moved
+}
+
 #[test]
-fn a_row_changing_tenant_is_a_rebuild_boundary_for_both_tenants_and_no_other() {
+fn a_row_changing_tenant_is_deleted_from_the_one_and_inserted_in_the_other() {
     let policy = policy();
-    let moved = update_issue(TENANT_A, TENANT_B, 1);
-    for tenant_value in [TENANT_A, TENANT_B] {
-        let routed = policy
-            .scope_for(&tenant(tenant_value))
-            .unwrap()
-            .route_operation(&moved);
-        assert_eq!(
-            routed.unwrap_err(),
-            CanonicalAuthorizationError::PartitionMoved,
-            "tenant {tenant_value}"
-        );
-    }
-    assert!(!routed(&policy, TENANT_C, &moved));
-    // A whole transaction holding the move is refused, not delivered in part.
-    let scope = policy.scope_for(&tenant(TENANT_A)).unwrap();
+    // The update renumbers the row as well, so each key can only be its own.
+    let mut moved = update_issue(TENANT_A, TENANT_B, 1);
+    let CanonicalOperationKind::UpdatePatch { changed_columns } = &mut moved.kind else {
+        unreachable!()
+    };
+    changed_columns[1].value = CellValue::Int64(5);
+
+    let left = route(&policy, &tenant(TENANT_A), &moved).unwrap().unwrap();
+    assert_eq!(left, delete_issue(TENANT_A, 1));
+    let entered = route(&policy, &tenant(TENANT_B), &moved).unwrap().unwrap();
+    assert_eq!(entered.table_id, moved.table_id);
+    assert_eq!(entered.primary_key, issue_key(TENANT_B, 5));
     assert_eq!(
-        scope
-            .route_operations(&[insert_issue(TENANT_A, 2), moved.clone()])
-            .unwrap_err(),
-        CanonicalAuthorizationError::PartitionMoved
+        entered.kind,
+        CanonicalOperationKind::InsertFullRow {
+            columns: vec![
+                cell(1, CellValue::Int64(TENANT_B)),
+                cell(2, CellValue::Int64(5)),
+                cell(3, CellValue::Text("renamed".to_owned())),
+            ],
+        }
     );
+    assert!(!routed(&policy, TENANT_C, &moved));
     assert_eq!(
         policy.partition_touch(&moved).unwrap(),
         Some(PartitionTouch::Moved {
             from: PartitionValue::Int(TENANT_A),
             to: PartitionValue::Int(TENANT_B),
+            complete: true,
         })
     );
     assert_eq!(
@@ -292,6 +317,66 @@ fn a_row_changing_tenant_is_a_rebuild_boundary_for_both_tenants_and_no_other() {
             .unwrap(),
         Some(PartitionTouch::Row(PartitionValue::Int(TENANT_A)))
     );
+}
+
+#[test]
+fn a_row_that_moves_without_all_its_values_is_a_rebuild_boundary_where_it_enters() {
+    let policy = policy();
+    let moved = move_without_title(TENANT_A, TENANT_B, 1);
+    assert_eq!(
+        route(&policy, &tenant(TENANT_B), &moved).unwrap_err(),
+        CanonicalAuthorizationError::PartitionMoved
+    );
+    // The tenant it leaves needs no value of it, and neither does a scope of
+    // both, which holds the row already.
+    assert_eq!(
+        route(&policy, &tenant(TENANT_A), &moved).unwrap(),
+        Some(delete_issue(TENANT_A, 1))
+    );
+    assert_eq!(
+        route(&policy, &tenants(&[TENANT_A, TENANT_B]), &moved).unwrap(),
+        Some(moved.clone())
+    );
+    assert!(!routed(&policy, TENANT_C, &moved));
+    // A whole transaction holding the move is refused, not delivered in part.
+    let scope = policy.scope_for(&tenant(TENANT_B)).unwrap();
+    assert_eq!(
+        scope
+            .route_operations(&[insert_issue(TENANT_B, 2), moved.clone()])
+            .unwrap_err(),
+        CanonicalAuthorizationError::PartitionMoved
+    );
+    assert!(matches!(
+        policy.partition_touch(&moved).unwrap(),
+        Some(PartitionTouch::Moved {
+            complete: false,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_column_the_policy_withholds_is_neither_needed_nor_sent_where_a_row_enters() {
+    let mut definition = definition(3);
+    definition.tables[0].permitted_columns.pop();
+    let policy =
+        AuthorizationPolicy::compile_partitioned_detached(definition, partition(), &tables())
+            .unwrap();
+    for moved in [
+        update_issue(TENANT_A, TENANT_B, 1),
+        move_without_title(TENANT_A, TENANT_B, 1),
+    ] {
+        let entered = route(&policy, &tenant(TENANT_B), &moved).unwrap().unwrap();
+        assert_eq!(
+            entered.kind,
+            CanonicalOperationKind::InsertFullRow {
+                columns: vec![
+                    cell(1, CellValue::Int64(TENANT_B)),
+                    cell(2, CellValue::Int64(1)),
+                ],
+            }
+        );
+    }
 }
 
 fn tenants(values: &[i64]) -> Principal {
@@ -319,19 +404,28 @@ fn a_grant_naming_several_tenants_reads_their_rows_and_no_other_tenants() {
         .unwrap()
         .is_none());
 
-    // A move between two of its tenants is an update of one row it holds; a
-    // move in from, or out to, any other tenant is a rebuild boundary.
+    // A move between two of its tenants is an update of one row it holds, one
+    // out to any other tenant a delete, and one in from any other an insert.
     let within = update_issue(TENANT_A, TENANT_B, 1);
-    assert!(scope.route_operation(&within).unwrap().is_some());
-    for crossing in [
-        update_issue(TENANT_A, TENANT_C, 1),
-        update_issue(TENANT_C, TENANT_B, 1),
-    ] {
-        assert_eq!(
-            scope.route_operation(&crossing).unwrap_err(),
-            CanonicalAuthorizationError::PartitionMoved
-        );
-    }
+    assert_eq!(
+        scope.route_operation(&within).unwrap(),
+        Some(within.clone())
+    );
+    assert_eq!(
+        scope
+            .route_operation(&update_issue(TENANT_A, TENANT_C, 1))
+            .unwrap(),
+        Some(delete_issue(TENANT_A, 1))
+    );
+    let entered = scope
+        .route_operation(&update_issue(TENANT_C, TENANT_B, 1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(entered.primary_key, issue_key(TENANT_B, 1));
+    assert!(matches!(
+        entered.kind,
+        CanonicalOperationKind::InsertFullRow { .. }
+    ));
 }
 
 #[test]

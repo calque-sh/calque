@@ -118,7 +118,7 @@ export function audience(value: unknown): string {
 }
 
 /** A subject or an attribute name, as `authz::Principal::new` checks it. */
-function name(field: string, value: unknown): string {
+export function name(field: string, value: unknown): string {
   const text = wellFormed(field, value);
   if (text === "" || utf8Bytes(text) > MAX_NAME_BYTES || CONTROL.test(text))
     refuse(

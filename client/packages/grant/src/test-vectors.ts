@@ -36,6 +36,14 @@ export const fenceVector = (name: string): Buffer =>
 export const fenceText = (name: string): string =>
   fenceVector(name).toString("utf8");
 
+const revocationVectors = new URL(
+  "../../../../spec/fixtures/subject-revocation-v1/",
+  import.meta.url,
+);
+
+export const revocationVector = (name: string): Buffer =>
+  readFileSync(new URL(name, revocationVectors));
+
 /** A frozen payload, read back as the claims an issuer would be given. */
 export function claimsOf(payload: Buffer): DatasetGrantClaims {
   const { version, ...claims } = JSON.parse(payload.toString("utf8")) as {

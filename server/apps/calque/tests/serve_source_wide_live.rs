@@ -1431,7 +1431,7 @@ fn serve_refuses_a_command_that_names_a_default_its_table_lacks() {
 }
 
 /// A manifest with no command serves its collections read-only: no mutation
-/// route exists, whoever asks, and no connection opens to write through.
+/// route exists, whoever asks.
 #[test]
 #[ignore = "requires TEST_DATABASE_URL"]
 fn serve_without_a_command_serves_its_collections_read_only() {
@@ -1470,16 +1470,6 @@ fn serve_without_a_command_serves_its_collections_read_only() {
         );
         assert_eq!(mutation.status, 404);
     }
-    let writers: i64 = Client::connect(&database_url(), NoTls)
-        .unwrap()
-        .query_one(
-            "SELECT count(*) FROM pg_stat_activity \
-             WHERE datname = current_database() AND application_name = 'calque-mutations'",
-            &[],
-        )
-        .unwrap()
-        .get(0);
-    assert_eq!(writers, 0);
 
     assert!(serving.shutdown(), "serve must exit cleanly on SIGTERM");
     fixture.drop_source();

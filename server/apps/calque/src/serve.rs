@@ -620,6 +620,10 @@ impl GenerationSource for ServeSource {
             let source_epoch = prepared.activated.source_epoch().clone();
             run_blocking(move || fence.retirements(&source_epoch, PLAN_TTL)).await?
         };
+        let revoked_subjects = {
+            let fence = self.fence.clone();
+            run_blocking(move || fence.revoked_subjects()).await?
+        };
         if self.tables_changed {
             state_store.write_state(&self.state)?;
             self.tables_changed = false;
@@ -811,6 +815,7 @@ impl GenerationSource for ServeSource {
             revocation: Some(LocalRevocationConfig {
                 store: self.fence.clone(),
                 retired,
+                revoked_subjects,
                 recompile,
                 publisher: Arc::clone(&publisher),
             }),
@@ -2847,12 +2852,14 @@ mod tests {
                     "schema": "public",
                     "table": "priorities",
                     "replicaIdentity": "default",
+                    "foreignKeys": [],
                     "columns": [column("id", "int8", Some(1)), column("label", "text", None)],
                 },
                 {
                     "schema": "public",
                     "table": "tasks",
                     "replicaIdentity": "default",
+                    "foreignKeys": [],
                     "columns": [
                         column("tenant_id", "int8", Some(1)),
                         column("id", "int8", Some(2)),
@@ -2874,6 +2881,7 @@ mod tests {
                 .unwrap()
                 .unwrap(),
                 attribute: "org".to_owned(),
+                shared: Vec::new(),
             }),
         };
         let rendered =

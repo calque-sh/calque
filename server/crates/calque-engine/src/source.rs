@@ -19,9 +19,10 @@ use cdc_ingest::{AppendFailure, FenceError as IngestFenceError, IngestError};
 use postgres::{error::SqlState, Client};
 use source_control::quote_identifier;
 use source_control::{
-    inspect_column_defaults, inspect_enum_labels, inspect_source, ActivatedSource,
-    EnrollmentRequirements, EnrollmentSnapshot, PgoutputLaunchProfile, QualifiedTable,
-    SchemaRegistry, SchemaRegistryError, SharedEnumLabels, SourceIdentity, TableInspection,
+    inspect_column_defaults, inspect_enum_labels, inspect_foreign_keys, inspect_source,
+    ActivatedSource, EnrollmentRequirements, EnrollmentSnapshot, ForeignKey, PgoutputLaunchProfile,
+    QualifiedTable, SchemaRegistry, SchemaRegistryError, SharedEnumLabels, SourceIdentity,
+    TableInspection,
 };
 use source_runtime::{
     establish_persistent_source, establish_persistent_source_interruptible,
@@ -142,6 +143,19 @@ pub fn inspect_local_column_defaults(
         "calque-inspect",
     )?;
     Ok(inspect_column_defaults(&mut client, tables)?)
+}
+
+/// The foreign keys among `tables`, by the table that holds them.
+pub fn inspect_local_foreign_keys(
+    database_url: &DatabaseUrl,
+    tables: &BTreeSet<QualifiedTable>,
+) -> Result<BTreeMap<QualifiedTable, Vec<ForeignKey>>, LocalSourceError> {
+    let mut client = connect_owned(
+        database_url,
+        PostgresConnectionFamily::Inspect,
+        "calque-inspect",
+    )?;
+    Ok(inspect_foreign_keys(&mut client, tables)?)
 }
 
 fn inspect_identity(client: &mut Client) -> Result<SourceIdentity, LocalSourceError> {

@@ -26,12 +26,16 @@ export type { TenantAction, TenantOrderClaims } from "./mint.js";
 export {
   FENCE_ORDER_SIGNING_DOMAIN,
   MAX_FENCE_ORDER_LIFETIME_SECONDS,
+  MAX_SUBJECT_REVOCATION_LIFETIME_SECONDS,
   mintFenceOrder,
+  mintSubjectRevocation,
   REVOCATION_BARRIER_SIGNING_DOMAIN,
   signRevocationBarrier,
+  SUBJECT_REVOCATION_SIGNING_DOMAIN,
 } from "./revocation.js";
 export type {
   FenceOrderClaims,
   RevocationBarrierDraft,
   SignedRevocationBarrier,
+  SubjectRevocationClaims,
 } from "./revocation.js";

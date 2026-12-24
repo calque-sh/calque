@@ -380,6 +380,8 @@ async function bootstrapRefusal(response: Response): Promise<SyncError> {
       "none",
       "the server refused the bootstrap: the working set does not fit memoryBudgetBytes",
     );
+  if (status === 401 && code === "GRANT_REVOKED")
+    return new GrantRevokedError();
   const message = `bootstrap failed with HTTP ${status}${code === undefined ? "" : ` ${code}`}`;
   if (
     unavailable(response) &&
@@ -390,6 +392,23 @@ async function bootstrapRefusal(response: Response): Promise<SyncError> {
     return new SyncError("SERVER_ERROR", "sync", "none", message);
   if (status === 409) return new BootstrapConflictError(message);
   return responseError(status, "sync", message);
+}
+
+/**
+ * The grant is one the application revoked, or was issued in the second of the
+ * revocation, which a grant's clock cannot tell apart. The next one `auth()`
+ * gives may be good.
+ */
+export class GrantRevokedError extends SyncError {
+  constructor() {
+    super(
+      "AUTH_FAILED",
+      "auth",
+      "reset",
+      "bootstrap failed with HTTP 401 GRANT_REVOKED",
+    );
+    this.name = "GrantRevokedError";
+  }
 }
 
 /**
@@ -865,7 +884,11 @@ export async function submitMutationBatch(
     );
   }
   if (!response.ok) {
+    const planEnded =
+      response.status === 401 &&
+      (await response.text().catch(() => "")) === "PLAN_ENDED";
     timeout.dispose();
+    if (planEnded) throw new WritePlanEndedError(mutationId);
     // A caller without write capability gets the same 404 as an unmounted
     // route. No command ran either way, so the delta is dropped: kept for a
     // retry that cannot succeed, it would mask the row's canonical value.
@@ -929,6 +952,21 @@ export async function submitMutationBatch(
       "mutation response did not match the submitted mutation ID",
     );
   return outcome;
+}
+
+/**
+ * A write refused because the plan it names ended before the page heard of it:
+ * the application revoked the grant behind it, or `auth()` now gives one that
+ * covers other tenants. The write did not run.
+ */
+export class WritePlanEndedError extends MutationSubmissionError {
+  constructor(mutationId: string) {
+    super(
+      mutationId,
+      "MUTATION_REJECTED",
+      "the user's access changed since the page loaded its rows, so the write did not run; the page is loading the rows they have now",
+    );
+  }
 }
 
 /** The application-facing result one wire outcome publishes. */

@@ -411,14 +411,60 @@ restart.
 ### Revoking access
 
 A grant lasts at most 15 minutes, so access the application stops granting ends
-within that window on its own. To end it at once on a running `calque serve`,
-the application backend retires the authorization generation every outstanding
-grant carries and puts a later one in force, in two signed requests.
-Both are signed with the Ed25519 key the backend signs grants with, whose
-`keyId` must be one of the `--grant-verification-key-env` keys. Neither takes a
-bearer: only the key's holder can produce either body. `calque dev` mounts
-neither route. The backend can reach both through the TLS edge, which forwards
-every path; a request without an `Origin` header passes the origin check.
+within that window on its own. The application backend can end it at once on a
+running `calque serve`: for one person, by revoking their subject, or for
+everyone, by retiring the authorization generation every outstanding grant
+carries. Each request is signed with the Ed25519 key the backend signs grants
+with, whose `keyId` must be one of the `--grant-verification-key-env` keys. None
+takes a bearer: only the key's holder can produce the body. `calque dev` mounts
+none of these routes. The backend can reach them through the TLS edge, which
+forwards every path; a request without an `Origin` header passes the origin
+check.
+
+#### One person
+
+Commit the access change first, then `POST /v1/authorization/revocations` with
+`{"order": "<order>"}`. The order is `base64url(payload).base64url(signature)`,
+unpadded. The payload is this JSON object, and a field outside it is refused:
+
+```text
+{"version":1,"keyId":"…","audience":"…","subject":"…",
+ "issuedAtUnixSeconds":…,"expiresAtUnixSeconds":…}
+```
+
+The signature is Ed25519 over `calque.subject-revocation.v1`, a NUL byte, and
+the payload bytes. `subject` is the one the person's grants carry, and the order
+is valid from `issuedAtUnixSeconds` for at most 300 seconds.
+
+Calque commits the revocation to `calque_control.subject_revocation` before it
+acts on it, so a restart keeps it. The answer is `200` with
+`revokedThroughUnixSeconds`, the second the order arrived: every grant issued
+to the subject through that second is revoked. From the answer on:
+
+- their open change streams end, and a poll, a write or a bootstrap with what
+  they hold is refused with `401`; their artifact links answer `404`;
+- their pages call `auth()` and load the rows the new grant covers, as they do
+  when a grant expires. If the backend gives them no grant, they lock with
+  `reason: "expired"`;
+- nobody else's page notices, one that reads the same rows included.
+
+A grant's time is in whole seconds, so one signed in the second of the
+revocation is refused too, with the code `GRANT_REVOKED`. The page asks `auth()`
+again until it gets a later one, which adds up to about a second. An `auth()`
+that caches grants has to drop the cached one when it revokes.
+
+The same order posted again revokes nothing more, so a backend that lost the
+answer repeats it. `503` means the revocation may not be in force: post it
+again.
+
+`mintSubjectRevocation` in `@calque/grant` signs the order, `calque-grant
+revoke` prints the body from a shell, and `spec/fixtures/subject-revocation-v1/`
+has one to check another language against.
+
+#### Everyone
+
+This takes two requests. The first ends the generation, and the second tells
+its pages.
 
 1. **The fence.** `POST /v1/authorization/fence` with `{"order": "<order>"}`.
    The order is `base64url(payload).base64url(signature)`, unpadded. The
@@ -1263,6 +1309,12 @@ moved into or out of it, and no write to a shared table. Other tenants'
 writes and preparations move the log's head, but not the tenant's last
 change. Once something it reads has changed, its plan ends at the log's
 head and the page catches up to it before it is ready.
+
+A row that changes tenant is a delete for the tenant it leaves and an insert
+for the one it enters. An update that does not carry a value stored out of
+line cannot be such an insert, so the tenant the row enters is prepared again
+and its open pages load again; the log then says `a row moved into the tenant
+without all its values`. `docs/postgresql.md` gives the trigger that avoids it.
 
 The change log is trimmed under a partitioned scope too, behind the oldest
 of every tenant's cut, the start of each running preparation, the last entry

@@ -279,6 +279,35 @@ access", has both routes. The Node issuer's `mintFenceOrder` and
 holds an order and a signed barrier under the test-only key below, which both
 issuers must reproduce byte for byte.
 
+## Subject revocations
+
+A subject revocation ends every grant one subject was issued so far, and
+leaves the authorization generation in force. The backend posts
+`{"order": "<token>"}` to `POST /v1/authorization/revocations`. The order has
+the token's framing and size bounds, and is signed with one of the deployment's
+grant keys under its own domain: the 28 ASCII bytes
+`calque.subject-revocation.v1`, one NUL byte, then the payload
+(`SUBJECT_REVOCATION_SIGNING_DOMAIN` in
+`server/crates/dataset-grant/src/subject_revocation.rs`).
+
+| Field | JSON type | Rule |
+| --- | --- | --- |
+| `version` | integer | Exactly `1`. |
+| `keyId` | string | A key the deployment trusts, as in a grant. |
+| `audience` | string | The deployment's `--grant-audience`, as in a grant. |
+| `subject` | string | The subject to revoke, as in its grants. |
+| `issuedAtUnixSeconds` | integer | As in a grant. |
+| `expiresAtUnixSeconds` | integer | Later than `issuedAtUnixSeconds`, by at most 300. |
+
+An unknown field is refused. The answer, `{"revokedThroughUnixSeconds": n}`,
+names the second the order arrived, by the deployment's clock. A grant of the
+subject whose `issuedAtUnixSeconds` is `n` or less is refused, and so is every
+plan and artifact link drawn from one. The same order again returns the same
+second. `docs/design/operations.md`, "Revoking access", has the route. The Node
+issuer's `mintSubjectRevocation` signs it, and
+`spec/fixtures/subject-revocation-v1/` holds an order under the test-only key
+below, which both issuers must reproduce byte for byte.
+
 ## How the issuers serialize
 
 The verifier parses the payload with any field order and any whitespace, because

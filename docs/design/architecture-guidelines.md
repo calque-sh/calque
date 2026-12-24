@@ -136,9 +136,10 @@ Artifact identity includes source epoch, manifest version, collection set, schem
 
 - **INV-AUTH-001 — Application authority:** the application backend authenticates principals, evaluates business permissions and issues short-lived signed, versioned dataset grants. Calque verifies grants; browsers cannot widen them.
 - **INV-AUTH-002 — Read and write separation:** a read grant never implies mutation permission. Commands have explicit authorization and validation.
-- **INV-AUTH-003 — Sync-ready scopes:** simple immutable tenant/organization keys have a native path. Complex authorization requires an application-owned PostgreSQL projection containing the scope key and projected business row. Calque does not run arbitrary application code or generic live joins in CDC. A partitioned scope is that native path: the tenant column leads every partitioned table's primary key, a grant names 1 to 64 tenants served as one scope at one cursor, and a row that moves into or out of a scope is not delivered to it as a patch: the scope is rebuilt from a fresh cut.
+- **INV-AUTH-003 — Sync-ready scopes:** simple immutable tenant/organization keys have a native path. Complex authorization requires an application-owned PostgreSQL projection containing the scope key and projected business row. Calque does not run arbitrary application code or generic live joins in CDC. A partitioned scope is that native path: the tenant column leads every partitioned table's primary key, a grant names 1 to 64 tenants served as one scope at one cursor, and a row that changes tenant is delivered as a delete to a scope it leaves and as an insert to one it enters, neither naming the other tenant. A scope it enters is rebuilt from a fresh cut when the update did not log the whole row.
 - **INV-AUTH-004 — Revocation:** the server authorizes no new forbidden work after
-  the durable authorization-generation fence. A connected honest client suspends
+  the durable authorization-generation fence, nor for one subject after that
+  subject's durable revocation. A connected honest client suspends
   affected queries upon receipt of the ordered authenticated revocation barrier,
   then cancels or reauthorizes pending mutations, discards resident state, and
   rebuilds from a safe grant. Disconnected stale usability is bounded by grant

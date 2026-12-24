@@ -103,7 +103,9 @@ The collections above are cut to the fields that matter here.
 `calque init --tenant-column tenant_id` writes the whole file from an
 inspected database: a table whose key leads with `tenant_id` is partitioned,
 and a table without that column is shared. A table whose tenant column has
-another name takes `--tenant-column schema.table=column` as well. Every tenant column has one type,
+another name takes `--tenant-column schema.table=column` as well. A table that
+references a partitioned one and names no tenant is refused, with the statements
+that give it one, unless `--shared-table schema.table` says it is shared. Every tenant column has one type,
 `int2`, `int4`, `int8`, `uuid`, `text` or `varchar`, and the grant's attribute
 must have the same type, `text` for a `varchar` column. The bindings do not change: `TasksKey`
 still includes `tenant_id`, and a page sees only its own tenant's rows, so

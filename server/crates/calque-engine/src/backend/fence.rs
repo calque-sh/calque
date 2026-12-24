@@ -425,4 +425,49 @@ impl LocalBackend {
         }
         Ok(outcome)
     }
+
+    /// Acts on one signed order to revoke a subject's grants, and answers the
+    /// second through which every grant of the subject is revoked.
+    ///
+    /// The revocation reaches this process's clock and not only the order's
+    /// issue time, so it covers every grant of the subject admitted so far
+    /// whichever of the application's machines issued it. It is durable
+    /// before anything here acts on it, and once this answers nothing drawn
+    /// from a covered grant is signed, served or written.
+    pub(crate) async fn revoke_subject(&self, order: &str) -> Result<u64, RevocationError> {
+        let (Some(revocation), LocalCredentialPolicy::DatasetGrant(verifier)) =
+            (self.inner.revocation.as_ref(), &self.inner.credential)
+        else {
+            return Err(RevocationError::Unavailable);
+        };
+        let now = now_unix_seconds().map_err(|_| RevocationError::Unavailable)?;
+        let verified = verifier
+            .verify_subject_revocation(order, now)
+            .map_err(|_| RevocationError::Unauthorized)?;
+        let subject = SubjectDigest::of(&verified.subject);
+        let write = SubjectRevocationWrite {
+            subject: subject.clone(),
+            through_unix_seconds: now,
+            order_digest: Sha256::digest(order).into(),
+        };
+        let store = revocation.store.clone();
+        let through = tokio::task::spawn_blocking(move || store.revoke_subject(&write))
+            .await
+            .map_err(|_| RevocationError::Unavailable)?
+            .map_err(|_| RevocationError::Unavailable)?;
+        let _fence = self.inner.fence_lock.write().await;
+        let _builds = self.inner.build_fence.fence().await;
+        // The backend that takes over from a retired one may have read the
+        // revocations before this one was stored. The application posts the
+        // order again, and the next backend acts on it.
+        if self.retired() {
+            return Err(RevocationError::Unavailable);
+        }
+        self.inner
+            .plans
+            .revoked_subjects
+            .revoke(subject, through, now);
+        self.wake_builds_for_revocation();
+        Ok(through)
+    }
 }

@@ -91,11 +91,12 @@ pub(super) fn plan_scope(
 }
 
 /// What a plan's token is checked against: the key that signs it, the fence
-/// state, and the scopes this process rebuilt from the tokens it verified.
+/// state, the revoked subjects, and the scopes this process rebuilt from the tokens it verified.
 pub(super) struct Plans {
     pub(super) tokens: PlanTokens,
     pub(super) verified: VerifiedPlans,
     pub(super) retirements: StdRwLock<Retirements>,
+    pub(super) revoked_subjects: RevokedSubjects,
     pub(super) source_id: SourceId,
     pub(super) activated: ActivatedSource,
 }
@@ -114,16 +115,32 @@ impl Plans {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The token of `claims`, unless a fence has retired their generation.
-    pub(super) fn sign(&self, claims: &PlanClaims) -> Option<String> {
-        (claims.generation == self.retirements().generation).then(|| self.tokens.sign(claims))
+    /// The token of `claims`, unless a fence has retired their generation or
+    /// the grant they come from is revoked.
+    pub(super) fn sign(&self, claims: &PlanClaims) -> Result<String, BootstrapHttpError> {
+        if claims.generation != self.retirements().generation {
+            return Err(BootstrapHttpError::Unauthorized);
+        }
+        if self.revoked_subjects.covers(&claims.grantee) {
+            return Err(BootstrapHttpError::GrantRevoked);
+        }
+        Ok(self.tokens.sign(claims))
+    }
+
+    /// Refuses a plan whose grant is revoked. A page then drops its rows and
+    /// asks the application for a new grant.
+    fn refuse_revoked(&self, claims: &PlanClaims) -> Result<(), ChangeBatchError> {
+        if self.revoked_subjects.covers(&claims.grantee) {
+            return Err(ChangeBatchError::AuthorizationExpired);
+        }
+        Ok(())
     }
 
     /// The plan one build of `request` is served from, and the fence it is
     /// served under. The first build opens the plan into `held`. A later one
     /// reads what the token proved from `held`, since the token, this
     /// process's key and the request's client and tables stay as they were,
-    /// and asks again only what time and a fence can change.
+    /// and asks again only what time, a fence and a revocation can change.
     pub(super) fn for_build<'held>(
         &self,
         held: &'held mut Option<OpenedPlan>,
@@ -137,6 +154,7 @@ impl Plans {
                 if opened.claims.expired_at(now) {
                     return Err(TokenRefusal::Stale.into());
                 }
+                self.refuse_revoked(&opened.claims)?;
                 let (_, revocation) = self.retirements().resolve(
                     opened.claims.generation,
                     &opened.scope_hash,
@@ -169,6 +187,7 @@ impl Plans {
         {
             return Err(ChangeBatchError::InvalidPlanBinding);
         }
+        self.refuse_revoked(&claims)?;
         let table_starts =
             request_table_starts(request).ok_or(ChangeBatchError::InvalidTableSet)?;
         claims.check_tables(&table_starts, request.through_cursor_inclusive.is_none())?;
@@ -246,9 +265,13 @@ impl Plans {
         if claims.generation != self.retirements().generation {
             return Err(MutationHttpError::Unauthorized);
         }
-        // A plan of one tenant takes no write a grant of another signs.
-        if claims.scope_hash() != Some(*scope.scope_hash().as_bytes()) {
-            return Err(MutationHttpError::Forbidden);
+        // Nor under a plan whose grant was revoked, or by a grant that covers
+        // other tenants than the plan does: the member's access changed since
+        // the page took its plan.
+        if self.revoked_subjects.covers(&claims.grantee)
+            || claims.scope_hash() != Some(*scope.scope_hash().as_bytes())
+        {
+            return Err(MutationHttpError::PlanEnded);
         }
         Ok(claims.plan_id)
     }
@@ -460,6 +483,17 @@ impl LocalBackend {
             .inner
             .credential
             .resolve(bearer.expose(), serving.generation())?;
+        // Told apart from any other refusal, so a page that already asked for
+        // a new grant asks once more: seconds are the clock of a grant, and
+        // one issued in the second of the revocation is covered by it.
+        if self
+            .inner
+            .plans
+            .revoked_subjects
+            .covers(&credential.grantee)
+        {
+            return Err(BootstrapHttpError::GrantRevoked);
+        }
         // Nothing the client sent reaches this decision: the scope is the
         // policy's, and under a partitioned policy the verified grant's
         // tenant. A refusal here happens before any plan token, artifact
@@ -626,14 +660,15 @@ impl LocalBackend {
         let claims = self.inner.plans.tokens.claims(
             &terms,
             &scope,
+            credential.grantee.clone(),
             expires_at,
             &client_instance_id,
             &device_id,
         );
         let (generation, scope_hash) = (scope.generation(), *scope.scope_hash().as_bytes());
-        // Signing happens on one side of any fence: a plan the credential
-        // admitted before a fence and that reaches this point after it is
-        // refused here, before its token or any of its artifacts is signed.
+        // Signing happens on one side of any fence or revocation: a plan the
+        // credential admitted before one and that reaches this point after it
+        // is refused here, before its token or any of its artifacts is signed.
         let _fence = self.inner.fence_lock.read().await;
         if expires_at <= now_unix_micros().map_err(|_| BootstrapHttpError::Unavailable)? {
             return Err(BootstrapHttpError::Unauthorized);
@@ -650,11 +685,7 @@ impl LocalBackend {
                     .map_err(|_| BootstrapHttpError::Unavailable)?;
             }
         }
-        plan.authorization.scope_token = self
-            .inner
-            .plans
-            .sign(&claims)
-            .ok_or(BootstrapHttpError::Unauthorized)?;
+        plan.authorization.scope_token = self.inner.plans.sign(&claims)?;
         for (install, artifact) in plan.artifacts.iter_mut().zip(&artifact_grants) {
             let representation = &mut install.selected_representation;
             representation.download_url = self
@@ -665,6 +696,7 @@ impl LocalBackend {
                     artifact,
                     &plan.plan_id,
                     generation,
+                    &claims.grantee,
                 )
                 .map_err(|_| BootstrapHttpError::Unavailable)?;
         }

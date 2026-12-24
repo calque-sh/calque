@@ -50,6 +50,10 @@ pub trait MutationHttpBackend: Clone + Send + Sync + 'static {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MutationHttpError {
     Unauthorized,
+    /// The write names a plan its caller no longer holds: the grant behind it
+    /// was revoked, or the grant presented with it covers another scope. No
+    /// command ran, and a page answers it by asking for a new plan.
+    PlanEnded,
     Forbidden,
     /// The write surface does not exist for this caller. Byte-identical to the
     /// answer an unmounted route gives.
@@ -179,6 +183,7 @@ fn success_response(response: MutationBatchResponse) -> Response {
 fn error_class(error: MutationHttpError) -> &'static str {
     match error {
         MutationHttpError::Unauthorized => "unauthorized",
+        MutationHttpError::PlanEnded => "plan_ended",
         MutationHttpError::Forbidden => "forbidden",
         MutationHttpError::NotFound => "not_found",
         MutationHttpError::PayloadTooLarge => "payload_too_large",
@@ -190,6 +195,7 @@ fn error_class(error: MutationHttpError) -> &'static str {
 fn error_response(error: MutationHttpError) -> Response {
     let (status, message) = match error {
         MutationHttpError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
+        MutationHttpError::PlanEnded => (StatusCode::UNAUTHORIZED, "PLAN_ENDED"),
         MutationHttpError::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
         MutationHttpError::NotFound => (StatusCode::NOT_FOUND, "not found"),
         MutationHttpError::PayloadTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "payload too large"),

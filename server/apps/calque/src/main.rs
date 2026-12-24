@@ -7,6 +7,7 @@ use std::{
 
 use tracing_subscriber::{fmt, EnvFilter};
 
+mod child_tables;
 mod cli;
 mod dev;
 mod generations;

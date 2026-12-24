@@ -9,6 +9,10 @@
 //! the new generation's artifact. The decisions themselves --
 //! what is fenced, at which cursor, and what is refused afterwards -- are
 //! `LocalBackend`'s.
+//!
+//! One subject's access can end without any of that: a third signed order
+//! revokes the grants that subject was issued so far, and leaves the
+//! generation and its artifact as they are.
 
 use std::{
     collections::BTreeSet,
@@ -33,12 +37,16 @@ use snapshot_pipeline::PublicationAdmission;
 use sync_protocol::change::{Cursor, RevocationBarrier};
 use sync_types::{SourceEpoch, SourceId};
 use thiserror::Error;
+use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    guard::PostgresConnectionFamily, source::connect_owned, ArtifactBuilder, DatabaseUrl,
-    LocalBackend, LocalSnapshotError, LocalSourceError, PreparedLocalSource,
+    guard::PostgresConnectionFamily,
+    revoked_subjects::{RevokedSubjects, SubjectDigest, REVOCATION_KEPT_SECONDS},
+    source::connect_owned,
+    ArtifactBuilder, DatabaseUrl, LocalBackend, LocalSnapshotError, LocalSourceError,
+    PreparedLocalSource,
 };
 
 /// A fence order and a barrier are a few hundred bytes each; a batch of
@@ -47,7 +55,8 @@ const MAX_REVOCATION_BODY_BYTES: usize = 256 * 1024;
 
 /// The durable authorization-generation fence of one source: the smallest
 /// generation `calque serve` may ever serve again, what each fence retired,
-/// and the scopes issued under the generation in force.
+/// the scopes issued under the generation in force, and the subjects whose
+/// grants were revoked one by one.
 ///
 /// These are PostgreSQL rows rather than files in the state directory, so
 /// losing the state directory cannot reopen a fenced generation, and they are
@@ -132,6 +141,13 @@ pub(crate) struct FenceWrite<'a> {
     pub(crate) ceiling: u64,
     pub(crate) barrier_cursor: &'a Cursor,
     pub(crate) issued_at_unix_micros: u64,
+}
+
+/// What one subject revocation writes.
+pub(crate) struct SubjectRevocationWrite {
+    pub(crate) subject: SubjectDigest,
+    pub(crate) through_unix_seconds: u64,
+    pub(crate) order_digest: [u8; 32],
 }
 
 /// The unsigned barrier of one retired scope, which the application signs.
@@ -229,6 +245,14 @@ impl AuthorizationFenceStore {
                  FOREIGN KEY (source_id, revoked_generation)
                      REFERENCES calque_control.authorization_retirement,
                  CHECK ((signing_key_id IS NULL) = (signature IS NULL))
+             );
+             CREATE TABLE IF NOT EXISTS calque_control.subject_revocation (
+                 source_id text NOT NULL,
+                 subject_digest text NOT NULL,
+                 revoked_through_unix_seconds bigint NOT NULL
+                     CHECK (revoked_through_unix_seconds >= 0),
+                 order_digest bytea NOT NULL CHECK (octet_length(order_digest) = 32),
+                 PRIMARY KEY (source_id, subject_digest)
              );",
         )?;
         let generation = advance_in(&mut transaction, &self.source_id, configured)?;
@@ -366,6 +390,78 @@ impl AuthorizationFenceStore {
         }
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Records one subject's revocation and answers the second it reaches. An
+    /// order posted again moves nothing, and no order moves one back. The
+    /// revocations no unexpired grant can fall under are deleted with it.
+    pub(crate) fn revoke_subject(
+        &self,
+        write: &SubjectRevocationWrite,
+    ) -> Result<u64, AuthorizationFenceError> {
+        let mut client = self.connect()?;
+        let mut transaction = client.transaction()?;
+        transaction.execute(
+            "DELETE FROM calque_control.subject_revocation
+              WHERE source_id = $1 AND revoked_through_unix_seconds <= $2",
+            &[
+                &self.source_id.as_str(),
+                &stored(
+                    write
+                        .through_unix_seconds
+                        .saturating_sub(REVOCATION_KEPT_SECONDS),
+                )?,
+            ],
+        )?;
+        let through: i64 = transaction
+            .query_one(
+                "INSERT INTO calque_control.subject_revocation AS revoked
+                     (source_id, subject_digest, revoked_through_unix_seconds, order_digest)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (source_id, subject_digest) DO UPDATE
+                    SET revoked_through_unix_seconds = CASE
+                            WHEN revoked.order_digest = EXCLUDED.order_digest
+                            THEN revoked.revoked_through_unix_seconds
+                            ELSE GREATEST(revoked.revoked_through_unix_seconds,
+                                          EXCLUDED.revoked_through_unix_seconds)
+                        END,
+                        order_digest = EXCLUDED.order_digest
+                 RETURNING revoked_through_unix_seconds",
+                &[
+                    &self.source_id.as_str(),
+                    &write.subject.as_str(),
+                    &stored(write.through_unix_seconds)?,
+                    &write.order_digest.as_slice(),
+                ],
+            )?
+            .get(0);
+        transaction.commit()?;
+        unsigned(through)
+    }
+
+    /// The stored revocations an unexpired grant can still fall under. Read
+    /// by every backend as it starts, so a restart reopens no revoked grant.
+    pub fn revoked_subjects(&self) -> Result<RevokedSubjects, AuthorizationFenceError> {
+        let now = u64::try_from(OffsetDateTime::now_utc().unix_timestamp())
+            .map_err(|_| AuthorizationFenceError::Corrupt)?;
+        let kept = stored(now.saturating_sub(REVOCATION_KEPT_SECONDS))?;
+        let revoked = self
+            .connect()?
+            .query(
+                "SELECT subject_digest, revoked_through_unix_seconds
+                   FROM calque_control.subject_revocation
+                  WHERE source_id = $1 AND revoked_through_unix_seconds > $2",
+                &[&self.source_id.as_str(), &kept],
+            )?
+            .iter()
+            .map(|row| {
+                Ok((
+                    SubjectDigest::from_stored(row.get(0)),
+                    unsigned(row.get(1))?,
+                ))
+            })
+            .collect::<Result<Vec<_>, AuthorizationFenceError>>()?;
+        Ok(RevokedSubjects::from_stored(revoked))
     }
 
     /// Records that plans of `scope_hash` are issued under `generation`, so
@@ -707,11 +803,13 @@ impl From<LocalSnapshotError> for PublishFailure {
 }
 
 /// What `calque serve` hands `LocalBackend` to make a generation revocable.
-/// `calque dev` hands nothing, and mounts neither route.
+/// `calque dev` hands nothing, and mounts none of the routes.
 pub struct LocalRevocationConfig {
     pub store: AuthorizationFenceStore,
     /// What `store.retirements` read at startup.
     pub retired: Vec<StoredRetirement>,
+    /// What `store.revoked_subjects` read at startup.
+    pub revoked_subjects: RevokedSubjects,
     pub recompile: RecompileAuthorization,
     pub publisher: Arc<GenerationArtifactPublisher>,
 }
@@ -755,7 +853,7 @@ impl IntoResponse for RevocationError {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct FenceRequest {
+struct OrderRequest {
     order: String,
 }
 
@@ -829,7 +927,7 @@ struct BarriersResponse {
     expired: usize,
 }
 
-/// The two routes, or nothing when this deployment cannot revoke.
+/// The revocation routes, or nothing when this deployment cannot revoke.
 pub(crate) fn router(backend: LocalBackend) -> Router {
     if !backend.revocation_enabled() {
         return Router::new();
@@ -837,6 +935,7 @@ pub(crate) fn router(backend: LocalBackend) -> Router {
     Router::new()
         .route("/v1/authorization/fence", post(fence))
         .route("/v1/authorization/barriers", post(attach_barriers))
+        .route("/v1/authorization/revocations", post(revoke_subject))
         .layer(DefaultBodyLimit::max(MAX_REVOCATION_BODY_BYTES))
         .with_state(backend)
 }
@@ -846,7 +945,7 @@ async fn fence(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, RevocationError> {
-    let request: FenceRequest = parse_json(&headers, &body)?;
+    let request: OrderRequest = parse_json(&headers, &body)?;
     let fenced = backend.fence_generation(&request.order).await?;
     let drafts = fenced
         .drafts
@@ -873,6 +972,28 @@ async fn attach_barriers(
     Ok(no_store(
         StatusCode::OK,
         Json(BarriersResponse { attached, expired }),
+    ))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SubjectRevocationResponse {
+    /// Every grant of the subject issued in or before this second is refused.
+    revoked_through_unix_seconds: u64,
+}
+
+async fn revoke_subject(
+    State(backend): State<LocalBackend>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, RevocationError> {
+    let request: OrderRequest = parse_json(&headers, &body)?;
+    let revoked_through_unix_seconds = backend.revoke_subject(&request.order).await?;
+    Ok(no_store(
+        StatusCode::OK,
+        Json(SubjectRevocationResponse {
+            revoked_through_unix_seconds,
+        }),
     ))
 }
 
@@ -1227,19 +1348,19 @@ mod tests {
             "Application/JSON",
             "application/vnd.calque+json",
         ] {
-            let request: FenceRequest = parse_json(&json_headers(content_type), order).unwrap();
+            let request: OrderRequest = parse_json(&json_headers(content_type), order).unwrap();
             assert_eq!(request.order, "signed-order", "{content_type}");
         }
 
         for content_type in ["text/plain", "application/jsonx", "multipart/form-data"] {
             assert_eq!(
-                parse_json::<FenceRequest>(&json_headers(content_type), order).unwrap_err(),
+                parse_json::<OrderRequest>(&json_headers(content_type), order).unwrap_err(),
                 RevocationError::InvalidRequest,
                 "{content_type}"
             );
         }
         assert_eq!(
-            parse_json::<FenceRequest>(&HeaderMap::new(), order).unwrap_err(),
+            parse_json::<OrderRequest>(&HeaderMap::new(), order).unwrap_err(),
             RevocationError::InvalidRequest
         );
 
@@ -1252,7 +1373,7 @@ mod tests {
             br#"{"barriers":[]}"#,
         ] {
             assert_eq!(
-                parse_json::<FenceRequest>(&json, body).unwrap_err(),
+                parse_json::<OrderRequest>(&json, body).unwrap_err(),
                 RevocationError::InvalidRequest,
                 "{}",
                 String::from_utf8_lossy(body)

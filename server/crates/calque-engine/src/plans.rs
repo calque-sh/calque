@@ -20,6 +20,7 @@ use sync_types::{OpaqueCursor, PlanId, SourceEpoch, SourceId, TableId};
 
 use crate::{
     batch_room::PlanRoom,
+    revoked_subjects::Grantee,
     signing::{PlanKey, PLAN_DOMAIN},
 };
 
@@ -41,6 +42,7 @@ pub(crate) struct PlanClaims {
     tables: String,
     starts: String,
     binding: String,
+    pub(crate) grantee: Grantee,
 }
 
 impl PlanClaims {
@@ -133,11 +135,13 @@ impl PlanTokens {
     }
 
     /// The claims of a plan with `terms`, granted `scope` until
-    /// `expires_at_unix_micros` to one client instance and device.
+    /// `expires_at_unix_micros` to `grantee`, for one client instance and
+    /// device.
     pub(crate) fn claims(
         &self,
         terms: &PlanTerms,
         scope: &AuthorizedScope,
+        grantee: Grantee,
         expires_at_unix_micros: i64,
         client_instance_id: &str,
         device_id: &str,
@@ -156,6 +160,7 @@ impl PlanTokens {
             tables: URL_SAFE_NO_PAD.encode(tables_digest(&terms.table_starts)),
             starts: URL_SAFE_NO_PAD.encode(starts_digest(&terms.table_starts)),
             binding: URL_SAFE_NO_PAD.encode(binding_digest(client_instance_id, device_id)),
+            grantee,
         }
     }
 
@@ -464,6 +469,7 @@ mod tests {
         tokens.claims(
             &terms(&prepared),
             &prepared.scope,
+            Grantee::new("user-7", 100),
             expires_at,
             "client-1",
             "device-1",

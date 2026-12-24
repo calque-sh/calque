@@ -343,6 +343,10 @@ pub struct DevCommand {
     /// the tenant `--tenant` names.
     #[arg(long, value_name = "[SCHEMA.TABLE=]COLUMN", requires = "tenant")]
     pub tenant_column: Vec<TenantColumn>,
+    /// A table every tenant may read whole although it references a tenant's
+    /// rows, which is otherwise refused. Repeat it for each such table.
+    #[arg(long, value_name = "SCHEMA.TABLE", requires = "tenant_column", value_parser = QualifiedTable::parse_dotted)]
+    pub shared_table: Vec<QualifiedTable>,
     /// The tenant the shared bearer reads under `--tenant-column`: an integer,
     /// a UUID or a text, as the column is. Repeat it for a bearer that reads
     /// several.
@@ -515,6 +519,10 @@ pub struct InitCommand {
     /// column has another name.
     #[arg(long, value_name = "[SCHEMA.TABLE=]COLUMN")]
     pub tenant_column: Vec<TenantColumn>,
+    /// A table every tenant may read whole although it references a tenant's
+    /// rows, which is otherwise refused. Repeat it for each such table.
+    #[arg(long, value_name = "SCHEMA.TABLE", requires = "tenant_column", value_parser = QualifiedTable::parse_dotted)]
+    pub shared_table: Vec<QualifiedTable>,
     /// The grant attribute that holds a grant's tenant. Defaults to the
     /// tenant columns' name, and is required when they have several.
     #[arg(long, value_name = "NAME", requires = "tenant_column")]
@@ -573,6 +581,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         .into()),
                     },
                     columns,
+                    shared: command.shared_table,
                 }),
                 None => None,
             };

@@ -637,24 +637,20 @@ impl Entries {
         std::iter::once(scope.clone()).chain(wider).collect()
     }
 
-    /// The scopes whose rows a move between two tenants changes: those that
-    /// name both and keep the row, and those it enters or leaves.
+    /// The scopes whose rows a move between two tenants changes: those the row
+    /// stays in or leaves, and those it enters.
     fn moved(
         &self,
         from: &PartitionValue,
         to: &PartitionValue,
     ) -> (Vec<Partitions>, Vec<Partitions>) {
-        let (kept, left): (Vec<_>, Vec<_>) = self
-            .naming(from)
-            .iter()
-            .cloned()
-            .partition(|scope| scope.contains(to));
         let entered = self
             .naming(to)
             .iter()
             .filter(|scope| !scope.contains(from))
-            .cloned();
-        (kept, left.into_iter().chain(entered).collect())
+            .cloned()
+            .collect();
+        (self.naming(from).to_vec(), entered)
     }
 }
 
@@ -899,7 +895,7 @@ impl TenantState {
         if rebuild && moved {
             entry.moved_builds += 1;
             if entry.moved_builds > MAX_MOVED_BUILDS {
-                tracing::warn!(target: "calque::tenants", tenant = %value, builds = entry.moved_builds, "rows kept moving into or out of the tenant during its builds; it is left cold until it is asked for again");
+                tracing::warn!(target: "calque::tenants", tenant = %value, builds = entry.moved_builds, "rows kept moving into the tenant during its builds without all their values; it is left cold until it is asked for again");
                 rebuild = false;
                 entry.interrupted += 1;
             } else {
@@ -2355,7 +2351,7 @@ impl Tenants {
                     BuildEnd::OverBound
                 }
                 Err(error) if error.partition_moved() => {
-                    tracing::info!(target: "calque::tenants", tenant = %value, "a row moved into or out of the tenant during its build");
+                    tracing::info!(target: "calque::tenants", tenant = %value, "a row moved into the tenant during its build without all its values");
                     BuildEnd::Moved
                 }
                 Err(error) => {
@@ -2670,16 +2666,21 @@ impl Tenants {
                 };
                 let sequence = record.position.sequence;
                 for operation in &transaction.operations {
-                    // The scopes that hold the row after the operation as they
-                    // did before it, and those it left or entered.
-                    let (held, crossed) = match policy.partition_touch(operation) {
+                    // The scopes that take the operation as a change, and those
+                    // that rebuild for it.
+                    let (patched, rebuilt) = match policy.partition_touch(operation) {
                         Ok(Some(PartitionTouch::Row(value))) => {
                             (state.entries.naming(&value).to_vec(), Vec::new())
                         }
-                        Ok(Some(PartitionTouch::Moved { from, to })) => {
-                            let scopes = state.entries.moved(&from, &to);
-                            moves.push((from, to, sequence));
-                            scopes
+                        Ok(Some(PartitionTouch::Moved { from, to, complete })) => {
+                            let (mut patched, entered) = state.entries.moved(&from, &to);
+                            if complete {
+                                patched.extend(entered);
+                                (patched, Vec::new())
+                            } else {
+                                moves.push((from, to, sequence));
+                                (patched, entered)
+                            }
                         }
                         Ok(Some(PartitionTouch::Every) | None) => {
                             state.shared_touched_at = sequence;
@@ -2692,13 +2693,13 @@ impl Tenants {
                             continue;
                         }
                     };
-                    for scope in held.iter().chain(&crossed) {
+                    for scope in patched.iter().chain(&rebuilt) {
                         if let Some(entry) = state.entries.get_mut(scope) {
                             entry.touched_at = sequence;
                             touched.insert(scope.clone(), sequence);
                         }
                     }
-                    for scope in held {
+                    for scope in patched {
                         let Some(entry) = state.entries.get_mut(&scope) else {
                             continue;
                         };
@@ -2739,10 +2740,10 @@ impl Tenants {
         shared
     }
 
-    /// A row moved between two tenants at a sequence: the cut before it of a
-    /// scope the row left or entered cannot be patched forward, so it is
-    /// retired and each warm one is built again. A scope that names both
-    /// tenants keeps its cut.
+    /// A row moved into a tenant at a sequence and the log does not hold the
+    /// whole row: the cut before it of a scope the row entered cannot be
+    /// patched forward, so it is retired and each warm one is built again. A
+    /// scope the row stayed in or left keeps its cut.
     async fn invalidate_moved(&self, moves: Vec<(PartitionValue, PartitionValue, u64)>) {
         let _fence = self.inner.publish_fence.write().await;
         let mut retire = Vec::new();
@@ -2753,8 +2754,8 @@ impl Tenants {
             let moves = moves
                 .iter()
                 .flat_map(|(from, to, sequence)| {
-                    let (_, crossed) = state.entries.moved(from, to);
-                    crossed.into_iter().map(|scope| (scope, *sequence))
+                    let (_, entered) = state.entries.moved(from, to);
+                    entered.into_iter().map(|scope| (scope, *sequence))
                 })
                 .collect::<Vec<_>>();
             for (value, sequence) in moves {
@@ -2768,12 +2769,12 @@ impl Tenants {
                     tenant: directory_key(&value),
                     sequence,
                 });
-                tracing::info!(target: "calque::tenants", tenant = %value, sequence, had_cut, "a row moved out of or into the tenant; its cut is retired");
+                tracing::info!(target: "calque::tenants", tenant = %value, sequence, had_cut, "a row moved into the tenant without all its values; its cut is retired");
                 if let Some(prepared) = prepared {
                     retire.push(Retire::Scope {
                         prepared: Box::new(prepared),
                         keep: None,
-                        reason: "a row moved into or out of the tenant",
+                        reason: "a row moved into the tenant without all its values",
                     });
                 }
                 if let Some(priority) = build {
@@ -3340,11 +3341,11 @@ mod tests {
         assert_eq!(entries.naming(&tenant_1), [one.clone(), both.clone()]);
         assert!(entries.naming(&PartitionValue::Int(9)).is_empty());
 
-        // A move between two tenants of one scope stays in it, and is a
-        // boundary for the scope that names only one of them.
-        let (kept, crossed) = entries.moved(&tenant_1, &tenant_2);
-        assert_eq!(kept, std::slice::from_ref(&both));
-        assert_eq!(crossed, [one.clone(), two.clone()]);
+        // A row that moves between two tenants stays in or leaves each scope
+        // that names the first, and enters the one that names only the second.
+        let (patched, entered) = entries.moved(&tenant_1, &tenant_2);
+        assert_eq!(patched, [one.clone(), both.clone()]);
+        assert_eq!(entered, std::slice::from_ref(&two));
 
         // What holds a copy of a tenant's rows, whether or not it was opened
         // alone.

@@ -411,6 +411,7 @@ fn mounted_tasks_and_projects() -> MountedCommands {
 
 fn grant_credential(commands: GrantCommandCapabilities) -> ResolvedCredential {
     ResolvedCredential {
+        grantee: Grantee::new("tenant-user", 100),
         principal: Principal::new("tenant-user", BTreeMap::new()).unwrap(),
         expires_at_unix_seconds: Some(1_000),
         commands,
@@ -684,6 +685,7 @@ fn plans_for(prepared: &PreparedLocalSource, key: u8, generation: u64) -> Plans 
         ),
         verified: VerifiedPlans::new(DEFAULT_MAX_ACTIVE_PLANS),
         retirements: StdRwLock::new(Retirements::new(generation, PLAN_TTL)),
+        revoked_subjects: RevokedSubjects::default(),
         source_id: SourceId::new("source-1").unwrap(),
         activated: prepared.activated.clone(),
     }
@@ -747,6 +749,7 @@ impl Fixture {
                 table_starts: BTreeMap::from([(self.table(), Some(self.cursor(1)))]),
             },
             scope,
+            grantee(),
             expires_at,
             "client-1",
             "device-1",
@@ -965,6 +968,7 @@ fn a_plan_is_bound_to_the_client_and_device_its_bootstrap_named() {
             table_starts: BTreeMap::from([(fixture.table(), Some(fixture.cursor(1)))]),
         },
         &fixture.prepared.scope,
+        grantee(),
         claims.expires_at_unix_micros,
         "client-2",
         "device-1",
@@ -1068,9 +1072,74 @@ fn a_renewal_across_schema_generations_is_asked_to_rebuild() {
 fn a_plan_of_a_fenced_generation_is_never_signed() {
     let fixture = fixture();
     let claims = fixture.claims_for("plan-1", &fixture.prepared.scope, 2_000_000);
-    assert!(fixture.plans.sign(&claims).is_some());
+    assert!(fixture.plans.sign(&claims).is_ok());
     fixture.fence(&[fixture.scope_hash()], 7, 1_000_000);
-    assert_eq!(fixture.plans.sign(&claims), None);
+    assert_eq!(
+        fixture.plans.sign(&claims),
+        Err(BootstrapHttpError::Unauthorized)
+    );
+}
+
+/// Whom the fixture's plans are granted to, in the first second of its clock.
+fn grantee() -> Grantee {
+    Grantee::new("user-7", 1)
+}
+
+fn revoke(fixture: &Fixture, subject: &str, through: u64) {
+    fixture
+        .plans
+        .revoked_subjects
+        .revoke(SubjectDigest::of(subject), through, through);
+}
+
+/// A revoked grant's plan is refused everywhere a plan is checked: at the
+/// signing a bootstrap reaches after the revocation, a new change request,
+/// the next build of an open stream, and a write. Someone else's revocation,
+/// and one that ends before the grant was issued, change none of them.
+#[test]
+fn a_plan_ends_with_the_revocation_of_the_grant_it_came_from() {
+    let fixture = fixture();
+    let claims = fixture.claims_for("plan-1", &fixture.prepared.scope, 2_000_000);
+    let token = fixture.plans.sign(&claims).unwrap();
+    let incoming = fixture.request("plan-1", &token, "device-1", Some(1));
+    let mut held = None;
+    let mut build = |fixture: &Fixture| {
+        fixture
+            .plans
+            .for_build(
+                &mut held,
+                &fixture.serving,
+                &incoming,
+                incoming.request(),
+                1_000_000,
+            )
+            .map(|_| ())
+    };
+    revoke(&fixture, "someone-else", 5);
+    revoke(&fixture, "user-7", 0);
+    assert!(build(&fixture).is_ok());
+    assert!(build(&fixture).is_ok());
+    assert!(fixture.resolve(&token, 1_000_000).is_ok());
+    assert!(fixture.write(&token, "device-1", 1_000_000).is_ok());
+    assert!(fixture.plans.sign(&claims).is_ok());
+
+    revoke(&fixture, "user-7", 1);
+    assert!(matches!(
+        build(&fixture),
+        Err(ChangeBatchError::AuthorizationExpired)
+    ));
+    assert!(matches!(
+        fixture.resolve(&token, 1_000_000),
+        Err(ChangeBatchError::AuthorizationExpired)
+    ));
+    assert_eq!(
+        fixture.write(&token, "device-1", 1_000_000),
+        Err(MutationHttpError::PlanEnded)
+    );
+    assert_eq!(
+        fixture.plans.sign(&claims),
+        Err(BootstrapHttpError::GrantRevoked)
+    );
 }
 
 /// A fence retires the generation once: one draft for each scope issued
@@ -1191,7 +1260,7 @@ fn a_fenced_plan_takes_no_write() {
 
 /// A plan of one scope takes no write a grant of another scope signs.
 #[test]
-fn a_write_under_a_scope_its_plan_was_not_signed_for_is_forbidden() {
+fn a_write_under_a_scope_its_plan_was_not_signed_for_ends_the_plan() {
     let fixture = fixture();
     let token = fixture.token("plan-1", 2_000_000);
     let other = other_scope();
@@ -1199,7 +1268,7 @@ fn a_write_under_a_scope_its_plan_was_not_signed_for_is_forbidden() {
         fixture
             .plans
             .authorize_write(token.as_bytes(), "client-1", "device-1", &other, 1_000_000),
-        Err(MutationHttpError::Forbidden)
+        Err(MutationHttpError::PlanEnded)
     );
 }
 

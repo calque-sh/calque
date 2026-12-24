@@ -17,6 +17,7 @@ import { mintGrant } from "./mint.js";
 import {
   claimsOf,
   fenceText,
+  revocationVector,
   KEY_FILE,
   KEY_ID,
   text,
@@ -389,6 +390,53 @@ describe("calque-grant fence", () => {
       FENCE.slice(0, -2),
       [...FENCE, "--subject", "me"],
       [...FENCE, "--generation", "9"],
+    ]) {
+      const result = calqueGrant(args);
+      expect(result.code, args.join(" ")).toBe(2);
+      expect(result.stdout).toBe("");
+    }
+  });
+});
+
+const REVOKE = [
+  "revoke",
+  "--key-file",
+  vectorPath(KEY_FILE),
+  "--key-id",
+  KEY_ID,
+  "--audience",
+  "calque.vectors.test",
+  "--subject",
+  "Zoë/7",
+];
+
+describe("calque-grant revoke", () => {
+  it("prints the revocation route's body, with the frozen order", () => {
+    const result = calqueGrant([...REVOKE, "--lifetime-seconds", "300"]);
+    expect(result.code, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({
+      order: revocationVector("order.token").toString("utf8"),
+    });
+  });
+
+  it("is valid for 120 seconds unless told otherwise", () => {
+    const { order } = JSON.parse(calqueGrant(REVOKE).stdout) as {
+      order: string;
+    };
+    expect(
+      JSON.parse(
+        Buffer.from(order.split(".")[0] ?? "", "base64url").toString("utf8"),
+      ),
+    ).toMatchObject({
+      issuedAtUnixSeconds: 1_800_000_000,
+      expiresAtUnixSeconds: 1_800_000_120,
+    });
+  });
+
+  it("is a usage error without a subject, or with a flag of fence's", () => {
+    for (const args of [
+      REVOKE.slice(0, -2),
+      [...REVOKE, "--revoked-generation", "1"],
     ]) {
       const result = calqueGrant(args);
       expect(result.code, args.join(" ")).toBe(2);

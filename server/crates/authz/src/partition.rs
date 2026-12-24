@@ -3,17 +3,22 @@
 //!
 //! A row belongs to the partition its key's leading part names. The router
 //! reads that part from the canonical key, so a row never reaches a scope that
-//! does not name its partition. An update that changes it is a change of key
-//! within a scope that names both partitions, and a rebuild boundary for one
-//! that names only the partition the row leaves or enters, which cannot
-//! express the move as a patch.
+//! does not name its partition. An update that changes it moves the row: a
+//! change of key within a scope that names both partitions, a delete in one
+//! that names only the partition it leaves, and an insert in one that names
+//! only the partition it enters. The canonical log holds a value PostgreSQL
+//! stored out of line only when the update wrote it, so a scope the row enters
+//! rebuilds when one is missing.
 
 use std::{fmt, sync::Arc};
 
-use canonical_log::{CanonicalOperation, CanonicalOperationKind, CellValue};
+use canonical_log::{CanonicalOperation, CanonicalOperationKind, CellValue, ColumnValue};
 use postgres_protocol::escape::escape_literal;
 use source_control::PostgresTypeCodec;
-use sync_protocol::{change::cell_value::Kind, decode_primary_key};
+use sync_protocol::{
+    change::{cell_value::Kind, ColumnValue as WireColumnValue, PrimaryKey},
+    decode_primary_key, encode_primary_key,
+};
 use sync_types::ColumnId;
 
 use crate::{CanonicalAuthorizationError, PrincipalValue};
@@ -271,6 +276,9 @@ pub enum PartitionTouch {
     Moved {
         from: PartitionValue,
         to: PartitionValue,
+        /// Whether the update carries the whole row, so a scope the row
+        /// enters takes it as an insert.
+        complete: bool,
     },
     /// A truncate, which clears the table in every partition.
     Every,
@@ -282,6 +290,7 @@ pub enum PartitionTouch {
 pub(crate) fn partition_touch(
     operation: &CanonicalOperation,
     column: ColumnId,
+    permitted: &[ColumnId],
 ) -> Result<PartitionTouch, CanonicalAuthorizationError> {
     if matches!(
         operation.kind,
@@ -294,35 +303,103 @@ pub(crate) fn partition_touch(
     if let Some(new) = moved_value(operation, column) {
         let to = PartitionValue::from_cell(new)?;
         if to != from {
-            return Ok(PartitionTouch::Moved { from, to });
+            return Ok(PartitionTouch::Moved {
+                from,
+                to,
+                complete: entering_row(operation, permitted)?.is_some(),
+            });
         }
     }
     Ok(PartitionTouch::Row(from))
 }
 
-/// Whether one operation of a partitioned table belongs to `partitions`:
-/// `Ok(true)` to deliver it, `Ok(false)` to omit it, and
-/// [`CanonicalAuthorizationError::PartitionMoved`] for a move into or out of
-/// them. A move between two of them is delivered, as a change of key.
-pub(crate) fn routes_to(
-    operation: &CanonicalOperation,
+/// One operation of a partitioned table as a scope of `partitions` takes it,
+/// or `None` when none of them holds the row. A row that moves out of them is
+/// deleted under the key they knew, and one that moves in is inserted, or
+/// [`CanonicalAuthorizationError::PartitionMoved`] when the update does not
+/// carry it whole. A move between two of them stays a change of key.
+pub(crate) fn route(
+    operation: CanonicalOperation,
     column: ColumnId,
+    permitted: &[ColumnId],
     partitions: &Partitions,
-) -> Result<bool, CanonicalAuthorizationError> {
+) -> Result<Option<CanonicalOperation>, CanonicalAuthorizationError> {
     if matches!(
         operation.kind,
         CanonicalOperationKind::TruncateAuthorizedTable { .. }
     ) {
-        return Ok(true);
+        return Ok(Some(operation));
     }
-    let kind = leading_key_part(&operation.primary_key, column)?;
-    let owned = partitions.holds_key_part(&kind)?;
-    if let Some(new) = moved_value(operation, column) {
-        if partitions.holds_cell(new)? != owned {
-            return Err(CanonicalAuthorizationError::PartitionMoved);
-        }
+    let held = partitions.holds_key_part(&leading_key_part(&operation.primary_key, column)?)?;
+    let holds = match moved_value(&operation, column) {
+        Some(new) => partitions.holds_cell(new)?,
+        None => held,
+    };
+    match (held, holds) {
+        (true, true) => Ok(Some(operation)),
+        (false, false) => Ok(None),
+        (true, false) => Ok(Some(CanonicalOperation {
+            kind: CanonicalOperationKind::DeleteByKey,
+            ..operation
+        })),
+        (false, true) => entering_row(&operation, permitted)?
+            .map(Some)
+            .ok_or(CanonicalAuthorizationError::PartitionMoved),
     }
-    Ok(owned)
+}
+
+/// The row an update that changes its key leaves, under its new key, or `None`
+/// when the update does not carry every column of `permitted` and of the key.
+fn entering_row(
+    operation: &CanonicalOperation,
+    permitted: &[ColumnId],
+) -> Result<Option<CanonicalOperation>, CanonicalAuthorizationError> {
+    let CanonicalOperationKind::UpdatePatch { changed_columns } = &operation.kind else {
+        return Ok(None);
+    };
+    let value = |column: ColumnId| {
+        changed_columns
+            .iter()
+            .find(|changed| changed.column_id == column)
+            .map(|changed| &changed.value)
+    };
+    let old = decode_primary_key(&operation.primary_key)
+        .map_err(|_| CanonicalAuthorizationError::InvalidPartitionKey)?;
+    let Some(parts) = old
+        .parts
+        .iter()
+        .map(|part| {
+            value(ColumnId::new(part.column_id)).map(|value| WireColumnValue {
+                column_id: part.column_id,
+                value: Some(value.wire()),
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    let Some(columns) = permitted
+        .iter()
+        .map(|&column_id| {
+            value(column_id).map(|value| ColumnValue {
+                column_id,
+                value: value.clone(),
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    let primary_key = encode_primary_key(&PrimaryKey {
+        codec_version: old.codec_version,
+        parts,
+    })
+    .map_err(|_| CanonicalAuthorizationError::InvalidPartitionKey)?;
+    Ok(Some(CanonicalOperation {
+        table_id: operation.table_id.clone(),
+        primary_key,
+        kind: CanonicalOperationKind::InsertFullRow { columns },
+    }))
 }
 
 /// Whether a row key of a partitioned table names one of `partitions`.

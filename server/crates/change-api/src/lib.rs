@@ -3488,11 +3488,11 @@ mod tests {
     }
 
     /// Tenants 1 and 2 hold a task of the same id; a third transaction moves
-    /// tenant 1's task to tenant 2. Tenant 1's plan is served its own insert
-    /// and not tenant 2's, and stops at the move, as tenant 2's does; tenant
-    /// 3's plan reads past all three and is served nothing.
+    /// tenant 1's task to tenant 2. Each plan is served its own insert, then
+    /// the move, as a delete to tenant 1 and an insert to tenant 2; tenant 3's
+    /// plan reads past all three and is served nothing.
     #[test]
-    fn a_partitioned_plan_gets_its_own_rows_and_stops_at_a_move() {
+    fn a_partitioned_plan_gets_its_own_rows_and_its_side_of_a_move() {
         let directory = TempDir::new().unwrap();
         let mut log = FileCanonicalLog::open(directory.path(), source_id(), epoch()).unwrap();
         for (sequence, tenant) in [(1, 1_u8), (2, 2)] {
@@ -3538,24 +3538,30 @@ mod tests {
                 .build_at(&request, 9_999)
         };
 
-        let first = build(1, 2).unwrap();
-        assert_eq!(first.relevant_transactions, 1);
-        let operations = frames(&first.to_bytes())
-            .into_iter()
-            .filter_map(|frame| match frame.body {
-                Some(change_stream_frame::Body::TransactionFragment(fragment)) => Some(fragment),
-                _ => None,
-            })
-            .flat_map(|fragment| fragment.operations)
-            .collect::<Vec<_>>();
-        assert_eq!(operations.len(), 1);
-        assert_eq!(operations[0].primary_key, task_key(1, 10));
-        for tenant in [1, 2] {
-            assert!(matches!(
-                build(tenant, 3),
-                Err(ChangeBatchError::PartitionMoved)
-            ));
-        }
+        let served = |tenant: u8, fence: u64| {
+            frames(&build(tenant, fence).unwrap().to_bytes())
+                .into_iter()
+                .filter_map(|frame| match frame.body {
+                    Some(change_stream_frame::Body::TransactionFragment(fragment)) => {
+                        Some(fragment)
+                    }
+                    _ => None,
+                })
+                .flat_map(|fragment| fragment.operations)
+                .map(|operation| (operation.kind, operation.primary_key))
+                .collect::<Vec<_>>()
+        };
+        let insert = change::OperationKind::InsertFullRow as i32;
+        let delete = change::OperationKind::DeleteByKey as i32;
+        assert_eq!(served(1, 2), [(insert, task_key(1, 10))]);
+        assert_eq!(
+            served(1, 3),
+            [(insert, task_key(1, 10)), (delete, task_key(1, 10))]
+        );
+        assert_eq!(
+            served(2, 3),
+            [(insert, task_key(2, 10)), (insert, task_key(2, 11))]
+        );
         let other = build(3, 3).unwrap();
         assert_eq!(other.relevant_transactions, 0);
         assert!(other.reached_requested_fence);
@@ -3564,8 +3570,9 @@ mod tests {
     /// Two tenants of one policy hold a task of the same id. The tenant is
     /// part of the key a scope's shared encoding is held under, so each
     /// tenant's builds share an encoding of their own however they are
-    /// ordered, and each is sent only its own row; a move then refuses both
-    /// through their encodings as it does without them.
+    /// ordered, and each is sent only its own row. A move the log does not hold
+    /// whole then refuses the tenant it enters through its encoding, as it does
+    /// without one, and not the tenant it leaves.
     #[test]
     fn two_tenants_of_one_policy_never_share_an_encoding() {
         let directory = TempDir::new().unwrap();
@@ -3647,14 +3654,16 @@ mod tests {
             let encoding = ScopeEncoding::new(ScopeEncodingKey::of(&authorization));
             let mut request = request.clone();
             request.through_cursor_inclusive = Some(cursor_at(&codec, 3));
-            assert!(matches!(
-                ChangeBatchBuilder::new(&log, &authorization)
-                    .unwrap()
-                    .with_shared_encoding(&encoding)
-                    .unwrap()
-                    .build_at(&request, 9_999),
-                Err(ChangeBatchError::PartitionMoved)
-            ));
+            let built = ChangeBatchBuilder::new(&log, &authorization)
+                .unwrap()
+                .with_shared_encoding(&encoding)
+                .unwrap()
+                .build_at(&request, 9_999);
+            if tenant == 1 {
+                assert_eq!(built.unwrap().relevant_transactions, 2);
+            } else {
+                assert!(matches!(built, Err(ChangeBatchError::PartitionMoved)));
+            }
         }
     }
 

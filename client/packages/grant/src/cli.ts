@@ -15,6 +15,7 @@ import {
 import { mintGrant } from "./mint.js";
 import {
   mintFenceOrder,
+  mintSubjectRevocation,
   signRevocationBarrier,
   type RevocationBarrierDraft,
 } from "./revocation.js";
@@ -41,6 +42,8 @@ const USAGE = `usage: calque-grant keygen --key-file <path> --key-id <id>
                           --revoked-generation <n> --effective-generation <n>
                           [--lifetime-seconds <n>]
        calque-grant barriers --key-file <path> --key-id <id>
+       calque-grant revoke --key-file <path> --key-id <id> --audience <audience>
+                           --subject <subject> [--lifetime-seconds <n>]
 `;
 
 const HELP = `${USAGE}
@@ -65,6 +68,11 @@ fence   Signs the order that retires the authorization generation in force and
 barriers
         Reads the fence route's answer on standard input, signs each barrier it
         drafts and prints the body POST /v1/authorization/barriers takes.
+
+revoke  Signs the order that ends every grant one subject was issued until now,
+        and nobody else's, and prints it as the body
+        POST /v1/authorization/revocations takes. --lifetime-seconds is as for
+        fence.
 
       --key-file <path>          the signing key, PEM or DER, PKCS#8
       --key-id <id>              the id the grant and the verification key carry
@@ -302,7 +310,13 @@ function mint(flags: Flags, io: Environment): void {
   );
 }
 
-const DEFAULT_FENCE_LIFETIME_SECONDS = 120;
+const DEFAULT_ORDER_LIFETIME_SECONDS = 120;
+
+function orderLifetime(flags: Flags): number {
+  return flags["lifetime-seconds"] === undefined
+    ? DEFAULT_ORDER_LIFETIME_SECONDS
+    : wholeNumber(flags, "lifetime-seconds");
+}
 
 function fence(flags: Flags, io: Environment): void {
   rejectOtherFlags(flags, [
@@ -317,10 +331,7 @@ function fence(flags: Flags, io: Environment): void {
   const audience = single(flags, "audience");
   const revokedGeneration = wholeNumber(flags, "revoked-generation");
   const effectiveGeneration = wholeNumber(flags, "effective-generation");
-  const lifetime =
-    flags["lifetime-seconds"] === undefined
-      ? DEFAULT_FENCE_LIFETIME_SECONDS
-      : wholeNumber(flags, "lifetime-seconds");
+  const lifetime = orderLifetime(flags);
   const key = loadSigningKey(readFileSync(single(flags, "key-file")));
   const issued = io.nowUnixSeconds();
   const order = mintFenceOrder(
@@ -369,11 +380,39 @@ function barriers(flags: Flags, io: Environment): void {
   io.stdout.write(`${JSON.stringify({ barriers: signed })}\n`);
 }
 
+function revoke(flags: Flags, io: Environment): void {
+  rejectOtherFlags(flags, [
+    "key-file",
+    "key-id",
+    "audience",
+    "subject",
+    "lifetime-seconds",
+  ]);
+  const keyId = single(flags, "key-id");
+  const audience = single(flags, "audience");
+  const subject = single(flags, "subject");
+  const lifetime = orderLifetime(flags);
+  const key = loadSigningKey(readFileSync(single(flags, "key-file")));
+  const issued = io.nowUnixSeconds();
+  const order = mintSubjectRevocation(
+    {
+      keyId,
+      audience,
+      subject,
+      issuedAtUnixSeconds: issued,
+      expiresAtUnixSeconds: issued + lifetime,
+    },
+    key,
+  );
+  io.stdout.write(`${JSON.stringify({ order })}\n`);
+}
+
 const COMMANDS = new Map([
   ["keygen", keygen],
   ["mint", mint],
   ["fence", fence],
   ["barriers", barriers],
+  ["revoke", revoke],
 ]);
 
 /** Runs `calque-grant` over `argv` and returns its exit status. */

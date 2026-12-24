@@ -20,23 +20,27 @@ use authz::{
 };
 use blob_store::LocalFilesystemBlobStore;
 use calque_engine::{
-    check_postgres_capacity, destroy_local_source, generation_routes, inspect_local_identity,
-    metrics_router, moving_routes, prepare_moving_local_source, start_local_source_runtime,
-    switched_local_router, ArtifactBuilder, BetweenGenerations, CanonicalHeadSignal, CdcStopRemedy,
-    DatabaseUrl, GenerationArtifactPublisher, GenerationRoutes, HttpBinding, LocalArtifactResolver,
-    LocalBackend, LocalBackendConfig, LocalCredentialPolicy, LocalMemoryPolicy,
-    LocalMutationBackend, LocalMutationSupport, LocalNames, LocalSecrets, LocalSourceHealth,
-    LocalSourceRuntimeConfig, LocalState, MountedWrites, MovingBackend, MutationCommandPolicy,
-    OperationsMetrics, PreparedLocalSource, RecutConfig, ReencodeConfig, SelectedColumns,
-    StateStore, TenantSettings, Tenants, TenantsConfig, LOCAL_ACTIVE_ARTIFACT_CAPACITY_BYTES,
-    LOCAL_DEVELOPMENT_SUBJECT, MAX_LOCAL_ARTIFACT_BYTES,
+    check_postgres_capacity, destroy_local_source, generation_routes, inspect_local_foreign_keys,
+    inspect_local_identity, metrics_router, moving_routes, prepare_moving_local_source,
+    start_local_source_runtime, switched_local_router, ArtifactBuilder, BetweenGenerations,
+    CanonicalHeadSignal, CdcStopRemedy, DatabaseUrl, GenerationArtifactPublisher, GenerationRoutes,
+    HttpBinding, LocalArtifactResolver, LocalBackend, LocalBackendConfig, LocalCredentialPolicy,
+    LocalMemoryPolicy, LocalMutationBackend, LocalMutationSupport, LocalNames, LocalSecrets,
+    LocalSourceHealth, LocalSourceRuntimeConfig, LocalState, MountedWrites, MovingBackend,
+    MutationCommandPolicy, OperationsMetrics, PreparedLocalSource, RecutConfig, ReencodeConfig,
+    SelectedColumns, StateStore, TenantSettings, Tenants, TenantsConfig,
+    LOCAL_ACTIVE_ARTIFACT_CAPACITY_BYTES, LOCAL_DEVELOPMENT_SUBJECT, MAX_LOCAL_ARTIFACT_BYTES,
 };
-use source_control::{PostgresTypeCodec, QualifiedTable, SourceIdentity};
+use source_control::{
+    ColumnInspection, ForeignKey, PostgresTypeCodec, QualifiedTable, RegisteredTable,
+    SourceIdentity,
+};
 use sync_types::SourceEpoch;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::child_tables::{self, ServedTable};
 use crate::cli::{DestroyCommand, DevCommand};
 use crate::generations::{
     first_generation, serve_generations, stop_serving, FirstGeneration, Generation,
@@ -113,11 +117,49 @@ impl DevCommand {
     }
 }
 
+fn served_table(
+    table: &RegisteredTable,
+    tenant: Option<(String, String)>,
+    foreign_keys: &mut BTreeMap<QualifiedTable, Vec<ForeignKey>>,
+) -> ServedTable {
+    let inspection = &table.inspection;
+    ServedTable {
+        table: inspection.table.clone(),
+        tenant,
+        key: key_columns(&inspection.columns),
+        columns: inspection
+            .columns
+            .iter()
+            .map(|column| (column.name.clone(), column.nullable))
+            // What an unserved column allows is not known here.
+            .chain(
+                inspection
+                    .unlisted_columns
+                    .iter()
+                    .map(|column| (column.name.clone(), true)),
+            )
+            .collect(),
+        foreign_keys: foreign_keys.remove(&inspection.table).unwrap_or_default(),
+    }
+}
+
+/// The names of the columns of a table's key, in its order.
+fn key_columns(columns: &[ColumnInspection]) -> Vec<String> {
+    let mut key = columns
+        .iter()
+        .filter_map(|column| Some((column.primary_key_ordinal?, column.name.clone())))
+        .collect::<Vec<_>>();
+    key.sort();
+    key.into_iter().map(|(_, name)| name).collect()
+}
+
 /// The scope partitioned by `tenants`: each table with a tenant column holds
 /// tenants' rows, and every other table is shared.
 fn partitioned_by(
     prepared: PreparedLocalSource,
     tenants: &TenantColumns,
+    shared: &[QualifiedTable],
+    mut foreign_keys: BTreeMap<QualifiedTable, Vec<ForeignKey>>,
 ) -> Result<PreparedLocalSource, DevError> {
     tenants
         .check_tables(
@@ -129,6 +171,7 @@ fn partitioned_by(
         )
         .map_err(DevError::TenantColumns)?;
     let mut partitioned = BTreeMap::new();
+    let mut served = Vec::new();
     for table in prepared.registry.tables() {
         let columns = &table.inspection.columns;
         let unlisted = &table.inspection.unlisted_columns;
@@ -139,6 +182,7 @@ fn partitioned_by(
             })
             .map_err(DevError::TenantColumns)?
         else {
+            served.push(served_table(table, None, &mut foreign_keys));
             continue;
         };
         // A column the manifest leaves out is not served, so it cannot tell
@@ -156,16 +200,7 @@ fn partitioned_by(
         else {
             continue;
         };
-        let mut key = columns
-            .iter()
-            .filter_map(|candidate| {
-                candidate
-                    .primary_key_ordinal
-                    .map(|ordinal| (ordinal, candidate.name.clone()))
-            })
-            .collect::<Vec<_>>();
-        key.sort();
-        let key = key.into_iter().map(|(_, name)| name).collect::<Vec<_>>();
+        let key = key_columns(columns);
         if key.first().map(String::as_str) != Some(column) {
             let relation = &table.inspection.table;
             return Err(DevError::TenantColumnNotLeading {
@@ -181,6 +216,11 @@ fn partitioned_by(
                 key: key.join(", "),
             });
         }
+        served.push(served_table(
+            table,
+            Some((column.to_owned(), columns[index].type_name.clone())),
+            &mut foreign_keys,
+        ));
         partitioned.insert(table.table_id.clone(), table.column_ids[index]);
     }
     if partitioned.is_empty() {
@@ -188,6 +228,7 @@ fn partitioned_by(
             column: tenants.describe(),
         });
     }
+    child_tables::check(&served, shared, tenants).map_err(DevError::TenantColumns)?;
     let definition = PolicyDefinition {
         generation: prepared.policy.generation(),
         tables: prepared
@@ -347,17 +388,29 @@ impl GenerationSource for DevSource {
         let prepared_state = self.state.clone();
         let prepared_secrets = self.secrets.clone();
         let selected = self.manifest.as_ref().map(|(_, columns)| columns.clone());
+        let partitions = !self.command.tenant_column.is_empty();
         let started = Instant::now();
-        let prepared = run_blocking(move || {
-            prepare_moving_local_source(
+        let (prepared, foreign_keys) = run_blocking(move || {
+            let prepared = prepare_moving_local_source(
                 &prepared_database_url,
                 &prepared_state,
                 &prepared_secrets,
                 persisted_registry,
                 selected.as_ref(),
                 force_move,
-            )
-            .map_err(DevError::from)
+            )?;
+            let foreign_keys = if partitions {
+                let tables = prepared
+                    .registry
+                    .tables()
+                    .iter()
+                    .map(|table| table.inspection.table.clone())
+                    .collect();
+                inspect_local_foreign_keys(&prepared_database_url, &tables)?
+            } else {
+                BTreeMap::new()
+            };
+            Ok::<_, DevError>((prepared, foreign_keys))
         })
         .await?;
         startup_phase_finished("enrollment", started);
@@ -371,7 +424,9 @@ impl GenerationSource for DevSource {
         }
         let command = &self.command;
         let prepared = match command.tenant_columns()? {
-            Some(tenants) => partitioned_by(prepared, &tenants)?,
+            Some(tenants) => {
+                partitioned_by(prepared, &tenants, &command.shared_table, foreign_keys)?
+            }
             None => prepared,
         };
         let principal = shared_principal(&prepared, &command.tenant)?;
@@ -1388,6 +1443,7 @@ mod tests {
             no_compacted_catch_up: false,
             recut: crate::cli::RecutOptions::default(),
             tenant_column: Vec::new(),
+            shared_table: Vec::new(),
             tenant: Vec::new(),
             acknowledge_disposable_source: true,
             database: DatabaseEnvironment {

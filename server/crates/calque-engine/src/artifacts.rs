@@ -27,7 +27,10 @@ use time::OffsetDateTime;
 use tokio_util::io::ReaderStream;
 use url::Url;
 
-use crate::signing::{PlanKey, ARTIFACT_CAPABILITY_DOMAIN};
+use crate::{
+    revoked_subjects::{Grantee, RevokedSubjects},
+    signing::{PlanKey, ARTIFACT_CAPABILITY_DOMAIN},
+};
 
 /// The most bytes one read of an artifact object puts in one body frame.
 /// `ReaderStream`'s default of 4 KiB would make each read of a filesystem
@@ -57,22 +60,26 @@ struct ArtifactCapability {
     media_type: String,
     plan_id: String,
     generation: u64,
+    grantee: Grantee,
     expires_at_unix_micros: i64,
 }
 
 /// Signs each artifact URL for one object of one plan, and opens what it
-/// signed while the plan's generation is the one this process serves.
+/// signed while the plan's generation is the one this process serves and the
+/// grant behind the plan is not revoked.
 #[derive(Debug, Clone)]
 pub(crate) struct ArtifactCapabilities {
     key: PlanKey,
     generation: Arc<AtomicU64>,
+    revoked_subjects: RevokedSubjects,
 }
 
 impl ArtifactCapabilities {
-    pub(crate) fn new(key: PlanKey, generation: u64) -> Self {
+    pub(crate) fn new(key: PlanKey, generation: u64, revoked_subjects: RevokedSubjects) -> Self {
         Self {
             key,
             generation: Arc::new(AtomicU64::new(generation)),
+            revoked_subjects,
         }
     }
 
@@ -89,6 +96,7 @@ impl ArtifactCapabilities {
         grant: &ArtifactGrant,
         plan_id: &PlanId,
         generation: u64,
+        grantee: &Grantee,
     ) -> Result<String, ArtifactError> {
         let mut url = Url::parse(url).map_err(DeliveryError::InvalidUrl)?;
         let capability = self.key.sign(
@@ -102,6 +110,7 @@ impl ArtifactCapabilities {
                 media_type: grant.media_type.clone(),
                 plan_id: plan_id.as_str().to_owned(),
                 generation,
+                grantee: grantee.clone(),
                 expires_at_unix_micros: grant.expires_at_unix_micros,
             },
         );
@@ -122,6 +131,7 @@ impl ArtifactCapabilities {
         if signed.object_id != object.as_str()
             || signed.expires_at_unix_micros <= now_unix_micros
             || signed.generation != self.generation.load(Ordering::SeqCst)
+            || self.revoked_subjects.covers(&signed.grantee)
         {
             return Err(ArtifactError::NotAllowed);
         }
@@ -358,7 +368,7 @@ mod tests {
     use dataset_grant::{GrantPresentation, GrantVerifier};
     use dataset_grant_issuer::GrantIssuer;
 
-    use crate::{signing::PLAN_DOMAIN, SecretToken};
+    use crate::{revoked_subjects::SubjectDigest, signing::PLAN_DOMAIN, SecretToken};
 
     const GENERATION: u64 = 4;
 
@@ -367,7 +377,7 @@ mod tests {
     }
 
     fn capabilities() -> ArtifactCapabilities {
-        ArtifactCapabilities::new(key(1), GENERATION)
+        ArtifactCapabilities::new(key(1), GENERATION, RevokedSubjects::default())
     }
 
     fn grant(object_id: &ObjectId, metadata: &ObjectMetadata, expires_at: i64) -> ArtifactGrant {
@@ -378,6 +388,10 @@ mod tests {
             media_type: DIRECT_COLUMNAR_MEDIA_TYPE.to_owned(),
             expires_at_unix_micros: expires_at,
         }
+    }
+
+    fn grantee() -> Grantee {
+        Grantee::new("user-7", 100)
     }
 
     fn capability(
@@ -391,6 +405,7 @@ mod tests {
                 grant,
                 &PlanId::new("plan-1").unwrap(),
                 generation,
+                &grantee(),
             )
             .unwrap();
         exact_capability(Url::parse(&url).unwrap().query())
@@ -636,7 +651,7 @@ mod tests {
             GENERATION,
         );
         let other_key = capability(
-            &ArtifactCapabilities::new(key(2), GENERATION),
+            &ArtifactCapabilities::new(key(2), GENERATION, RevokedSubjects::default()),
             &granted,
             GENERATION,
         );
@@ -757,6 +772,22 @@ mod tests {
     }
 
     #[test]
+    fn a_capability_ends_with_the_revocation_of_the_grant_it_came_from() {
+        let revoked = RevokedSubjects::default();
+        let capabilities = ArtifactCapabilities::new(key(1), GENERATION, revoked.clone());
+        let object = ObjectId::new("sha256:one").unwrap();
+        let signed = capability(&capabilities, &grant(&object, &metadata(), 20), GENERATION);
+        revoked.revoke(SubjectDigest::of("someone-else"), 100, 100);
+        revoked.revoke(SubjectDigest::of("user-7"), 99, 100);
+        assert!(capabilities.open(&signed, &object, 19).is_ok());
+        revoked.revoke(SubjectDigest::of("user-7"), 100, 100);
+        assert!(matches!(
+            capabilities.open(&signed, &object, 19),
+            Err(ArtifactError::NotAllowed)
+        ));
+    }
+
+    #[test]
     fn artifact_capability_is_rejected_after_its_verified_grant_expired() {
         let (issuer, _) = GrantIssuer::generate("key-a", "dataset-a").unwrap();
         let verifier =
@@ -821,6 +852,7 @@ mod tests {
                 &grant(&ObjectId::new("sha256:abc").unwrap(), &metadata(), 20),
                 &PlanId::new("plan-1").unwrap(),
                 GENERATION,
+                &grantee(),
             )
             .unwrap();
         let signed = Url::parse(&signed).unwrap();

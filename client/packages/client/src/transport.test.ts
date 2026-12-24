@@ -13,6 +13,8 @@ import { MAX_ARTIFACT_CHUNK_BYTES } from "./limits.js";
 import { parseBootstrapPlan } from "./plan.js";
 import {
   ArtifactPreparingError,
+  GrantRevokedError,
+  WritePlanEndedError,
   artifactTransportProfile,
   exactResponseBuffers,
   exactResponsePieces,
@@ -242,6 +244,12 @@ describe("requestBootstrapPlan", () => {
       scope: "auth",
       recovery: "reset",
     });
+    await expect(refusal(401, "GRANT_REVOKED")).rejects.toBeInstanceOf(
+      GrantRevokedError,
+    );
+    await expect(refusal(403, "GRANT_REVOKED")).rejects.not.toBeInstanceOf(
+      GrantRevokedError,
+    );
     // Only a code token reaches the message, never other text from the body.
     await expect(refusal(400, "<b>refused</b>")).rejects.toMatchObject({
       message: "bootstrap failed with HTTP 400",
@@ -640,9 +648,9 @@ describe("submitMutationBatch", () => {
   });
 
   it("classifies HTTP refusals: 401/403 auth, 400/404/422 definitive, others ambiguous", async () => {
-    const submit = (status: number) =>
+    const submit = (status: number, body = "no") =>
       submitMutationBatch({
-        fetch: async () => new Response("no", { status }),
+        fetch: async () => new Response(body, { status }),
         endpoint: new URL("https://sync.test/root/"),
         path: "v1/mutations",
         bearerToken: "token",
@@ -653,6 +661,15 @@ describe("submitMutationBatch", () => {
       mutationId: "m-1",
     });
     await expect(submit(403)).rejects.toMatchObject({ code: "AUTH_FAILED" });
+    // A plan that ended is not a user the server does not know.
+    const ended = await submit(401, "PLAN_ENDED").catch(
+      (error: unknown) => error,
+    );
+    expect(ended).toBeInstanceOf(WritePlanEndedError);
+    expect(ended).toMatchObject({
+      code: "MUTATION_REJECTED",
+      mutationId: "m-1",
+    });
     await expect(submit(400)).rejects.toMatchObject({
       code: "MUTATION_REJECTED",
     });

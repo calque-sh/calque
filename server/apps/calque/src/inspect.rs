@@ -4,11 +4,13 @@
 
 use std::{collections::BTreeSet, error::Error};
 
-use calque_engine::{inspect_local_column_defaults, inspect_local_source, DatabaseUrl};
+use calque_engine::{
+    inspect_local_column_defaults, inspect_local_foreign_keys, inspect_local_source, DatabaseUrl,
+};
 use serde::{Deserialize, Serialize};
 use source_control::{
-    validate_enrollment, EnrollmentRequirements, PgoutputLaunchProfile, PostgresTypeCodec,
-    QualifiedTable, SchemaRegistry,
+    validate_enrollment, EnrollmentRequirements, ForeignKey, PgoutputLaunchProfile,
+    PostgresTypeCodec, QualifiedTable, SchemaRegistry,
 };
 
 /// Schema version of the document this command prints and `calque init`
@@ -37,6 +39,46 @@ pub struct RelationOutput {
     /// give a value, so the table takes no insert through Calque.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unlisted_required_columns: Vec<String>,
+    /// The foreign keys to other inspected tables. `None` in a document of an
+    /// earlier version, which did not read them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreign_keys: Option<Vec<ForeignKeyOutput>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForeignKeyOutput {
+    pub columns: Vec<String>,
+    pub referenced_schema: String,
+    pub referenced_table: String,
+    pub referenced_columns: Vec<String>,
+    pub on_delete: String,
+}
+
+impl From<&ForeignKey> for ForeignKeyOutput {
+    fn from(key: &ForeignKey) -> Self {
+        Self {
+            columns: key.columns.clone(),
+            referenced_schema: key.references.schema.clone(),
+            referenced_table: key.references.table.clone(),
+            referenced_columns: key.referenced_columns.clone(),
+            on_delete: key.on_delete.clone(),
+        }
+    }
+}
+
+impl From<&ForeignKeyOutput> for ForeignKey {
+    fn from(key: &ForeignKeyOutput) -> Self {
+        Self {
+            columns: key.columns.clone(),
+            references: QualifiedTable {
+                schema: key.referenced_schema.clone(),
+                table: key.referenced_table.clone(),
+            },
+            referenced_columns: key.referenced_columns.clone(),
+            on_delete: key.on_delete.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -83,6 +125,7 @@ pub fn run(
 ) -> Result<InspectionOutput, Box<dyn Error>> {
     let snapshot = inspect_local_source(database_url, publication, &tables)?;
     let defaults = inspect_local_column_defaults(database_url, &tables)?;
+    let foreign_keys = inspect_local_foreign_keys(database_url, &tables)?;
     let server_major = snapshot.settings.server_version_num / 10_000;
     let requirements = EnrollmentRequirements {
         expected_identity: snapshot.identity.clone(),
@@ -132,6 +175,14 @@ pub fn run(
                     .filter(|column| column.required_on_insert)
                     .map(|column| column.name.clone())
                     .collect(),
+                foreign_keys: Some(
+                    foreign_keys
+                        .get(&inspection.table)
+                        .into_iter()
+                        .flatten()
+                        .map(ForeignKeyOutput::from)
+                        .collect(),
+                ),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;

@@ -64,6 +64,9 @@ pub trait BootstrapHttpBackend: Clone + Send + Sync + 'static {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootstrapHttpError {
     Unauthorized,
+    /// The grant is authentic and unexpired, and the application has revoked
+    /// what this subject was granted through the second it was issued in.
+    GrantRevoked,
     Forbidden,
     InvalidRequest,
     CapacityExceeded,
@@ -164,6 +167,7 @@ where
 fn error_class(error: BootstrapHttpError) -> &'static str {
     match error {
         BootstrapHttpError::Unauthorized => "unauthorized",
+        BootstrapHttpError::GrantRevoked => "grant_revoked",
         BootstrapHttpError::Forbidden => "forbidden",
         BootstrapHttpError::InvalidRequest => "invalid_request",
         BootstrapHttpError::CapacityExceeded => "capacity_exceeded",
@@ -454,6 +458,12 @@ fn error_response(error: BootstrapHttpError) -> Response {
             StatusCode::UNAUTHORIZED,
             "AUTHORIZATION_REQUIRED",
             "bootstrap authorization is missing or invalid",
+            false,
+        ),
+        BootstrapHttpError::GrantRevoked => (
+            StatusCode::UNAUTHORIZED,
+            "GRANT_REVOKED",
+            "this grant is revoked; ask the application for a new one",
             false,
         ),
         BootstrapHttpError::Forbidden => (

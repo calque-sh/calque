@@ -16,7 +16,7 @@ use prost::Message;
 use serde::Deserialize;
 use source_control::{PostgresTypeCodec, RegisteredTable, SchemaRegistry};
 use sync_protocol::{
-    change::{cell_value, CellValue as WireCellValue, ColumnValue as WireColumnValue, PrimaryKey},
+    change::{ColumnValue as WireColumnValue, PrimaryKey},
     encode_primary_key,
     mutation::MutationLogicalMarker,
     PRIMARY_KEY_CODEC_VERSION,
@@ -846,7 +846,7 @@ fn wire_key_part(
     }
     Ok(WireColumnValue {
         column_id: column.column_id.get(),
-        value: Some(wire_cell(&canonical)),
+        value: Some(canonical.wire()),
     })
 }
 
@@ -856,30 +856,6 @@ fn encode_key(parts: Vec<WireColumnValue>) -> Result<Vec<u8>, NormalizationError
         parts,
     })
     .map_err(|error| fail(format!("primary-key encoding failed: {error}")))
-}
-
-fn wire_cell(value: &CanonicalCellValue) -> WireCellValue {
-    let kind = match value {
-        CanonicalCellValue::Null => cell_value::Kind::NullValue(0),
-        CanonicalCellValue::Int64(value) => cell_value::Kind::Int64Value(*value),
-        CanonicalCellValue::Uint64(value) => cell_value::Kind::Uint64Value(*value),
-        CanonicalCellValue::Float64(value) => cell_value::Kind::Float64Value(*value),
-        CanonicalCellValue::Text(value) => cell_value::Kind::TextValue(value.clone()),
-        CanonicalCellValue::Blob(value) => cell_value::Kind::BlobValue(value.clone()),
-        CanonicalCellValue::Bool(value) => cell_value::Kind::BoolValue(*value),
-        CanonicalCellValue::DecimalText(value) => cell_value::Kind::DecimalText(value.clone()),
-        CanonicalCellValue::TimestampUnixMicros(value) => {
-            cell_value::Kind::TimestampUnixMicros(*value)
-        }
-        CanonicalCellValue::Uuid16(value) => cell_value::Kind::Uuid16(value.to_vec()),
-        CanonicalCellValue::JsonText(value) => cell_value::Kind::JsonText(value.clone()),
-        CanonicalCellValue::DateIso8601(value) => cell_value::Kind::DateIso8601(value.clone()),
-        CanonicalCellValue::TimeIso8601(value) => cell_value::Kind::TimeIso8601(value.clone()),
-        CanonicalCellValue::IntervalIso8601(value) => {
-            cell_value::Kind::IntervalIso8601(value.clone())
-        }
-    };
-    WireCellValue { kind: Some(kind) }
 }
 
 fn decode_mutation_marker(
@@ -1016,7 +992,7 @@ mod tests {
         ColumnInspection, EnrollmentRequirements, EnrollmentSnapshot, PublicationSettings,
         QualifiedTable, SchemaRegistry, SourceIdentity, SourceSettings, TableInspection,
     };
-    use sync_protocol::decode_primary_key;
+    use sync_protocol::{change::cell_value, decode_primary_key};
 
     use super::*;
 

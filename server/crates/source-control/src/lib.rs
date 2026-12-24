@@ -792,6 +792,84 @@ pub fn inspect_column_defaults<'a>(
     Ok(defaults)
 }
 
+/// A foreign key of one inspected table that references another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKey {
+    pub columns: Vec<String>,
+    pub references: QualifiedTable,
+    pub referenced_columns: Vec<String>,
+    /// What a delete of the referenced row does, as `ON DELETE` spells it.
+    pub on_delete: String,
+}
+
+/// The foreign keys among `tables`, by the table that holds them and in the
+/// order of their names. Read apart from the inspection, whose fingerprint a
+/// changed foreign key must not move.
+pub fn inspect_foreign_keys<'a>(
+    client: &mut impl GenericClient,
+    tables: impl IntoIterator<Item = &'a QualifiedTable>,
+) -> Result<BTreeMap<QualifiedTable, Vec<ForeignKey>>, postgres::Error> {
+    let (schemas, names): (Vec<&str>, Vec<&str>) = tables
+        .into_iter()
+        .map(|table| (table.schema.as_str(), table.table.as_str()))
+        .unzip();
+    let mut keys: BTreeMap<QualifiedTable, Vec<ForeignKey>> = BTreeMap::new();
+    for row in client.query(
+        "WITH served AS (
+             SELECT class.oid, namespace.nspname, class.relname
+               FROM unnest($1::name[], $2::name[]) AS required(schema_name, table_name)
+               JOIN pg_catalog.pg_namespace AS namespace
+                 ON namespace.nspname = required.schema_name
+               JOIN pg_catalog.pg_class AS class
+                 ON class.relnamespace = namespace.oid
+                AND class.relname = required.table_name
+         )
+         SELECT child.nspname::text, child.relname::text,
+                ARRAY(SELECT attribute.attname::text
+                        FROM unnest(key.conkey) WITH ORDINALITY AS part(attnum, position)
+                        JOIN pg_catalog.pg_attribute AS attribute
+                          ON attribute.attrelid = key.conrelid
+                         AND attribute.attnum = part.attnum
+                       ORDER BY part.position),
+                parent.nspname::text, parent.relname::text,
+                ARRAY(SELECT attribute.attname::text
+                        FROM unnest(key.confkey) WITH ORDINALITY AS part(attnum, position)
+                        JOIN pg_catalog.pg_attribute AS attribute
+                          ON attribute.attrelid = key.confrelid
+                         AND attribute.attnum = part.attnum
+                       ORDER BY part.position),
+                CASE key.confdeltype
+                  WHEN 'c' THEN 'CASCADE'
+                  WHEN 'n' THEN 'SET NULL'
+                  WHEN 'd' THEN 'SET DEFAULT'
+                  WHEN 'r' THEN 'RESTRICT'
+                  ELSE 'NO ACTION'
+                END
+           FROM pg_catalog.pg_constraint AS key
+           JOIN served AS child ON child.oid = key.conrelid
+           JOIN served AS parent ON parent.oid = key.confrelid
+          WHERE key.contype = 'f' AND key.conrelid <> key.confrelid
+          ORDER BY child.nspname, child.relname, key.conname",
+        &[&schemas, &names],
+    )? {
+        keys.entry(QualifiedTable {
+            schema: row.get(0),
+            table: row.get(1),
+        })
+        .or_default()
+        .push(ForeignKey {
+            columns: row.get(2),
+            references: QualifiedTable {
+                schema: row.get(3),
+                table: row.get(4),
+            },
+            referenced_columns: row.get(5),
+            on_delete: row.get(6),
+        });
+    }
+    Ok(keys)
+}
+
 /// The labels of each enum a column carries, directly or through any chain of
 /// domains, in PostgreSQL's declaration order (`pg_enum.enumsortorder`, which
 /// `ALTER TYPE ... ADD VALUE ... BEFORE` places between two others), by table

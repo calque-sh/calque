@@ -30,6 +30,7 @@ function session(resends = 0) {
     hasHeldEcho: (id) => held.has(id),
     drop,
     fail: vi.fn(),
+    planEnded: vi.fn(),
   });
   const prepare = vi.fn(async () => async () => accepted);
   return {

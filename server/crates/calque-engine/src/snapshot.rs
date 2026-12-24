@@ -1006,8 +1006,8 @@ impl LocalSnapshotError {
         }
     }
 
-    /// Whether a row moved into or out of the build's partition between its
-    /// snapshot and its cut, which no build of that cut can hold.
+    /// Whether a row moved into the build's partition between its snapshot and
+    /// its cut without all its values, so no build of that cut can hold it.
     pub(crate) fn partition_moved(&self) -> bool {
         matches!(
             self,

@@ -187,6 +187,14 @@ impl LocalBackend {
                 BootstrapHttpError::Unavailable => MutationHttpError::Unavailable,
                 _ => MutationHttpError::Unauthorized,
             })?;
+        if self
+            .inner
+            .plans
+            .revoked_subjects
+            .covers(&credential.grantee)
+        {
+            return Err(MutationHttpError::PlanEnded);
+        }
         let capability = match surface {
             MutationSurface::Writes => self.inner.command_policy.capability_for(&credential)?,
             MutationSurface::CatchUp => CatchUp::capability(),

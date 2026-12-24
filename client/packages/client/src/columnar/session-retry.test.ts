@@ -454,6 +454,11 @@ describe("direct-columnar session", () => {
     };
     const silent = () => new Promise<never>(() => undefined);
     const refused = () => new Response("no", { status: 401 });
+    const revoked = () =>
+      Response.json(
+        { code: "GRANT_REVOKED", message: "no", resnapshotRequired: false },
+        { status: 401 },
+      );
     const planEnding = (at: number, cursor = "cursor-q") =>
       Response.json({
         ...planAt(cursor),
@@ -477,7 +482,10 @@ describe("direct-columnar session", () => {
      * A ready page showing a query, whose plan lives five minutes. Its server
      * ends the change stream with `code` once the poll is answered.
      */
-    async function readyPage(code = "RESNAPSHOT_REQUIRED") {
+    async function readyPage(
+      code = "RESNAPSHOT_REQUIRED",
+      mutation?: typeof fetch,
+    ) {
       const store = new FakeRowStore(true);
       const grants = vi.fn<() => unknown>(() => token);
       const server: { answer: (() => Response) | undefined } = {
@@ -500,6 +508,7 @@ describe("direct-columnar session", () => {
         {
           store,
           auth: grants as () => { bearerToken: string },
+          ...(mutation ? { mutation } : {}),
           bootstrap: (index) =>
             server.answer?.() ??
             planEnding(
@@ -723,6 +732,63 @@ describe("direct-columnar session", () => {
       });
       expect(grants).toHaveBeenCalledTimes(1);
       expect(erased()).toBeGreaterThan(0);
+      await closed(client);
+    });
+
+    it("asks again for a grant newer than its revocation, on a rebuild", async () => {
+      const page = await rebuilding(
+        "AUTHORIZATION_EXPIRED",
+        () => ({ bearerToken: "next" }),
+        revoked,
+      );
+      const { client, rows, grants, erased } = page;
+      await passSeconds(1);
+      expect(grants.mock.calls.length).toBeGreaterThan(1);
+      expect(client.status.state).not.toBe("locked");
+      page.server.answer = undefined;
+      await passSeconds(3);
+      await vi.waitFor(() => expect(client.status).toEqual({ state: "ready" }));
+      expect(rows.getSnapshot()).toMatchObject(shown("epoch-two"));
+      expect(erased()).toBe(0);
+      await closed(client);
+    });
+
+    it("asks again for a grant newer than its revocation, on a first load", async () => {
+      const grants = vi.fn(() => token);
+      const { client } = makeRebuildableClient(
+        [
+          {
+            cursor: "cursor-p",
+            marker: "epoch-one",
+            change: { cursor: "cursor-p" },
+          },
+        ],
+        undefined,
+        {
+          auth: grants,
+          bootstrap: (index) =>
+            index < 2
+              ? revoked()
+              : planEnding(Date.now() + 5 * MINUTE, "cursor-p"),
+        },
+      );
+      await passSeconds(3);
+      await vi.waitFor(() => expect(client.status).toEqual({ state: "ready" }));
+      expect(grants).toHaveBeenCalledTimes(3);
+      await closed(client);
+    });
+
+    it("loads the rows the user has now when a write finds its plan ended", async () => {
+      const { client, rows, erased } = await readyPage(
+        "RESNAPSHOT_REQUIRED",
+        async () => new Response("PLAN_ENDED", { status: 401 }),
+      );
+      const write = client.db.events.update({ id: 1n }, { level: "info" });
+      await expect(write).rejects.toMatchObject({ code: "MUTATION_REJECTED" });
+      await passSeconds(3);
+      await vi.waitFor(() => expect(client.status).toEqual({ state: "ready" }));
+      expect(rows.getSnapshot()).toMatchObject(shown("epoch-two"));
+      expect(erased()).toBe(0);
       await closed(client);
     });
 

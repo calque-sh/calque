@@ -1,12 +1,16 @@
-//! The frozen v1 revocation vectors (`spec/fixtures/authorization-fence-v1`):
-//! the fence order and the barrier signature an application backend makes.
+//! The frozen v1 revocation vectors (`spec/fixtures/authorization-fence-v1`
+//! and `spec/fixtures/subject-revocation-v1`): the fence order, the barrier
+//! signature and the subject revocation an application backend makes.
 //!
 //! Ed25519 is deterministic, so the test-only key signs each to fixed bytes:
 //! the Rust issuer must write them and Calque's verifiers accept them.
 //! `client/packages/grant` holds the Node issuer to the same files.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use dataset_grant::{GrantVerifier, VerifiedFenceOrder, MAX_FENCE_ORDER_LIFETIME_SECONDS};
+use dataset_grant::{
+    GrantVerifier, VerifiedFenceOrder, VerifiedSubjectRevocation, MAX_FENCE_ORDER_LIFETIME_SECONDS,
+    MAX_SUBJECT_REVOCATION_LIFETIME_SECONDS,
+};
 use dataset_grant_issuer::GrantIssuer;
 use serde::Deserialize;
 use sync_protocol::{
@@ -15,6 +19,7 @@ use sync_protocol::{
 };
 
 const VECTORS: &str = "../../../spec/fixtures/authorization-fence-v1";
+const SUBJECT_VECTORS: &str = "../../../spec/fixtures/subject-revocation-v1";
 const KEY: &str = "../../../spec/fixtures/dataset-grant-v1/test-only-grant-key";
 const KEY_ID: &str = "grant-vectors-key";
 const AUDIENCE: &str = "calque.vectors.test";
@@ -71,6 +76,30 @@ fn the_frozen_order_is_what_the_issuer_signs_and_the_verifier_accepts() {
         Ok(VerifiedFenceOrder {
             revoked_generation: 9,
             effective_generation: 10,
+        })
+    );
+}
+
+#[test]
+fn the_frozen_subject_revocation_is_what_the_issuer_signs_and_the_verifier_accepts() {
+    let token = String::from_utf8(read(&format!("{SUBJECT_VECTORS}/order.token"))).unwrap();
+    assert_eq!(
+        issuer()
+            .issue_subject_revocation("Zoë/7", ISSUED_AT, MAX_SUBJECT_REVOCATION_LIFETIME_SECONDS)
+            .unwrap(),
+        token
+    );
+    assert_eq!(
+        URL_SAFE_NO_PAD
+            .decode(token.split_once('.').unwrap().0)
+            .unwrap(),
+        read(&format!("{SUBJECT_VECTORS}/order.payload.json"))
+    );
+    let verifier = GrantVerifier::new(AUDIENCE, [issuer().verification_key().unwrap()]).unwrap();
+    assert_eq!(
+        verifier.verify_subject_revocation(&token, ISSUED_AT + 1),
+        Ok(VerifiedSubjectRevocation {
+            subject: "Zoë/7".to_owned(),
         })
     );
 }

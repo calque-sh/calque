@@ -422,17 +422,20 @@ describe("timestamp text order", () => {
         return millis * 1_000 + pick(random, [0, 0, 1, 500, 998, 999]);
       }),
     ];
-    const text = (micros: number) =>
-      directColumnarTimestampText(BigInt(micros));
-    for (const left of samples)
-      for (const right of samples) {
-        const byText =
-          text(left) < text(right) ? -1 : text(left) > text(right) ? 1 : 0;
-        expect(
-          Math.sign(timestampTextOrder(left) - timestampTextOrder(right)),
-          `${text(left)} vs ${text(right)}`,
-        ).toBe(byText);
-      }
+    const values = samples.map((micros) => ({
+      text: directColumnarTimestampText(BigInt(micros)),
+      order: timestampTextOrder(micros),
+    }));
+    const misordered = values.flatMap((left) =>
+      values
+        .filter((right) => {
+          const byText =
+            left.text < right.text ? -1 : left.text > right.text ? 1 : 0;
+          return Math.sign(left.order - right.order) !== byText;
+        })
+        .map((right) => `${left.text} vs ${right.text}`),
+    );
+    expect(misordered).toEqual([]);
   });
 });
 
