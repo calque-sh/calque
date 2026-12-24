@@ -450,8 +450,11 @@ to the subject through that second is revoked. From the answer on:
 
 A grant's time is in whole seconds, so one signed in the second of the
 revocation is refused too, with the code `GRANT_REVOKED`. The page asks `auth()`
-again until it gets a later one, which adds up to about a second. An `auth()`
-that caches grants has to drop the cached one when it revokes.
+again until it gets a later one, which adds up to about a second. The second is
+Calque's: a backend whose clock runs behind Calque's signs grants dated before
+the revocation, and the page waits that much longer. After about five minutes
+of refusals it locks. An `auth()` that caches grants has to drop the cached one
+when it revokes.
 
 The same order posted again revokes nothing more, so a backend that lost the
 answer repeats it. `503` means the revocation may not be in force: post it

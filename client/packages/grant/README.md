@@ -180,9 +180,10 @@ await post("/v1/authorization/revocations", { order });
 
 Their pages call `auth()` and load what the new grant covers; nobody else's
 page notices. A grant signed in the same second as the revocation is refused
-with it, and the page asks `auth()` again. If `auth()` caches grants, drop that
-user's before you post the order. Post the same order again if you lose the
-answer: it revokes nothing more.
+with it, and the page asks `auth()` again. The second comes from Calque's clock,
+so a backend whose clock runs behind it adds the difference to that wait. If
+`auth()` caches grants, drop that user's before you post the order. Post the
+same order again if you lose the answer: it revokes nothing more.
 
 To end everyone's access, retire the authorization generation every outstanding
 grant carries, in two requests:

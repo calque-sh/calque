@@ -947,6 +947,10 @@ async function main(): Promise<RunOutcome> {
     CALQUE_SELFHOST_GRANT_VERIFICATION_KEY: "{}",
   };
 
+  // Built before anything has a clock: the upgrade is then a restart on an
+  // image at hand, and no build spends the grants' 15 minutes.
+  compose("build", "calque");
+
   // `serve` verifies grants and mints none, so the development minter stands
   // in for the application backend. Two grants under one key: the page's,
   // which may rename a task, and one with no command capability, for which the
@@ -1139,8 +1143,6 @@ async function main(): Promise<RunOutcome> {
     // the same volumes and database, as an operator's upgrade does, with no
     // `calque destroy`, and the page, still open, follows the upgraded server.
     const treeImage = environment.CALQUE_SELFHOST_IMAGE ?? "";
-    // Built first, so the upgrade below is a restart on an image at hand.
-    compose("build", "calque");
     environment.CALQUE_SELFHOST_IMAGE = published.image;
     environment.CALQUE_SELFHOST_CONFIG = publishedManifestPath;
     compose("up", "-d", "--no-build", "calque");
