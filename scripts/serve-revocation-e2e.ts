@@ -12,8 +12,8 @@
  * lock and paint nothing further. **renew** (carol) is handed a fresh grant at
  * each renewal and must cross three grant expiries without leaving `ready`,
  * downloading again or missing a change, and still write. **expire** (dave)
- * cannot renew, and must lock and discard its rows. Each revoked page holds one write in
- * flight across the barrier, which must end ambiguous and then be refused
+ * cannot renew: it must discard its rows, go on asking, and lock once the server
+ * refuses the grant it is handed. Each revoked page holds one write in flight across the barrier, which must end ambiguous and then be refused
  * under the retired grant. Rows committed after the fence are past the barrier
  * cursor, so a paint that lacks them came from a revoked mount.
  *
@@ -919,8 +919,24 @@ UPDATE tasks SET title = '${AFTER_FENCE_RENAMED_TITLE}'
     const expirySetUpAt = Date.now();
 
     await waitFor(
-      "the expire page to lock",
+      "the expire page to take its rows down",
       SHORT_GRANT_SECONDS * 1000 + REBUILD_TIMEOUT_MS,
+      async () => (await stateOf(expire)).rows.length === 0,
+      20,
+    );
+    await waitFor(
+      "the expire page to report that it got no grant",
+      REBUILD_TIMEOUT_MS,
+      async () => (await stateOf(expire)).status.state === "error",
+    );
+    // A grant the server refuses, and never accepted, ends the asking.
+    await expire.evaluate(
+      ([token, label]) => globalThis.__calqueRevocationSetGrant(token, label),
+      [`${daveShort.token}x`, "dave-refused"] as const,
+    );
+    await waitFor(
+      "the expire page to lock",
+      REBUILD_TIMEOUT_MS,
       async () => (await stateOf(expire)).status.state === "locked",
       20,
     );
@@ -938,8 +954,12 @@ UPDATE tasks SET title = '${AFTER_FENCE_RENAMED_TITLE}'
     assert.equal(await expire.locator("#lock").isVisible(), true);
     assert.match(expired.lockBanner.text, /expired/u);
     assert.deepEqual(expired.rows, []);
-    assert.deepEqual(insertingPaintsSince(expired, expiredLock.atEpochMs), []);
     const expireLeftReady = leftReady(expired, expirySetUpAt);
+    assert.deepEqual(
+      insertingPaintsSince(expired, expireLeftReady.atEpochMs),
+      [],
+      "the expire page painted rows after its grant ended",
+    );
     assert.ok(
       expireLeftReady.atEpochMs >= expireExpiresAt - PLAN_EXPIRY_LEAD_MS,
       "the expire page left ready before its plan could have expired",
@@ -950,12 +970,8 @@ UPDATE tasks SET title = '${AFTER_FENCE_RENAMED_TITLE}'
     );
     assert.ok(expireCancelled, JSON.stringify(expireWrite));
     assert.ok(expireCancelled.message?.includes(REBUILD_MESSAGE));
-    // The page locked when its plan ended, up to two seconds before the grant
-    // did. Sent before then, the write would be refused for its expired plan
-    // (400) rather than for its expired grant (401); this is the latter.
-    const untilGrantExpired = expireExpiresAt + 1_000 - Date.now();
-    if (untilGrantExpired > 0)
-      await new Promise((done) => setTimeout(done, untilGrantExpired));
+    // The grant is over by now, so the write is refused for it (401) and not
+    // for its expired plan (400).
     await expire.evaluate(() =>
       globalThis.__calqueRevocationReleaseMutations(),
     );

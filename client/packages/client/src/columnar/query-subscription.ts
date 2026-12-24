@@ -26,6 +26,10 @@ import type { QueryFrames } from "./query-frames.js";
 export const LOADING: LiveQuerySnapshot<never> = Object.freeze({
   status: "loading",
 });
+const CLEARED: LiveQuerySnapshot<never> = Object.freeze({
+  status: "loading",
+  cleared: true,
+});
 
 /**
  * How long a resource no component listens to stays in the session after it
@@ -112,7 +116,9 @@ export class QuerySubscription<
     // resource meanwhile, or its kept rows lag the page.
     if (
       this.#listeners.size === 1 &&
-      (this.#session.retain(this) || !this.#ran || this.#snapshot === LOADING)
+      (this.#session.retain(this) ||
+        !this.#ran ||
+        this.#snapshot.status === "loading")
     )
       void this.run();
     return once(() => {
@@ -136,8 +142,14 @@ export class QuerySubscription<
   };
 
   get promise(): Promise<void> {
-    // Idle rows hidden from the page are read for whoever awaits them.
-    if (!this.#ran || this.hidden) void this.run();
+    // Idle rows hidden from the page are read for whoever awaits them, and so
+    // are rows the session cleared.
+    if (
+      !this.#ran ||
+      this.hidden ||
+      (!this.#read && this.#snapshot.status === "loading")
+    )
+      void this.run();
     if (!this.#read) return Promise.resolve();
     this.#awaited = true;
     return this.#read.promise;
@@ -319,6 +331,11 @@ export class QuerySubscription<
 
   replace(snapshot: LiveQuerySnapshot<Result>): void {
     this.#snapshot = snapshot;
+  }
+
+  /** Drops the rows, for `error` when the session has one to report. */
+  clear(error?: SyncError): void {
+    this.replace(error ? Object.freeze({ status: "error", error }) : CLEARED);
   }
 
   #end(settle: (read: PromiseWithResolvers<void>) => void): void {

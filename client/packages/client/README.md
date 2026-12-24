@@ -221,15 +221,27 @@ the plan expires; then the page rebuilds from a fresh download, as it does
 without renewal.
 
 So `auth()` must return a fresh grant whenever the client asks. An `auth()`
-that caches its grant until it expires renews nothing, and its page downloads
-its working set again each time a grant runs out.
+that caches its grant until it expires renews nothing, and each time a grant
+runs out its page shows `loading` for a few seconds and rebuilds.
 
 An `auth()` that rejects is asked again, since the cause is usually the
-network. A page that shows rows and has to rebuild keeps them and asks until
-their grant ends; then its status becomes `locked`. A page that is still
-loading reports `error` after about 10 seconds and goes on asking every few
-seconds. Once the server has refused or revoked a grant, one failed `auth()`
-locks the page.
+network. A page that is still loading reports `error` after about 10 seconds
+and goes on asking every few seconds.
+
+A page shows rows only while their grant lasts. When it ends, on a page that
+is offline or on a laptop that wakes up too, the rows leave the page within
+5 seconds, the subscriptions go back to `loading`, and the client asks
+`auth()` for a new grant. If that fails, the status becomes `error` after about
+10 seconds, which is the moment to offer a sign-in, and the client goes on
+asking every few seconds. The page comes back by itself when `auth()` answers.
+After 60 failed calls in a row, about five minutes, the status becomes `locked`
+and the client erases the rows it kept for the next visit; only
+`client.reset()` leaves that state. A call that hands back the grant that ended
+counts as failed, and calls made while the browser is offline do not count. An
+outage of calque alone never locks a page.
+
+A page locks at once when the server refuses a new grant, and after a
+revocation when one call to `auth()` fails.
 
 A call to `auth()` has 30 seconds, and one that takes longer counts as
 rejected. So do not make it wait for a person to sign in: throw, and call

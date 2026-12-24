@@ -298,6 +298,13 @@ describe("React query resources", () => {
     expect(screen.getByText("9:4,5")).toBeTruthy();
     await publish(4, 2, { offset: 4, total: 10, rows: [{ id: 4 }, { id: 5 }] });
     expect(screen.getByText("10:4,5")).toBeTruthy();
+    rerender(<Probe offset={6} />);
+    expect(screen.getByText("stale 10:4,5")).toBeTruthy();
+    // The session clears every range, the one still loading included.
+    act(() => resourceFor(6, 2).publish({ status: "loading", cleared: true }));
+    expect(screen.getByText("loading")).toBeTruthy();
+    rerender(<Probe offset={8} />);
+    expect(screen.getByText("loading")).toBeTruthy();
   });
 
   it("uses a cached promise for initial Suspense and exposes stable status", async () => {

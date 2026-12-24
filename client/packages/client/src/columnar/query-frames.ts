@@ -15,7 +15,6 @@ import type { LiveQueryResource } from "../resource.js";
 import type { Activation } from "./activation.js";
 import { afterNextPaint } from "./after-next-paint.js";
 import {
-  LOADING,
   QuerySubscription,
   RELEASED_SUBSCRIPTIONS,
   type SubscriptionResult,
@@ -90,10 +89,7 @@ export class QueryFrames {
   /** Clear all snapshots before the first observer can read a sibling. */
   discard(error?: SyncError): void {
     const resident = this.#resident();
-    const snapshot = error
-      ? Object.freeze({ status: "error" as const, error })
-      : LOADING;
-    for (const subscription of resident) subscription.replace(snapshot);
+    for (const subscription of resident) subscription.clear(error);
     this.#released.clear();
     for (const subscription of resident) subscription.notify();
   }

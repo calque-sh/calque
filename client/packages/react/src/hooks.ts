@@ -78,7 +78,8 @@ export type LiveWindowSnapshot<Row extends object> = LiveQuerySnapshot<
  * Subscribes the component to rows `offset` through `offset + count - 1` of
  * a query's result, with the result's total row count. While a new range or
  * query loads it keeps returning the last window it read, marked `stale`, so
- * a scrolling or re-filtered list never empties.
+ * a scrolling or re-filtered list never empties. It drops that window when the
+ * grant its rows came under ends.
  */
 export function useLiveWindow<Row extends object>(
   query: LiveWindowSource<Row>,
@@ -99,7 +100,8 @@ export function useLiveWindow<Row extends object>(
     resource.getServerSnapshot,
   );
   const settled = useRef(snapshot);
-  if (snapshot.status !== "loading") settled.current = snapshot;
+  if (snapshot.status !== "loading" || snapshot.cleared)
+    settled.current = snapshot;
   const shown = settled.current;
   const stale = shown !== snapshot;
   return useMemo(() => ({ ...shown, stale }), [shown, stale]);

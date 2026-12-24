@@ -5,6 +5,151 @@ Every `@calque` package, the `calque` binary and the
 covers all of them. Calque is alpha: a minor version may break
 configurations, stored state and APIs, and its section says how.
 
+## 0.7.1 (2026-12-24)
+
+### Security
+
+- A page takes its rows down when their grant ends, even while it is offline.
+  Before, a page that could not reach the server kept showing them. The
+  subscriptions go back to `loading`, with `cleared: true` on the snapshot, until
+  a new grant is accepted, and `useLiveWindow` drops the window it kept. It does
+  so after a revocation and a `reset()` as well. An `auth()` that caches its grant
+  now shows `loading` for a few seconds each time the grant runs out: return a
+  fresh grant on every call.
+
+  One failed `auth()` after a grant ended, as on a laptop that wakes up before
+  its network does, no longer locks the page. The client asks again, and the
+  status becomes `error` after about 10 seconds. The page locks after 60 failed
+  calls in a row, about five minutes, not counting those made while the browser
+  is offline.
+
+### Changed
+
+- A first visit decodes the rows changed since its artifact was cut while the
+  artifact still downloads, so it paints sooner. A signed revocation that arrives
+  during that download now ends the load at once instead of after the last byte.
+- With an S3 object store, a first visit's plan and an artifact's publication
+  wait for one round trip to the store, however many objects the artifact has.
+- With an S3 object store, `calque serve` sends an artifact after one request to
+  the store instead of two, so a first visit's download starts one store round
+  trip earlier.
+- The client's scripts are 10.7 KB smaller after brotli, 5.4 KB in the page and
+  5.2 KB in the engine worker, and each spends about half as long evaluating its
+  message schema. `@calque/protocol` now builds its descriptors from plain
+  objects instead of parsing encoded ones.
+- `calque serve` answers a first visit's plan with 2 round trips to PostgreSQL
+  instead of 17, so visits that arrive together wait less for each other,
+  most of all when PostgreSQL is on another machine.
+- `calque serve` confirms what it has appended to the replication slot at most
+  every 100 ms while transactions keep coming, instead of after every group, so
+  a source committing 40 transactions a second costs it about 3 fewer round
+  trips to PostgreSQL per transaction. The slot's `confirmed_flush_lsn` can
+  trail the log by those 100 ms, and never passes it.
+  If `synchronous_standby_names` on the source matches calque, as `*` does, each
+  commit there can wait those 100 ms: name only your physical standbys.
+- During a rebuild, `@calque/client` updates subscribed queries before reporting
+  `ready`. Calling `reset()` clears previous rows immediately. While `status.state`
+  is `initializing` and `status.servingSnapshot` is true, queries can read the
+  last authorized snapshot and writes wait.
+- A page that starts its bootstrap request before the client loads, with
+  `BOOTSTRAP_START_SCRIPT`, `startBootstrap` or the Vite plugin's `bootstrap`
+  option, now also starts the artifact's download as soon as the plan arrives,
+  instead of once the page's scripts have loaded. The starter's text changed, so
+  a page that names its hash in a Content-Security-Policy by hand needs the new
+  `BOOTSTRAP_START_SCRIPT_SHA256`.
+- An update re-reads only the live queries that read a column it changed. A page
+  with many live queries spends less worker time on each change, and a component
+  whose rows did not move is no longer rendered again.
+
+### Fixed
+
+- An `auth()` that hands back a cached grant in the grant's last second or two no
+  longer locks the page and erases its stored rows. The client calls `auth()`
+  again until it gives a new grant. A grant the server refuses without having
+  accepted it before still locks an expired page at once.
+
+  An expired page no longer locks when calque answers with a server error: it
+  reports `error` and loads again.
+
+  `useSuspenseLiveQuery` waits for the next rows after its own were cleared,
+  instead of rendering again and again until they arrive.
+- If a catch-up needs more than 16,384 batches, `@calque/client` uses the
+  load's one retry with a fresh plan to request the newest snapshot. If it
+  still cannot catch up within the limit, it reports `CAPACITY_EXCEEDED`.
+- `@calque/client` detects a stalled catch-up or a batch past the activation
+  cursor even when several batches arrive together. It stops reading error
+  responses past 64 KiB, and a write that restarts the stream can no longer
+  hide a failed batch.
+- `calque serve` and `calque dev` can now catch up a page when updates to
+  different columns of one row would exceed a change frame if combined, or
+  when mutation acknowledgements need a separate batch.
+- One `auth()` that fails no longer locks a page and erases its stored rows.
+  When a page has to rebuild, `@calque/client` keeps the rows on screen while
+  their grant lasts and calls `auth()` again. A page that is still loading calls
+  it again too, reports `error` with `INTERNAL_ERROR` after about 10 seconds, and
+  loads by itself once `auth()` answers. After a revocation, one failed `auth()`
+  still locks the page.
+
+  A call to `auth()` that has not settled for 30 seconds now counts as failed;
+  before, it held the page forever. If your `auth()` waits for a person to sign
+  in, make it throw instead, and call `client.reset()` after the sign-in.
+- A page that loads while calque restarts behind a proxy waits for it.
+  `@calque/client` asks again for a bootstrap or an artifact download answered
+  429, 502, 503 or 504, for about 10 seconds or as `Retry-After` asks, up to 120
+  seconds. It used to report `SERVER_ERROR` at the first one.
+- An idle query's `getSnapshot()` now returns `loading` when its rows no
+  longer match the other views on the page. A view that resubscribes during
+  an update now receives the same version of a row as the other views.
+- A page opened while the server is down loads by itself when the server comes
+  back. After its first retries `@calque/client` still reports `error`, with
+  `NETWORK_ERROR` or `SERVER_ERROR`, and then loads again about every 5 seconds,
+  with a fresh `auth()` each time, until it reaches `ready` or meets another
+  error. `useSyncStatus` and the live queries follow. An application that calls
+  `refresh()` on a timer for this can stop.
+- A page opened while calque takes more than two minutes to prepare its data, or
+  while the source's schema is suspended, no longer stays failed until it is
+  reloaded. `@calque/client` still reports `ARTIFACT_PREPARING` or
+  `SCHEMA_SUSPENDED` after two minutes, then asks again every 4 to 6 seconds and
+  moves to `ready` by itself.
+- `@calque/client` keeps a write or backend command confirmed when its HTTP
+  response arrives late or is lost. If PostgreSQL confirms it during a retry
+  delay, the call resolves immediately without another request.
+- `client.mutationStatus(id)` stops offering a retry when a reset, rebuild,
+  close or eviction discards it. A late server refusal no longer overwrites
+  the outcome recorded during a reset.
+- A network change while the change stream's code or the brotli decoder's
+  WebAssembly module loads no longer leaves the page in the `error` state. The
+  change stream's code now comes with the client's own bundle and with its engine
+  worker, which is two requests fewer on every load, and a decoder module that did
+  not load starts the load over once.
+- One stray 4xx from a proxy no longer stops a synced page. `@calque/client`
+  retries a change request refused with a 4xx that does not come from calque for
+  about half a minute. If every answer is one, it reports `SERVER_ERROR` with the
+  status, as in `change request failed with HTTP 404`, and `refresh()` starts
+  again. It used to report `INTEGRITY_FAILED` at the first one, with the message
+  `artifact integrity verification failed`.
+- A page no longer waits forever on a server that stops answering without closing
+  the connection, as when a process freezes or a firewall drops an idle one.
+  `@calque/client` gives up on a change stream after 10 seconds of silence past
+  its wait, on an artifact download after 30 and on a bootstrap after 120, and
+  asks again, keeping the rows and the parts of the artifact it already has.
+- An artifact download on a slow connection no longer fails after six cuts in
+  all. Each time it gets further, `@calque/client` starts counting again.
+- A page whose network changes while a client worker's script loads, as when a
+  phone leaves Wi-Fi, starts the load over once. The client used to stay in the
+  `error` state until the page was reloaded.
+- A write shows on the page before `auth()` answers. `@calque/client` called
+  `auth()` first, so a slow token endpoint delayed every write on screen by as
+  much, and a write made while the network was down never appeared.
+
+  The client now shows the write, calls `auth()`, and sends it. An `auth()` that
+  rejects is called again on the write's resend delays, about 4 seconds by
+  default. If it still fails, the write leaves the page and the call rejects
+  with a `MutationSubmissionError` whose code is `MUTATION_REJECTED` and whose
+  message says the mutation was not sent; before, it rejected at the first
+  failure with what `auth()` threw. A `reset()` that overtakes a write nobody
+  has sent now ends its status as `rejected`.
+
 ## 0.7.0 (2026-12-07)
 
 ### Breaking

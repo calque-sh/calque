@@ -74,9 +74,8 @@ export interface SyncClientOptions<
    * revoked user's rows as soon as the revocation arrives, then rebuilds
    * through `auth()`. The key comes from the application, not from the
    * server, so the server cannot forge a revocation. Without it, a revocation
-   * reaches the client as an expired grant at its next change request, and
-   * the old rows stay on screen until the rebuild through `auth()` replaces
-   * them.
+   * reaches the client as an expired grant at its next change request, which
+   * clears the rows as well.
    */
   readonly grantVerificationKey?: GrantVerificationKey;
   /**
@@ -133,16 +132,17 @@ export type SyncStatus =
    * with `error`; `error.recovery` says whether `refresh()` or `reset()` can
    * help. After an outage, which is a `NETWORK_ERROR` or a gateway's
    * `SERVER_ERROR`, the client keeps loading again about every 5 seconds and
-   * moves to `ready` when a load succeeds.
+   * moves to `ready` when a load succeeds. Queries keep the rows they show
+   * until the grant those came under ends.
    */
   | { readonly state: "error"; readonly error: SyncError }
   /**
    * The application's authorization no longer admits this session, and the
    * session will not try again on its own. `revoked`: a revocation barrier
    * retired the grant's generation and the rebuild from `auth()` failed.
-   * `expired`: the grant expired and the same rebuild failed, or `auth()`
-   * gave a rebuild no new grant before the old one ended. Every
-   * subscription publishes `error`, queries reject and pending mutations are
+   * `expired`: the grant expired, and the server refused the next one or 60
+   * calls to `auth()` in a row, about five minutes of them, gave no new one.
+   * Every subscription publishes `error`, queries reject and pending mutations are
    * cancelled. `reset()` is the only way out.
    */
   | {

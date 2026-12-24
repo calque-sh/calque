@@ -487,8 +487,8 @@ fails for any other reason, the status becomes
 
 A client without `grantVerificationKey` does not accept barriers. Its next poll
 at the barrier is refused with `401`, which it handles as an expired grant: it
-rebuilds through `auth()` without emptying its subscriptions first, and locks
-with `reason: "expired"` if the rebuild fails.
+empties its subscriptions, rebuilds through `auth()`, and locks with
+`reason: "expired"` if the server refuses the next grant too.
 
 Every client of the old generation rebuilds, including one whose rights did not
 change. Raising `scopes[].dataVersion` and restarting moves the generation too,
@@ -793,8 +793,10 @@ again every 4 to 6 s, or as `Retry-After` asks, with a fresh `auth()` each
 time, until the server answers. Expect that traffic from every open page after
 a long outage.
 An application's `auth()` that rejects, or has not settled for 30 s, is asked
-again on the same schedule. A page that already shows rows keeps them and asks
-until their grant ends, then locks with `reason: "expired"`.
+again on the same schedule. A page that already shows rows keeps them until
+their grant ends, then hides them and goes on asking. It locks with
+`reason: "expired"` after 60 calls in a row that failed, or handed back the
+grant that ended, while the browser was online: about five minutes.
 A source that is behind still serves them from the canonical
 log at the log's own cursor: a refusal would not make the client current,
 only add its retry delay to the lag.

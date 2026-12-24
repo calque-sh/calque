@@ -77,8 +77,8 @@ import {
   ArtifactPreparingError,
   ArtifactCapabilityError,
   AuthUnavailableError,
-  MAX_AUTH_WAIT_MS,
   MAX_PREPARING_WAIT_MS,
+  PlanEndedError,
   artifactTransportProfile,
   DIRECT_COLUMNAR_ARTIFACT_MEDIA_TYPE,
   fetchArtifact,
@@ -104,7 +104,13 @@ import {
   sendStoredArtifact,
   type HandedChunks,
 } from "./artifact-download.js";
-import { laterMs, Replan, retryDelayMs, transient } from "./bootstrap-retry.js";
+import {
+  laterMs,
+  passes,
+  Replan,
+  retryDelayMs,
+  transient,
+} from "./bootstrap-retry.js";
 import { encodeCrudOperation } from "./mutation-encoding.js";
 import {
   MutationTracker,
@@ -138,6 +144,7 @@ import {
 } from "./session-errors.js";
 import {
   LOCKED_ABANDON_MESSAGE,
+  MAX_EXPIRED_ASKS,
   MAX_RESNAPSHOT_REBUILDS,
   REBUILD_ABANDON_MESSAGE,
   RESET_ABANDON_MESSAGE,
@@ -216,7 +223,8 @@ export class ColumnarSession {
   #activation: Activation | undefined;
   /** Suspended until the replacement plan proves both workers can coexist. */
   #previous: Activation | undefined;
-  #snapshotExpiry: AbortController | undefined;
+  /** Whether reads are served from `#previous` meanwhile. */
+  #previousServes = false;
   #applying = 0;
   #pending: Promise<void> | undefined;
   #closed = false;
@@ -230,8 +238,12 @@ export class ColumnarSession {
    * rather than reporting an error an application might retry.
    */
   #recovering: AuthorizationRecovery | undefined;
-  /** When the grant of the rows a rebuild left on the page ends. */
-  #heldUntil: number | undefined;
+  /** Watches the grant of the rows on the page; unset while it shows none. */
+  #shown: AbortController | undefined;
+  /** Calls to `auth()` in a row that gave an expired session no new grant. */
+  #unanswered = 0;
+  /** The last bearer the server issued a plan for. */
+  #accepted: string | undefined;
 
   constructor(
     options: SealedSyncClientOptions,
@@ -344,8 +356,6 @@ export class ColumnarSession {
     const epoch = this.#nextEpoch();
     const previous = this.#activation;
     this.#activation = undefined;
-    this.#heldUntil =
-      reason === "reset" ? undefined : previous?.grant.expiresAt;
     if (
       previous &&
       reason === "snapshot" &&
@@ -364,8 +374,9 @@ export class ColumnarSession {
     const gate: PromiseWithResolvers<void> = Promise.withResolvers();
     this.#pending = gate.promise;
     this.#status = { state: "initializing" };
-    // An explicit reset can switch principals.
-    if (reason === "revoked" || reason === "reset") this.#queries.discard();
+    // An explicit reset can switch principals, and a grant that ended shows
+    // nothing more.
+    if (reason !== "snapshot") this.#hideRows();
     if (!epoch.aborted) this.#listeners.notify();
     this.#abandonPendingMutations(
       reason === "reset"
@@ -388,20 +399,48 @@ export class ColumnarSession {
   #retirePrevious(): void {
     const previous = this.#previous;
     this.#previous = undefined;
-    this.#snapshotExpiry?.abort();
-    this.#snapshotExpiry = undefined;
+    this.#previousServes = false;
     if (previous) void teardownActivation(previous);
   }
 
-  /** The old stream has stopped, so it can no longer signal grant expiry. */
-  async #expireSnapshot(previous: Activation): Promise<void> {
-    const timer = new AbortController();
-    this.#snapshotExpiry = timer;
-    await waitUntil(previous.grant.expiresAt, timer.signal);
-    if (timer.signal.aborted || this.#previous !== previous) return;
+  /**
+   * Takes the rows of `activation` off the page when their grant ends, whether
+   * the session still serves them, rebuilds or stopped in an error. A server
+   * the page cannot reach cannot say that the grant ended.
+   */
+  async #hideAtExpiry(activation: Activation): Promise<void> {
+    this.#shown?.abort();
+    const shown = new AbortController();
+    this.#shown = shown;
+    // Each renewal moves the end.
+    while (!shown.signal.aborted && Date.now() < activation.grant.expiresAt)
+      await waitUntil(activation.grant.expiresAt, shown.signal);
+    if (shown.signal.aborted) return;
+    if (this.#activation === activation) {
+      this.#streamFailed(
+        new SyncError(
+          "AUTHORIZATION_EXPIRED",
+          "auth",
+          "reset",
+          "this page's grant expired",
+        ),
+      );
+      return;
+    }
+    this.#recovering ??= "expired";
     this.#retirePrevious();
-    if (this.#status.state === "initializing")
-      this.#setStatus({ state: "initializing" });
+    const epoch = this.#epoch.signal;
+    const status = this.#status;
+    if (status.state === "initializing")
+      this.#status = { state: "initializing" };
+    this.#hideRows(status.state === "error" ? status.error : undefined);
+    if (!epoch.aborted && this.#status !== status) this.#listeners.notify();
+  }
+
+  #hideRows(error?: SyncError): void {
+    this.#shown?.abort();
+    this.#shown = undefined;
+    this.#queries.discard(error);
   }
 
   #readable(): Activation | undefined {
@@ -409,7 +448,7 @@ export class ColumnarSession {
     const previous = this.#previous;
     if (
       previous &&
-      this.#snapshotExpiry &&
+      this.#previousServes &&
       Date.now() < previous.grant.expiresAt
     )
       return previous;
@@ -446,6 +485,7 @@ export class ColumnarSession {
     this.#nextEpoch();
     const previous = this.#activation;
     this.#activation = undefined;
+    this.#shown?.abort();
     this.#painted();
     const closedError = new SyncError(
       "CLOSED",
@@ -908,9 +948,8 @@ export class ColumnarSession {
         : error;
       if (again instanceof Replan && !retry) {
         mark("artifact:replan");
-        if (this.#snapshotExpiry) {
-          this.#snapshotExpiry.abort();
-          this.#snapshotExpiry = undefined;
+        if (this.#previousServes) {
+          this.#previousServes = false;
           this.#setStatus({ state: "initializing" });
         }
         if (epoch.aborted) return;
@@ -925,12 +964,12 @@ export class ColumnarSession {
       if (reported) {
         this.#retirePrevious();
         this.#settle(reported);
-        if (reported instanceof ArtifactPreparingError || transient(reported))
-          void this.#loadLater(epoch, reported);
+        if (passes(reported)) void this.#loadLater(epoch, reported);
       }
       return;
     }
     this.#recovering = undefined;
+    this.#unanswered = 0;
     this.#activation = activation;
     if (!changed) this.#queries.rerun(activation, true);
     this.#retirePrevious();
@@ -941,7 +980,9 @@ export class ColumnarSession {
         if (epoch.aborted) return;
         member.notify();
       }
-    if (!epoch.aborted) void this.#keepRenewing(activation);
+    if (epoch.aborted) return;
+    void this.#keepRenewing(activation);
+    void this.#hideAtExpiry(activation);
   }
 
   /**
@@ -954,6 +995,12 @@ export class ColumnarSession {
     await delay(laterMs(reporting), epoch);
     if (epoch.aborted) return;
     this.#pending = this.#load(epoch, true, undefined, reporting);
+  }
+
+  /** The mount being served can go no further. */
+  #streamFailed(error: SyncError): void {
+    const reported = this.#rebuildOrReport(error);
+    if (reported) this.#fail(reported);
   }
 
   /** Start recovery within the retry budget, or return the error to report. */
@@ -988,7 +1035,8 @@ export class ColumnarSession {
 
   /**
    * Reports a failure no rebuild will follow: as a lock when the session
-   * lost its authorization, and as an error otherwise.
+   * lost its authorization, and as an error otherwise. An expired session has
+   * no rows left on the page, so its queries report the error too.
    */
   #settle(error: SyncError): void {
     const reason = this.#lockReason(error);
@@ -996,11 +1044,19 @@ export class ColumnarSession {
     else if (
       this.#status.state !== "error" ||
       this.#status.error.message !== error.message
-    )
-      this.#setStatus({ state: "error", error });
+    ) {
+      const epoch = this.#epoch.signal;
+      this.#status = { state: "error", error };
+      if (this.#recovering) this.#queries.discard(error);
+      if (!epoch.aborted) this.#listeners.notify();
+    }
   }
 
   #lockReason(error: SyncError): AuthorizationRecovery | undefined {
+    // An expired session has no rows on the page, so only a refusal locks it:
+    // any other failure says nothing about the user's access.
+    if (this.#recovering === "expired" && error.scope !== "auth")
+      return undefined;
     if (this.#recovering) return this.#recovering;
     if (error.code === "AUTHORIZATION_REVOKED") return "revoked";
     if (error.code === "AUTHORIZATION_EXPIRED") return "expired";
@@ -1010,8 +1066,7 @@ export class ColumnarSession {
   /**
    * The session's authorization is gone and `auth()` could not replace it:
    * every subscription publishes the lock's error in place of its rows, every
-   * facade call rejects with it, and only `reset()` leaves. A tab left open
-   * past its grant stops showing the grant's rows.
+   * facade call rejects with it, and only `reset()` leaves.
    */
   #lock(reason: AuthorizationRecovery, cause: SyncError): void {
     const activation = this.#activation;
@@ -1028,7 +1083,7 @@ export class ColumnarSession {
       { cause },
     );
     this.#status = { state: "locked", reason, error };
-    this.#queries.discard(error);
+    this.#hideRows(error);
     this.#abandonPendingMutations(LOCKED_ABANDON_MESSAGE);
     if (!epoch.aborted) this.#listeners.notify();
     if (activation) void teardownActivation(activation);
@@ -1178,6 +1233,7 @@ export class ColumnarSession {
     if (signal.aborted || this.#activation !== activation) return;
     checkRenewal(activation.plan, plan, cursor);
     const expiresAt = Date.parse(plan.expiresAt);
+    this.#accepted = auth.bearerToken;
     if (expiresAt <= activation.grant.expiresAt) return;
     activation.grant = Object.freeze({
       planId: plan.planId,
@@ -1200,7 +1256,9 @@ export class ColumnarSession {
    * `preparing`. The bound is wall time, because a server may hold each
    * request open while it prepares. Any other answer is reported without a
    * second request, and so is a failure while the session is `reporting` one:
-   * a preparation it already reported does not go back to `preparing`.
+   * a preparation it already reported does not go back to `preparing`. A
+   * grant that ended, which an `auth()` with a cache hands back for a second or
+   * more after its plan did, goes back to `auth()` on the same delays.
    */
   async #requestPlan(
     bearerToken: string,
@@ -1219,22 +1277,35 @@ export class ColumnarSession {
       try {
         const response = first;
         first = undefined;
-        if (response)
-          return await readBootstrapPlan(response, this.#options.endpointUrl);
-        return await requestBootstrapPlan({
-          fetch: this.#options.fetch,
-          endpoint: this.#options.endpointUrl,
-          bearerToken,
-          transport,
-          // The server resolves each relation to the table id its plan names.
-          requiredTables: collectionRelations(this.#collections),
-          memoryBudgetBytes: this.#options.memoryBudgetBytes,
-          clientHeapReserveBytes: this.#options.clientHeapReserveBytes,
-          clientInstanceId: this.#clientInstanceId,
-          deviceId: this.#deviceId,
-          held: newestCut ? undefined : this.#held(),
-        });
-      } catch (error) {
+        const plan = response
+          ? await readBootstrapPlan(response, this.#options.endpointUrl)
+          : await requestBootstrapPlan({
+              fetch: this.#options.fetch,
+              endpoint: this.#options.endpointUrl,
+              bearerToken,
+              transport,
+              // The server resolves each relation to the table id its plan names.
+              requiredTables: collectionRelations(this.#collections),
+              memoryBudgetBytes: this.#options.memoryBudgetBytes,
+              clientHeapReserveBytes: this.#options.clientHeapReserveBytes,
+              clientInstanceId: this.#clientInstanceId,
+              deviceId: this.#deviceId,
+              held: newestCut ? undefined : this.#held(),
+            });
+        if (!epoch.aborted) this.#accepted = bearerToken;
+        return plan;
+      } catch (thrown) {
+        const ended =
+          this.#recovering === "expired" &&
+          bearerToken === this.#accepted &&
+          (thrown instanceof PlanEndedError ||
+            (thrown instanceof SyncError && thrown.code === "AUTH_FAILED"));
+        const error = ended
+          ? new AuthUnavailableError(
+              new Error("it returned the grant that ended", { cause: thrown }),
+            )
+          : thrown;
+        if (error instanceof AuthUnavailableError) this.#countUnanswered(error);
         if (error instanceof ArtifactPreparingError) {
           if (reporting instanceof ArtifactPreparingError) throw error;
           // The server's schedule, not an attempt of ours: waiting out an
@@ -1259,48 +1330,49 @@ export class ColumnarSession {
         if (delayMs === undefined) throw error;
         await delay(delayMs, epoch);
         epoch.throwIfAborted();
+        if (ended) ({ bearerToken } = await this.#grant(epoch, false));
       }
     }
   }
 
+  /** Locks an expired session, by what it throws, once enough calls failed. */
+  #countUnanswered(error: SyncError): void {
+    if (this.#recovering !== "expired" || navigator.onLine === false) return;
+    this.#unanswered += 1;
+    if (this.#unanswered < MAX_EXPIRED_ASKS) return;
+    throw new SyncError("AUTH_FAILED", "auth", "reset", error.message, {
+      cause: error,
+    });
+  }
+
   /**
-   * A grant for one load. An `auth()` that gives none is asked again: on the
-   * bootstrap's schedule by a load with no rows at stake, and until their
-   * grant ends by a rebuild whose rows are still on the page, which then
-   * locks. A grant the server ended, by expiry or revocation, holds nothing,
-   * so `auth()` has one call to replace it.
+   * A grant for one load. An `auth()` that gives none is asked again on the
+   * bootstrap's schedule, and by a rebuild whose rows are still on the page
+   * for as long as they are. A session whose grant expired asks
+   * `MAX_EXPIRED_ASKS` times over its loads before it locks, not counting the
+   * calls of a browser that is offline. After a revocation, `auth()` has one
+   * call.
    */
   async #grant(epoch: AbortSignal, once: boolean): Promise<SyncAuth> {
-    const heldUntil = this.#heldUntil;
-    const final =
-      once ||
-      this.#recovering !== undefined ||
-      (heldUntil !== undefined && heldUntil <= Date.now());
-    let waitMs = MAX_AUTH_WAIT_MS;
     let failingSince: number | undefined;
     for (let attempt = 0; ; attempt += 1) {
       try {
-        return await requestGrant(this.#options.auth, waitMs);
+        const auth = await requestGrant(this.#options.auth);
+        if (!epoch.aborted && auth.bearerToken !== this.#accepted)
+          this.#unanswered = 0;
+        return auth;
       } catch (error) {
         epoch.throwIfAborted();
-        if (final || !(error instanceof AuthUnavailableError)) throw error;
+        if (!(error instanceof AuthUnavailableError)) throw error;
+        this.#countUnanswered(error);
+        if (once || this.#recovering === "revoked") throw error;
         failingSince ??= Date.now();
-        let delayMs = retryDelayMs(error, attempt, failingSince);
-        if (heldUntil !== undefined)
-          delayMs = Math.min(
-            delayMs ?? laterMs(error),
-            Math.max(0, heldUntil - Date.now()),
-          );
+        const delayMs =
+          retryDelayMs(error, attempt, failingSince) ??
+          (this.#shown ? laterMs(error) : undefined);
         if (delayMs === undefined) throw error;
         await delay(delayMs, epoch);
         epoch.throwIfAborted();
-        if (heldUntil !== undefined) {
-          waitMs = Math.min(MAX_AUTH_WAIT_MS, heldUntil - Date.now());
-          if (waitMs <= 0) {
-            this.#recovering = "expired";
-            throw error;
-          }
-        }
       }
     }
   }
@@ -1543,7 +1615,7 @@ export class ColumnarSession {
         previous.grant.expiresAt > Date.now() &&
         sameSourceAndScope(previous.plan, plan)
       ) {
-        void this.#expireSnapshot(previous);
+        this.#previousServes = true;
         this.#setStatus({ state: "initializing", servingSnapshot: true });
         epoch.throwIfAborted();
       } else {
@@ -1648,8 +1720,7 @@ export class ColumnarSession {
           activation.engine.close();
           return;
         }
-        const reported = this.#rebuildOrReport(activationError(error));
-        if (reported) this.#fail(reported);
+        this.#streamFailed(activationError(error));
       },
     });
     // A signed revocation, or a catch-up past its limit, ends the load at

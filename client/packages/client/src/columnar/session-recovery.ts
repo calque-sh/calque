@@ -7,6 +7,12 @@
  */
 export const MAX_RESNAPSHOT_REBUILDS = 3;
 export const RESNAPSHOT_REBUILD_WINDOW_MS = 60_000;
+/**
+ * Calls to `auth()` in a row that may fail before a session whose grant
+ * expired locks: about five minutes when each fails at once. A count and not
+ * a time, so that the hours a laptop sleeps do not use it up.
+ */
+export const MAX_EXPIRED_ASKS = 60;
 export const REBUILD_ABANDON_MESSAGE =
   "the session rebuilt from a fresh snapshot before the canonical echo; the mutation may have committed";
 export const RESET_ABANDON_MESSAGE =

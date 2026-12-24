@@ -14,10 +14,10 @@ export type SyncErrorCode =
    */
   | "AUTH_FAILED"
   /**
-   * The grant this session was built from expired: the change stream refused
-   * it with `AUTHORIZATION_CHANGED`. The session rebuilds from `auth()`
-   * without blanking first, and reports this only as the error of a
-   * `locked` status with reason `expired`, when that rebuild fails.
+   * The grant this session was built from expired: its time ran out, or the
+   * change stream refused it with `AUTHORIZATION_CHANGED`. The session takes
+   * its rows off the page and rebuilds from `auth()`. It reports this only as
+   * the error of a `locked` status with reason `expired`, when it gives up.
    */
   | "AUTHORIZATION_EXPIRED"
   /**

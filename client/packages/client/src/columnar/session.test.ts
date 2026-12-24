@@ -5028,12 +5028,10 @@ describe("direct-columnar session", () => {
   });
 
   /**
-   * An expired grant is not a revocation: the rows were authorized when they
-   * arrived. The session rebuilds from `auth()` without blanking, so a tab
-   * whose application renews its grant keeps painting until the rebuilt mount
-   * replaces them; one whose application cannot renew it locks and discards.
+   * Rows leave the page with the grant they came under. An application that
+   * renews it gets the rebuilt mount's rows; one that cannot is locked.
    */
-  it("an_expired_grant_that_the_application_renews_rebuilds_without_blanking", async () => {
+  it("an_expired_grant_takes_its_rows_down_until_the_application_renews_it", async () => {
     let releaseRebuild!: () => void;
     const held = new Promise<void>((resolve) => {
       releaseRebuild = resolve;
@@ -5068,15 +5066,8 @@ describe("direct-columnar session", () => {
       () => workers[0]?.terminated === true,
       "the expired mount to be torn down",
     );
-    // Rebuilding, and still painting the rows the expired grant authorized.
     expect(client.status.state).toBe("initializing");
-    expect(rows.getSnapshot()).toMatchObject({
-      status: "ready",
-      result: [
-        { id: 1n, level: "epoch-one" },
-        { id: 2n, level: "epoch-one" },
-      ],
-    });
+    expect(rows.getSnapshot()).toEqual({ status: "loading", cleared: true });
     releaseRebuild();
     await until(() => workers.length === 2, "the replacement mount");
     expect(await settled(client)).toEqual({ state: "ready" });
@@ -5092,6 +5083,7 @@ describe("direct-columnar session", () => {
   });
 
   it("an_expired_grant_that_the_application_cannot_renew_locks_and_discards", async () => {
+    let grants = 0;
     const harness = makeRebuildableClient(
       [
         {
@@ -5105,6 +5097,7 @@ describe("direct-columnar session", () => {
       ],
       undefined,
       {
+        auth: () => ({ bearerToken: `token-${String((grants += 1))}` }),
         bootstrap: (index) =>
           index > 0 ? new Response("expired", { status: 401 }) : undefined,
       },

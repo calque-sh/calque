@@ -30,6 +30,11 @@ export function transient(error: unknown): error is SyncError {
   );
 }
 
+/** Whether a load that failed with `error` is worth repeating, unchanged. */
+export function passes(error: SyncError): boolean {
+  return error instanceof ArtifactPreparingError || transient(error);
+}
+
 /**
  * How long to wait before asking again after the `attempt`th failure, counted
  * from zero, of a request that first failed at `since`: the schedule's delay

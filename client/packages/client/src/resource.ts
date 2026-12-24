@@ -3,10 +3,12 @@ import type { SyncError } from "./error.js";
 /**
  * What a live query currently publishes. `Result` is the typed row array the
  * generated facade the query was built from produces; there is no untyped
- * default, because there is no untyped query.
+ * default, because there is no untyped query. A `loading` that is `cleared`
+ * replaces rows the page may show no longer: their grant ended or was revoked,
+ * or `reset()` was called.
  */
 export type LiveQuerySnapshot<Result> =
-  | { readonly status: "loading" }
+  | { readonly status: "loading"; readonly cleared?: true }
   | { readonly status: "ready"; readonly result: Result }
   | { readonly status: "error"; readonly error: SyncError };
 

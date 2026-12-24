@@ -453,9 +453,19 @@ describe("direct-columnar session", () => {
       throw new TypeError("Failed to fetch");
     };
     const silent = () => new Promise<never>(() => undefined);
+    const refused = () => new Response("no", { status: 401 });
+    const planEnding = (at: number, cursor = "cursor-q") =>
+      Response.json({
+        ...planAt(cursor),
+        expiresAt: new Date(at).toISOString(),
+      });
 
     async function passSeconds(seconds: number): Promise<void> {
       for (let second = 0; second < seconds; second += 1) await pass(1_000);
+    }
+
+    async function passMinutes(minutes: number): Promise<void> {
+      for (let step = 0; step < minutes * 12; step += 1) await pass(5_000);
     }
 
     async function closed(client: { close(): Promise<void> }) {
@@ -470,6 +480,9 @@ describe("direct-columnar session", () => {
     async function readyPage(code = "RESNAPSHOT_REQUIRED") {
       const store = new FakeRowStore(true);
       const grants = vi.fn<() => unknown>(() => token);
+      const server: { answer: (() => Response) | undefined } = {
+        answer: undefined,
+      };
       const made = makeRebuildableClient(
         [
           {
@@ -488,12 +501,10 @@ describe("direct-columnar session", () => {
           store,
           auth: grants as () => { bearerToken: string },
           bootstrap: (index) =>
-            new Response(
-              JSON.stringify({
-                ...planAt(index === 0 ? "cursor-p" : "cursor-q"),
-                expiresAt: new Date(Date.now() + 5 * MINUTE).toISOString(),
-              }),
-              { headers: { "content-type": "application/json" } },
+            server.answer?.() ??
+            planEnding(
+              Date.now() + 5 * MINUTE,
+              index === 0 ? "cursor-p" : "cursor-q",
             ),
         },
       );
@@ -509,22 +520,23 @@ describe("direct-columnar session", () => {
         ...made,
         rows,
         grants,
+        server,
         erased: () => store.erasures - erasures,
       };
     }
 
     /**
-     * That page once its stream has ended, `sleptMs` later by the clock.
-     * `auth` answers every call from then on.
+     * That page once its stream has ended. `auth` answers every call from
+     * then on, and `answer` every bootstrap until a test clears it.
      */
     async function rebuilding(
       code: string,
       auth: () => { bearerToken: string } | Promise<never>,
-      sleptMs = 0,
+      answer?: () => Response,
     ) {
       const page = await readyPage(code);
       page.grants.mockImplementation(auth);
-      vi.setSystemTime(Date.now() + sleptMs);
+      page.server.answer = answer;
       page.poll.answer();
       await vi.waitFor(() => expect(page.grants).toHaveBeenCalled());
       return page;
@@ -552,47 +564,249 @@ describe("direct-columnar session", () => {
       await closed(client);
     });
 
-    for (const [name, answer] of [
-      ["rejects", unreachable],
-      ["never settles", silent],
-    ] as const)
-      it(`locks a rebuild whose auth() ${name} when the page's grant ends`, async () => {
-        const { client, rows, grants, erased } = await rebuilding(
-          "RESNAPSHOT_REQUIRED",
-          answer,
-        );
-        await passSeconds(5 * 60 - 5);
-        expect(client.status.state).toBe("initializing");
-        expect(rows.getSnapshot()).toMatchObject(shown("epoch-one"));
-        await passSeconds(6);
-        expect(client.status).toMatchObject({
-          state: "locked",
-          reason: "expired",
-        });
-        expect(rows.getSnapshot()).toMatchObject({
-          status: "error",
-          error: { code: "AUTHORIZATION_EXPIRED" },
-        });
-        expect(erased()).toBeGreaterThan(0);
-        const asked = grants.mock.calls.length;
-        await passSeconds(60);
-        expect(grants).toHaveBeenCalledTimes(asked);
-        await closed(client);
-      });
-
-    it("ends a rebuild at its first rejection, without a lock, when the page's grant was already over", async () => {
-      const { client, grants, erased } = await rebuilding(
-        "RESNAPSHOT_REQUIRED",
-        unreachable,
-        6 * MINUTE,
-      );
-      await pass(0);
-      expect(grants).toHaveBeenCalledTimes(1);
+    /** Rows gone, still asking, and back by itself once `auth()` answers. */
+    async function hiddenUntilAnswered({
+      client,
+      rows,
+      grants,
+      erased,
+    }: Awaited<ReturnType<typeof readyPage>>) {
+      expect(rows.getSnapshot()).not.toMatchObject({ status: "ready" });
+      await passMinutes(3);
       expect(client.status).toMatchObject({
         state: "error",
         error: { code: "INTERNAL_ERROR" },
       });
+      expect(rows.getSnapshot()).toMatchObject({
+        status: "error",
+        error: { code: "INTERNAL_ERROR" },
+      });
+      await expect(client.db.events.query().run()).rejects.toMatchObject({
+        code: "INTERNAL_ERROR",
+      });
       expect(erased()).toBe(0);
+
+      grants.mockImplementation(() => token);
+      await passSeconds(37);
+      await vi.waitFor(() => expect(client.status).toEqual({ state: "ready" }));
+      expect(rows.getSnapshot()).toMatchObject(shown("epoch-two"));
+      await closed(client);
+    }
+
+    for (const [name, answer] of [
+      ["rejects", unreachable],
+      ["never settles", silent],
+    ] as const)
+      it(`hides the rows of a rebuild whose auth() ${name} when their grant ends`, async () => {
+        const page = await rebuilding("RESNAPSHOT_REQUIRED", answer);
+        await passMinutes(4);
+        await passSeconds(55);
+        expect(page.client.status.state).toBe("initializing");
+        expect(page.rows.getSnapshot()).toMatchObject(shown("epoch-one"));
+        await passSeconds(6);
+        await hiddenUntilAnswered(page);
+      });
+
+    it("hides the rows of a page nobody answers when their grant ends", async () => {
+      const page = await readyPage();
+      page.grants.mockImplementation(unreachable);
+      await passMinutes(4);
+      await passSeconds(55);
+      expect(page.client.status.state).toBe("ready");
+      expect(page.rows.getSnapshot()).toMatchObject(shown("epoch-one"));
+      await passSeconds(6);
+      await hiddenUntilAnswered(page);
+    });
+
+    it("hides the rows within 5 seconds of waking up past their grant", async () => {
+      const page = await readyPage();
+      page.grants.mockImplementation(unreachable);
+      await passMinutes(1);
+      // The clock moves and the timers do not, as when a laptop sleeps.
+      vi.setSystemTime(Date.now() + 8 * 60 * MINUTE);
+      await passSeconds(5);
+      await hiddenUntilAnswered(page);
+    });
+
+    it("hides the rows a failed page still shows when their grant ends", async () => {
+      const { client, poll, rows, grants, erased } =
+        await readyPage("CAPACITY_EXCEEDED");
+      poll.answer();
+      await vi.waitFor(() => expect(client.status.state).toBe("error"));
+      expect(rows.getSnapshot()).toMatchObject(shown("epoch-one"));
+      await passMinutes(5);
+      await passSeconds(5);
+      expect(rows.getSnapshot()).toMatchObject({
+        status: "error",
+        error: { code: "CAPACITY_EXCEEDED" },
+      });
+      expect(client.status.state).toBe("error");
+      expect(grants).not.toHaveBeenCalled();
+      expect(erased()).toBe(0);
+      await closed(client);
+    });
+
+    it("locks an expired page after 60 calls in a row, and erases its stored rows", async () => {
+      const page = await rebuilding("AUTHORIZATION_EXPIRED", unreachable);
+      const { client, rows, grants, erased } = page;
+      await passMinutes(3);
+      expect(client.status.state).toBe("error");
+      expect(erased()).toBe(0);
+      await passMinutes(4);
+      expect(grants).toHaveBeenCalledTimes(60);
+      expect(client.status).toMatchObject({
+        state: "locked",
+        reason: "expired",
+        error: { code: "AUTHORIZATION_EXPIRED" },
+      });
+      expect(rows.getSnapshot()).toMatchObject({
+        status: "error",
+        error: { code: "AUTHORIZATION_EXPIRED" },
+      });
+      expect(erased()).toBeGreaterThan(0);
+      await closed(client);
+    });
+
+    for (const [name, answer] of [
+      ["the server refuses", refused],
+      ["is over by the page's clock", () => planEnding(Date.now() - 1)],
+    ] as const)
+      it(`asks again when auth() hands back the old grant, which ${name}`, async () => {
+        const page = await rebuilding(
+          "AUTHORIZATION_EXPIRED",
+          () => token,
+          answer,
+        );
+        const { client, rows, grants } = page;
+        const states = new Set<string>();
+        client.subscribe(() => states.add(client.status.state));
+        await passSeconds(2);
+        expect(grants.mock.calls.length).toBeGreaterThan(2);
+        grants.mockImplementation(() => ({ bearerToken: "next" }));
+        page.server.answer = undefined;
+        await passSeconds(3);
+        await vi.waitFor(() =>
+          expect(client.status).toEqual({ state: "ready" }),
+        );
+        expect([...states]).toEqual(["ready"]);
+        expect(rows.getSnapshot()).toMatchObject(shown("epoch-two"));
+        await closed(client);
+      });
+
+    it("locks after 60 calls that hand back the old grant", async () => {
+      const { client, grants } = await rebuilding(
+        "AUTHORIZATION_EXPIRED",
+        () => token,
+        refused,
+      );
+      await passMinutes(3);
+      expect(client.status.state).toBe("error");
+      await passMinutes(4);
+      expect(client.status).toMatchObject({
+        state: "locked",
+        reason: "expired",
+      });
+      expect(grants).toHaveBeenCalledTimes(60);
+      await closed(client);
+    });
+
+    it("locks at once when the server refuses a new grant", async () => {
+      const { client, grants, erased } = await rebuilding(
+        "AUTHORIZATION_EXPIRED",
+        () => ({ bearerToken: "next" }),
+        refused,
+      );
+      await pass(0);
+      expect(client.status).toMatchObject({
+        state: "locked",
+        reason: "expired",
+      });
+      expect(grants).toHaveBeenCalledTimes(1);
+      expect(erased()).toBeGreaterThan(0);
+      await closed(client);
+    });
+
+    it("reports a failure of the server without a lock", async () => {
+      const { client, rows, erased } = await rebuilding(
+        "AUTHORIZATION_EXPIRED",
+        () => token,
+        () => new Response("broken", { status: 500 }),
+      );
+      await pass(0);
+      const failure = { error: { code: "SERVER_ERROR" } };
+      expect(client.status).toMatchObject({ state: "error", ...failure });
+      expect(rows.getSnapshot()).toMatchObject({ status: "error", ...failure });
+      expect(erased()).toBe(0);
+      await closed(client);
+    });
+
+    it("leaves a suspended read waiting for the next rows", async () => {
+      const page = await rebuilding("AUTHORIZATION_EXPIRED", unreachable);
+      const { client, rows, grants } = page;
+      let read = false;
+      void rows.promise.then(() => (read = true));
+      await passSeconds(2);
+      expect(read).toBe(false);
+      grants.mockImplementation(() => token);
+      await passSeconds(3);
+      await vi.waitFor(() => expect(read).toBe(true));
+      expect(rows.getSnapshot()).toMatchObject(shown("epoch-two"));
+      await closed(client);
+    });
+
+    for (const code of ["RESNAPSHOT_REQUIRED", "AUTHORIZATION_EXPIRED"])
+      it(`stays closed when a query closes it as ${code} takes its rows`, async () => {
+        const { client, rows } = await rebuilding(code, unreachable);
+        await passMinutes(code === "RESNAPSHOT_REQUIRED" ? 4 : 0);
+        rows.subscribe(() => void client.close());
+        await passMinutes(2);
+        expect(client.status).toEqual({ state: "closed" });
+        await closed(client);
+      });
+
+    it("counts the failed calls afresh once auth() has answered", async () => {
+      const page = await rebuilding("AUTHORIZATION_EXPIRED", unreachable);
+      const { client, rows, grants } = page;
+      await passMinutes(3);
+      expect(grants.mock.calls.length).toBeGreaterThan(30);
+      grants.mockImplementation(() => token);
+      await passSeconds(7);
+      await vi.waitFor(() => expect(client.status).toEqual({ state: "ready" }));
+
+      grants.mockImplementation(unreachable);
+      await passMinutes(5);
+      await passSeconds(5);
+      expect(rows.getSnapshot()).not.toMatchObject({ status: "ready" });
+      await passMinutes(3);
+      expect(client.status.state).toBe("error");
+      await closed(client);
+    });
+
+    it("does not lock an expired page while the browser is offline", async () => {
+      vi.stubGlobal("navigator", { ...navigator, onLine: false });
+      const page = await rebuilding("AUTHORIZATION_EXPIRED", unreachable);
+      await passMinutes(20);
+      await hiddenUntilAnswered(page);
+    });
+
+    it("does not lock an expired page whose auth() answers while calque is away", async () => {
+      const page = await rebuilding(
+        "AUTHORIZATION_EXPIRED",
+        () => token,
+        () => new Response("away", { status: 502 }),
+      );
+      const { client, rows, erased } = page;
+      await passMinutes(10);
+      expect(client.status).toMatchObject({
+        state: "error",
+        error: { code: "SERVER_ERROR" },
+      });
+      expect(rows.getSnapshot()).toMatchObject({ status: "error" });
+      expect(erased()).toBe(0);
+      page.server.answer = undefined;
+      await passSeconds(7);
+      await vi.waitFor(() => expect(client.status).toEqual({ state: "ready" }));
+      expect(rows.getSnapshot()).toMatchObject(shown("epoch-two"));
       await closed(client);
     });
 
@@ -614,29 +828,43 @@ describe("direct-columnar session", () => {
 
     // The plan's own expiry is minutes away in these: the server's word on
     // the grant is what ends it.
-    for (const [code, reason] of [
-      ["AUTHORIZATION_EXPIRED", "expired"],
-      ["AUTHORIZATION_REVOKED", "revoked"],
-    ] as const) {
-      it(`locks at its first rejection once the server answered ${code}`, async () => {
-        const { client, grants } = await rebuilding(code, unreachable);
-        await pass(0);
-        expect(client.status).toMatchObject({ state: "locked", reason });
-        await passSeconds(60);
-        expect(grants).toHaveBeenCalledTimes(1);
-        await closed(client);
-      });
+    it("hides the rows at once when the server says their grant expired", async () => {
+      const page = await rebuilding("AUTHORIZATION_EXPIRED", unreachable);
+      await pass(0);
+      expect(page.client.status.state).toBe("initializing");
+      await hiddenUntilAnswered(page);
+    });
 
-      it(`locks after 30 seconds of silence once the server answered ${code}`, async () => {
-        const { client, grants } = await rebuilding(code, silent);
-        await passSeconds(29);
-        expect(client.status.state).toBe("initializing");
-        await passSeconds(2);
-        expect(client.status).toMatchObject({ state: "locked", reason });
-        expect(grants).toHaveBeenCalledTimes(1);
-        await closed(client);
+    it("locks at its first rejection once the server revoked the grant", async () => {
+      const { client, grants } = await rebuilding(
+        "AUTHORIZATION_REVOKED",
+        unreachable,
+      );
+      await pass(0);
+      expect(client.status).toMatchObject({
+        state: "locked",
+        reason: "revoked",
       });
-    }
+      await passSeconds(60);
+      expect(grants).toHaveBeenCalledTimes(1);
+      await closed(client);
+    });
+
+    it("locks after 30 seconds of silence once the server revoked the grant", async () => {
+      const { client, grants } = await rebuilding(
+        "AUTHORIZATION_REVOKED",
+        silent,
+      );
+      await passSeconds(29);
+      expect(client.status.state).toBe("initializing");
+      await passSeconds(2);
+      expect(client.status).toMatchObject({
+        state: "locked",
+        reason: "revoked",
+      });
+      expect(grants).toHaveBeenCalledTimes(1);
+      await closed(client);
+    });
 
     it("does not carry the old grant into a reset", async () => {
       const { client, rows, grants } = await readyPage();

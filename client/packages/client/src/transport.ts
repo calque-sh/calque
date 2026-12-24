@@ -190,13 +190,7 @@ export async function readBootstrapPlan(
       { cause: error },
     );
   }
-  if (Date.now() >= Date.parse(plan.expiresAt))
-    throw new SyncError(
-      "INVALID_RESPONSE",
-      "sync",
-      "retry",
-      "bootstrap plan expired",
-    );
+  if (Date.now() >= Date.parse(plan.expiresAt)) throw new PlanEndedError();
   return plan;
 }
 
@@ -731,6 +725,13 @@ export class AuthUnavailableError extends SyncError {
       `auth() failed: ${cause instanceof Error ? cause.message : String(cause)}`,
       { cause },
     );
+  }
+}
+
+/** A plan that is over on arrival, by the page's clock. */
+export class PlanEndedError extends SyncError {
+  constructor() {
+    super("INVALID_RESPONSE", "sync", "retry", "bootstrap plan expired");
   }
 }
 

@@ -39,8 +39,8 @@ export function nextRenewalAt(
   return at + RENEWAL_CUTOFF_MS < expiresAt ? at : undefined;
 }
 
-/** The longest delay `setTimeout` keeps; a longer one fires at once. */
-const MAX_TIMER_MS = 2 ** 31 - 1;
+/** A timer may not count the time a laptop sleeps, so read the clock again. */
+const CLOCK_CHECK_MS = 5_000;
 
 /** Waits until `at`, or until `signal` aborts. */
 export async function waitUntil(
@@ -48,7 +48,7 @@ export async function waitUntil(
   signal: AbortSignal,
 ): Promise<void> {
   while (!signal.aborted && Date.now() < at)
-    await delay(Math.min(at - Date.now(), MAX_TIMER_MS), signal);
+    await delay(Math.min(at - Date.now(), CLOCK_CHECK_MS), signal);
 }
 
 /**

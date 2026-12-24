@@ -99,7 +99,10 @@ clears resident state, and rebuilds. Propagation between the durable server fenc
 and this receipt is measured; it is not described as instantaneous.
 
 `REV-DISCONNECTED-EXPIRY` bounds stale usability for an honest disconnected
-client by short-lived grant/lease expiry. Reconnect and resume reauthorize. None
+client by short-lived grant/lease expiry. The page takes its rows down within
+5 s of running past the plan's `expiresAt` by its own clock, so a device whose
+clock is behind shows them for that much longer; a page the browser has frozen
+does it when it runs again. Reconnect and resume reauthorize. None
 of these fences retracts bytes already observed by a hostile browser.
 
 ## Residual data

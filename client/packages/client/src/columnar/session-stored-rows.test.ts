@@ -568,6 +568,7 @@ describe("the rows a page keeps between visits", () => {
 
   it("are erased when the session locks", async () => {
     const store = new FakeRowStore();
+    let grants = 0;
     const harness = makeRebuildableClient(
       [
         {
@@ -582,6 +583,7 @@ describe("the rows a page keeps between visits", () => {
       undefined,
       {
         store,
+        auth: () => ({ bearerToken: `token-${String((grants += 1))}` }),
         bootstrap: (index) =>
           index > 0 ? new Response("expired", { status: 401 }) : undefined,
       },
