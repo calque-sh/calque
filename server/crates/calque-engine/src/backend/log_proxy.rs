@@ -6,6 +6,7 @@ use super::*;
 pub(super) enum CanonicalLogCommand {
     Head(mpsc::SyncSender<Result<CursorPosition, LogError>>),
     MinimumRetained(mpsc::SyncSender<Result<CursorPosition, LogError>>),
+    Bounds(mpsc::SyncSender<Result<LogBounds, LogError>>),
     ReadPage {
         from_sequence_exclusive: u64,
         through_sequence_inclusive: Option<u64>,
@@ -94,6 +95,10 @@ impl CanonicalLogRead for BlockingCanonicalLogProxy {
         self.call(CanonicalLogCommand::MinimumRetained)
     }
 
+    fn bounds(&self) -> Result<LogBounds, LogError> {
+        self.call(CanonicalLogCommand::Bounds)
+    }
+
     fn read_page_after_bounded(
         &self,
         from_sequence_exclusive: u64,
@@ -163,6 +168,9 @@ where
                 }
                 CanonicalLogCommand::MinimumRetained(reply) => {
                     let _ = reply.send(log.minimum_retained());
+                }
+                CanonicalLogCommand::Bounds(reply) => {
+                    let _ = reply.send(log.bounds());
                 }
                 CanonicalLogCommand::ReadPage {
                     from_sequence_exclusive,

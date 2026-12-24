@@ -114,6 +114,66 @@ impl CanonicalLogPlanRetention for PanicOnHeadLog {
     }
 }
 
+/// Answers the bounds from one read and nothing from two.
+struct OnlyBoundsLog(PanicOnHeadLog);
+
+impl CanonicalLogRead for OnlyBoundsLog {
+    fn source_id(&self) -> &SourceId {
+        self.0.source_id()
+    }
+
+    fn source_epoch(&self) -> &SourceEpoch {
+        self.0.source_epoch()
+    }
+
+    fn head(&self) -> Result<CursorPosition, LogError> {
+        self.0.head()
+    }
+
+    fn minimum_retained(&self) -> Result<CursorPosition, LogError> {
+        self.0.minimum_retained()
+    }
+
+    fn bounds(&self) -> Result<LogBounds, LogError> {
+        let at = |sequence| CursorPosition {
+            source_epoch: self.0.source_epoch.clone(),
+            sequence,
+        };
+        Ok(LogBounds {
+            head: at(7),
+            minimum_retained: at(3),
+        })
+    }
+
+    fn read_page_after_bounded(
+        &self,
+        from_sequence_exclusive: u64,
+        through_sequence_inclusive: Option<u64>,
+        max_records: usize,
+        max_bytes: u64,
+    ) -> Result<CanonicalPage, LogError> {
+        self.0.read_page_after_bounded(
+            from_sequence_exclusive,
+            through_sequence_inclusive,
+            max_records,
+            max_bytes,
+        )
+    }
+}
+
+impl CanonicalLogPlanRetention for OnlyBoundsLog {
+    fn acquire_plan_retention_lease(
+        &mut self,
+        plan_id: PlanId,
+        minimum_sequence: u64,
+        expires_ms: i64,
+        now_ms: i64,
+    ) -> Result<(), LogError> {
+        self.0
+            .acquire_plan_retention_lease(plan_id, minimum_sequence, expires_ms, now_ms)
+    }
+}
+
 struct ActiveWorker(Arc<AtomicUsize>);
 
 impl Drop for ActiveWorker {
@@ -1704,6 +1764,23 @@ async fn blocking_log_proxy_keeps_sync_providers_outside_tokio() {
         .acquire_plan_retention_lease(PlanId::new("plan-1").unwrap(), 1, 2_000, 1_000)
         .unwrap();
 
+    bridge.finish().unwrap();
+}
+
+#[test]
+fn a_planner_reads_the_log_s_bounds_in_one_read() {
+    let source_id = SourceId::new("source-1").unwrap();
+    let source_epoch = SourceEpoch::new("epoch-1").unwrap();
+    let log = Arc::new(Mutex::new(OnlyBoundsLog(PanicOnHeadLog {
+        source_id: source_id.clone(),
+        source_epoch: source_epoch.clone(),
+    })));
+    let mut bridge = blocking_canonical_log_proxy(source_id, source_epoch, log).unwrap();
+    let bounds = bridge.proxy_mut().bounds().unwrap();
+    assert_eq!(
+        (bounds.head.sequence, bounds.minimum_retained.sequence),
+        (7, 3)
+    );
     bridge.finish().unwrap();
 }
 

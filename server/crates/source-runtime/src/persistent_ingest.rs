@@ -59,6 +59,11 @@ const SILENCE_BOUND_WITHOUT_KEEPALIVES: Duration = Duration::from_secs(60);
 /// The shortest silence bound, whatever `wal_sender_timeout` says.
 const MIN_SILENCE_BOUND: Duration = Duration::from_secs(5);
 
+/// How long an appended group may wait for the status update that confirms it,
+/// so the groups of a busy source share one. PostgreSQL keeps the WAL of an
+/// unconfirmed group, and a session that fails first is sent it again.
+const MAX_FEEDBACK_DELAY: Duration = Duration::from_millis(100);
+
 pub(crate) struct PersistentIngestState {
     decoder: Option<Decoder>,
     decoder_limits: Option<DecoderLimits>,
@@ -1109,6 +1114,12 @@ where
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or(PersistentIngestError::InvalidConfig)?;
+    let mut acknowledgement = Acknowledgement {
+        authority,
+        lease,
+        observer,
+        due_at: None,
+    };
     let mut stats = PersistentIngestStats {
         committed_transactions: 0,
         last_canonical_position: None,
@@ -1120,11 +1131,14 @@ where
         newest_send_postgres_micros: 0,
     };
     while stats.committed_transactions < max_transactions {
+        if acknowledgement.is_due(Instant::now()) {
+            acknowledgement.send(runtime, replication, &mut stats, false)?;
+        }
         let limit = (max_transactions - stats.committed_transactions).min(MAX_GROUP_TRANSACTIONS);
         let mut group = take_group(pending_events, limit);
         if !group.is_empty() {
-            // A keepalive read here needs no reply of its own: the group's
-            // status update below answers it.
+            // A keepalive read here is answered once the group is appended.
+            let mut reply_requested = false;
             let mut read_bytes = 0_usize;
             while group.len() < limit && read_bytes < MAX_GROUP_READ_BYTES {
                 let Some(data) = replication
@@ -1140,7 +1154,7 @@ where
                 if decoder.total_spool_bytes() > 0 {
                     observer.observe(PersistentIngestBoundary::TransactionSpilled);
                 }
-                receive_copy_data(copy_data, pending_events, &mut stats);
+                reply_requested |= receive_copy_data(copy_data, pending_events, &mut stats);
                 group.extend(take_group(pending_events, limit - group.len()));
             }
             let transactions = group.len();
@@ -1176,21 +1190,12 @@ where
                 authority.advance_durable_canonical_lsn(lease, ack_lsn)?;
                 observer.observe(PersistentIngestBoundary::AfterCheckpoint);
             }
-            send_feedback_fenced(
-                runtime,
-                replication,
-                authority,
-                lease,
-                observer,
-                stats.received_lsn,
-                ack_lsn,
-                false,
-            )?;
             stats.flushed_lsn = ack_lsn;
-            stats.feedback_writes = stats
-                .feedback_writes
-                .checked_add(1)
-                .ok_or(PersistentIngestError::InvalidConfig)?;
+            if reply_requested {
+                acknowledgement.send(runtime, replication, &mut stats, false)?;
+            } else {
+                acknowledgement.owe(Instant::now());
+            }
             stats.committed_transactions = stats
                 .committed_transactions
                 .checked_add(transactions)
@@ -1215,14 +1220,12 @@ where
                         copy_data,
                         pending_events,
                         &mut stats,
-                        authority,
-                        lease,
-                        observer,
+                        &mut acknowledgement,
                     )?;
                 }
                 None => stats.caught_up = true,
             }
-            return Ok(stats);
+            break;
         };
         if has_reached(current_at, stats.received_lsn) {
             // The walsender decodes WAL in order and sends a transaction as it
@@ -1244,19 +1247,21 @@ where
                         copy_data,
                         pending_events,
                         &mut stats,
-                        authority,
-                        lease,
-                        observer,
+                        &mut acknowledgement,
                     )?;
                     continue;
                 }
                 None => {
                     stats.caught_up = true;
-                    return Ok(stats);
+                    break;
                 }
             }
         }
-        let wait = remaining.min(silence.due_at().saturating_duration_since(Instant::now()));
+        let silence_due_at = silence.due_at();
+        let wake_at = acknowledgement
+            .due_at
+            .map_or(silence_due_at, |due_at| due_at.min(silence_due_at));
+        let wait = remaining.min(wake_at.saturating_duration_since(Instant::now()));
         let cancellation = CancellationToken::new();
         let data = runtime.block_on(async {
             let read = replication.get_copy_data_async(&cancellation);
@@ -1279,21 +1284,8 @@ where
             match silence.step(Instant::now()) {
                 SilenceStep::Wait => {}
                 SilenceStep::AskForReply => {
-                    send_feedback_fenced(
-                        runtime,
-                        replication,
-                        authority,
-                        lease,
-                        observer,
-                        stats.received_lsn,
-                        stats.flushed_lsn,
-                        true,
-                    )?;
+                    acknowledgement.send(runtime, replication, &mut stats, true)?;
                     silence.asked(Instant::now());
-                    stats.feedback_writes = stats
-                        .feedback_writes
-                        .checked_add(1)
-                        .ok_or(PersistentIngestError::InvalidConfig)?;
                 }
                 SilenceStep::GiveUp => {
                     return Err(PersistentIngestError::ReplicationSilent(silence.bound));
@@ -1310,10 +1302,11 @@ where
             copy_data,
             pending_events,
             &mut stats,
-            authority,
-            lease,
-            observer,
+            &mut acknowledgement,
         )?;
+    }
+    if acknowledgement.due_at.is_some() {
+        acknowledgement.send(runtime, replication, &mut stats, false)?;
     }
     Ok(stats)
 }
@@ -1349,28 +1342,15 @@ fn take_copy_data(
     copy_data: ReplicationCopyData,
     pending_events: &mut VecDeque<DecoderEvent>,
     stats: &mut PersistentIngestStats,
-    authority: &FenceAuthority<PostgresFenceStore>,
-    lease: &ActiveLease,
-    observer: &Arc<dyn PersistentIngestObserver>,
+    acknowledgement: &mut Acknowledgement<'_>,
 ) -> Result<(), PersistentIngestError> {
     if decoder.total_spool_bytes() > 0 {
-        observer.observe(PersistentIngestBoundary::TransactionSpilled);
+        acknowledgement
+            .observer
+            .observe(PersistentIngestBoundary::TransactionSpilled);
     }
     if receive_copy_data(copy_data, pending_events, stats) {
-        send_feedback_fenced(
-            runtime,
-            replication,
-            authority,
-            lease,
-            observer,
-            stats.received_lsn,
-            stats.flushed_lsn,
-            false,
-        )?;
-        stats.feedback_writes = stats
-            .feedback_writes
-            .checked_add(1)
-            .ok_or(PersistentIngestError::InvalidConfig)?;
+        acknowledgement.send(runtime, replication, stats, false)?;
     }
     Ok(())
 }
@@ -1489,44 +1469,69 @@ fn send_delay(commit_micros: i64, send_micros: i64) -> Duration {
     Duration::from_micros(u64::try_from(send_micros.saturating_sub(commit_micros)).unwrap_or(0))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn send_feedback_fenced(
-    runtime: &mut tokio::runtime::Runtime,
-    replication: &mut PgReplicationConnection,
-    authority: &FenceAuthority<PostgresFenceStore>,
-    lease: &ActiveLease,
-    observer: &Arc<dyn PersistentIngestObserver>,
-    received_lsn: u64,
-    flushed_lsn: u64,
-    reply_requested: bool,
-) -> Result<(), PersistentIngestError> {
-    observer.observe(PersistentIngestBoundary::BeforeFinalFence);
-    authority.with_active_feedback_fence(lease, || {
-        observer.observe(PersistentIngestBoundary::AfterFinalFence);
-        observer.observe(PersistentIngestBoundary::BeforeFeedbackEncode);
-        let feedback_observer: Arc<dyn StandbyStatusUpdateObserver> =
-            Arc::new(FeedbackObserverAdapter {
-                observer: Arc::clone(observer),
+/// Confirms to the slot what the session appended, at once or up to
+/// `MAX_FEEDBACK_DELAY` later.
+struct Acknowledgement<'a> {
+    authority: &'a FenceAuthority<PostgresFenceStore>,
+    lease: &'a ActiveLease,
+    observer: &'a Arc<dyn PersistentIngestObserver>,
+    due_at: Option<Instant>,
+}
+
+impl Acknowledgement<'_> {
+    /// Leaves `flushed_lsn` to the status update the oldest unconfirmed group
+    /// is due.
+    fn owe(&mut self, now: Instant) {
+        self.due_at.get_or_insert(now + MAX_FEEDBACK_DELAY);
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        self.due_at.is_some_and(|due_at| now >= due_at)
+    }
+
+    /// Sends a status update under the feedback fence. `stats.flushed_lsn` must
+    /// be durable in the canonical log: PostgreSQL may drop the WAL up to it.
+    fn send(
+        &mut self,
+        runtime: &mut tokio::runtime::Runtime,
+        replication: &mut PgReplicationConnection,
+        stats: &mut PersistentIngestStats,
+        reply_requested: bool,
+    ) -> Result<(), PersistentIngestError> {
+        let observer = self.observer;
+        observer.observe(PersistentIngestBoundary::BeforeFinalFence);
+        self.authority.with_active_feedback_fence(self.lease, || {
+            observer.observe(PersistentIngestBoundary::AfterFinalFence);
+            observer.observe(PersistentIngestBoundary::BeforeFeedbackEncode);
+            let feedback_observer: Arc<dyn StandbyStatusUpdateObserver> =
+                Arc::new(FeedbackObserverAdapter {
+                    observer: Arc::clone(observer),
+                });
+            let sent = runtime.block_on(async {
+                tokio::time::timeout(
+                    FEEDBACK_FLUSH_TIMEOUT,
+                    replication.send_standby_status_update_observed(
+                        stats.received_lsn,
+                        stats.flushed_lsn,
+                        stats.flushed_lsn,
+                        reply_requested,
+                        feedback_observer,
+                    ),
+                )
+                .await
             });
-        let sent = runtime.block_on(async {
-            tokio::time::timeout(
-                FEEDBACK_FLUSH_TIMEOUT,
-                replication.send_standby_status_update_observed(
-                    received_lsn,
-                    flushed_lsn,
-                    flushed_lsn,
-                    reply_requested,
-                    feedback_observer,
-                ),
-            )
-            .await
-        });
-        match sent {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) | Err(_) => Err(PersistentIngestError::ReplicationUnavailable),
-        }
-    })??;
-    Ok(())
+            match sent {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(_)) | Err(_) => Err(PersistentIngestError::ReplicationUnavailable),
+            }
+        })??;
+        self.due_at = None;
+        stats.feedback_writes = stats
+            .feedback_writes
+            .checked_add(1)
+            .ok_or(PersistentIngestError::InvalidConfig)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -113,6 +113,20 @@ pub trait BlobStore: Send + Sync {
 
     async fn get(&self, object: &ObjectId) -> Result<Option<ByteStream>>;
 
+    /// `get` for an object stored with exactly `expected`, or `None`. An
+    /// adapter whose `get` answers with the object's metadata overrides this
+    /// to save the `head`.
+    async fn get_matching(
+        &self,
+        object: &ObjectId,
+        expected: &ObjectMetadata,
+    ) -> Result<Option<ByteStream>> {
+        if self.head(object).await?.as_ref() != Some(expected) {
+            return Ok(None);
+        }
+        self.get(object).await
+    }
+
     async fn delete(&self, object: &ObjectId) -> Result<()>;
 }
 

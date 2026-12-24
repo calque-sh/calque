@@ -262,13 +262,9 @@ async fn serve_artifact(
     let grant = service
         .capabilities
         .open(capability, &object, now_unix_micros()?)?;
-    let observed = service.store.head(&object).await?;
-    if observed.as_ref() != Some(&grant.metadata) {
-        return Err(ArtifactError::ObjectMissing);
-    }
     let stream = service
         .store
-        .get(&object)
+        .get_matching(&object, &grant.metadata)
         .await?
         .ok_or(ArtifactError::ObjectMissing)?;
     let mut response = Response::new(Body::from_stream(ReaderStream::with_capacity(
@@ -462,6 +458,127 @@ mod tests {
         // At `ReaderStream`'s default 4 KiB this object takes 132 frames.
         assert!(frames.len() <= 3, "{} frames", frames.len());
         assert_eq!(frames.concat(), object_bytes);
+    }
+
+    /// An S3 endpoint that answers every object request with `answer` and
+    /// records the methods it was asked with.
+    async fn s3_store(
+        directory: &std::path::Path,
+        answer: impl Fn() -> Response + Clone + Send + Sync + 'static,
+    ) -> (
+        blob_store::S3BlobStore,
+        Arc<std::sync::Mutex<Vec<axum::http::Method>>>,
+    ) {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::clone(&asked);
+        let endpoint = Router::new().fallback(move |method: axum::http::Method| {
+            record.lock().unwrap().push(method);
+            let answer = answer.clone();
+            async move { answer() }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, endpoint).await });
+        let store = blob_store::S3BlobStore::connect(
+            blob_store::S3Endpoint {
+                region: "us-east-1".to_owned(),
+                endpoint_url: Some(format!("http://{address}")),
+                force_path_style: true,
+                access_key_id: "test".to_owned(),
+                secret_access_key: "test".to_owned(),
+                session_token: None,
+            },
+            blob_store::S3BlobStoreConfig::new("bucket", "objects", directory, 1024).unwrap(),
+        )
+        .unwrap();
+        (store, asked)
+    }
+
+    type Answer = Box<dyn Fn() -> Response + Send + Sync>;
+
+    #[tokio::test]
+    async fn an_s3_object_is_checked_and_served_by_one_get() {
+        use axum::http::Method;
+        use tower::ServiceExt;
+
+        const BYTES: &[u8] = b"artifact bytes";
+        let granted_metadata = ObjectMetadata::for_bytes(BYTES);
+        let stored = |bytes: &'static [u8]| {
+            let metadata = ObjectMetadata::for_bytes(bytes);
+            Response::builder()
+                .header("x-amz-meta-calque-bytes", metadata.bytes)
+                .header("x-amz-meta-calque-sha256", metadata.sha256)
+                .body(Body::from(bytes))
+                .unwrap()
+        };
+        let refused = |status, body: &'static str| {
+            Response::builder()
+                .status(status)
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let missing = "<Error><Code>NoSuchKey</Code></Error>";
+        let denied = "<Error><Code>AccessDenied</Code></Error>";
+        let cases: [(&str, Answer, StatusCode); 6] = [
+            ("stored", Box::new(move || stored(BYTES)), StatusCode::OK),
+            (
+                "changed",
+                Box::new(move || stored(b"other bytes!!!")),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "without its metadata",
+                Box::new(|| Response::new(Body::from(BYTES))),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                "missing",
+                Box::new(move || refused(404, missing)),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "missing, unexplained",
+                Box::new(move || refused(404, "")),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "denied",
+                Box::new(move || refused(403, denied)),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ];
+        for (case, answer, status) in cases {
+            let directory = tempfile::tempdir().unwrap();
+            let answer: Arc<dyn Fn() -> Response + Send + Sync> = Arc::from(answer);
+            let (store, asked) = s3_store(directory.path(), move || answer()).await;
+            let capabilities = capabilities();
+            let object = ObjectId::new(format!("sha256:{}", granted_metadata.sha256)).unwrap();
+            let granted = grant(
+                &object,
+                &granted_metadata,
+                now_unix_micros().unwrap() + 60_000_000,
+            );
+            let capability = capability(&capabilities, &granted, GENERATION);
+            let response = ArtifactService::new(Arc::new(store), capabilities)
+                .router()
+                .oneshot(
+                    axum::http::Request::get(format!(
+                        "/v1/artifact-objects/{}?cap={capability}",
+                        object.as_str(),
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{case}");
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            let expected: &[u8] = if status == StatusCode::OK { BYTES } else { b"" };
+            assert_eq!(body, expected, "{case}");
+            assert_eq!(*asked.lock().unwrap(), [Method::GET], "{case}");
+        }
     }
 
     /// The page's own worker decodes this object, so it goes without a

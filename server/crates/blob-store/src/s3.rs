@@ -581,9 +581,23 @@ impl BlobStore for S3BlobStore {
     }
 
     async fn get(&self, object: &ObjectId) -> Result<Option<ByteStream>> {
-        self.get_unlocated(object)
+        let found = self
+            .get_unlocated(object, get_not_found)
             .await
-            .map_err(|error| self.located(error))
+            .map_err(|error| self.located(error))?;
+        Ok(found.map(|(_, stream)| stream))
+    }
+
+    async fn get_matching(
+        &self,
+        object: &ObjectId,
+        expected: &ObjectMetadata,
+    ) -> Result<Option<ByteStream>> {
+        let found = self
+            .get_unlocated(object, get_answered_404)
+            .await
+            .map_err(|error| self.located(error))?;
+        Ok(found.and_then(|(metadata, stream)| (metadata == *expected).then_some(stream)))
     }
 
     async fn delete(&self, object: &ObjectId) -> Result<()> {
@@ -617,7 +631,11 @@ impl S3BlobStore {
         }
     }
 
-    async fn get_unlocated(&self, object: &ObjectId) -> Result<Option<ByteStream>> {
+    async fn get_unlocated(
+        &self,
+        object: &ObjectId,
+        absent: fn(&SdkError<GetObjectError>) -> bool,
+    ) -> Result<Option<(ObjectMetadata, ByteStream)>> {
         let key = self.object_key(object);
         match self
             .client
@@ -628,16 +646,16 @@ impl S3BlobStore {
             .await
         {
             Ok(output) => {
-                let expected = parse_provider_metadata(
+                let metadata = parse_provider_metadata(
                     object,
                     output.content_length(),
                     output.metadata(),
                     self.config.max_object_bytes,
                 )?;
-                let reader = VerifiedReader::new(output.body.into_async_read(), expected);
-                Ok(Some(Box::pin(reader)))
+                let reader = VerifiedReader::new(output.body.into_async_read(), metadata.clone());
+                Ok(Some((metadata, Box::pin(reader))))
             }
-            Err(error) if get_not_found(&error) => Ok(None),
+            Err(error) if absent(&error) => Ok(None),
             Err(error) => Err(provider_error("get-object", &error)),
         }
     }
@@ -1156,6 +1174,13 @@ fn get_not_found(error: &SdkError<GetObjectError>) -> bool {
         .as_service_error()
         .and_then(ProvideErrorMetadata::code)
         .is_some_and(|code| matches!(code, "NoSuchKey" | "NotFound"))
+}
+
+/// What a `HEAD` reads as absent: any 404, whatever code its body names.
+fn get_answered_404(error: &SdkError<GetObjectError>) -> bool {
+    error
+        .raw_response()
+        .is_some_and(|response| response.status().as_u16() == 404)
 }
 
 #[cfg(test)]

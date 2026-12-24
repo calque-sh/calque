@@ -143,6 +143,19 @@ fn slot_confirmed_lsn(client: &mut Client, slot: &str) -> u64 {
     parse_lsn(&value).unwrap()
 }
 
+/// The slot's confirmed position once it reaches `lsn`, or where it stands
+/// after 2 s: the walsender reads a status update after the client sent it.
+fn slot_confirmed_lsn_reaches(client: &mut Client, slot: &str, lsn: u64) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let confirmed = slot_confirmed_lsn(client, slot);
+        if confirmed >= lsn || Instant::now() >= deadline {
+            return confirmed;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Holds the shared logical-message stream of the test database for one test.
 ///
 /// `pgoutput` delivers transactional logical messages to every slot on the
@@ -1285,6 +1298,241 @@ fn a_crash_between_a_group_commit_and_its_acknowledgement_replays_the_group_once
     fixture.remove(session);
 }
 
+/// Runs `on_append` when each group's append has committed, with how many
+/// have, and records when each boundary was reached.
+struct AppendHook {
+    on_append: Mutex<Box<dyn FnMut(usize) + Send>>,
+    seen: Mutex<Vec<(PersistentIngestBoundary, Instant)>>,
+}
+
+impl std::fmt::Debug for AppendHook {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("AppendHook")
+    }
+}
+
+impl AppendHook {
+    fn new(on_append: impl FnMut(usize) + Send + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            on_append: Mutex::new(Box::new(on_append)),
+            seen: Mutex::default(),
+        })
+    }
+
+    fn appends(&self) -> usize {
+        let seen = self.seen.lock().unwrap();
+        seen.iter()
+            .filter(|(at, _)| *at == PersistentIngestBoundary::AfterCanonicalAppend)
+            .count()
+    }
+
+    /// How long each status update came after the oldest append it was the
+    /// first to confirm.
+    fn waits(&self) -> Vec<Duration> {
+        let mut oldest = None;
+        let mut waits = Vec::new();
+        for (boundary, at) in self.seen.lock().unwrap().iter() {
+            match boundary {
+                PersistentIngestBoundary::AfterCanonicalAppend => {
+                    oldest.get_or_insert(*at);
+                }
+                PersistentIngestBoundary::FeedbackTransportFlushed => {
+                    waits.extend(oldest.take().map(|oldest| at.duration_since(oldest)));
+                }
+                _ => {}
+            }
+        }
+        waits
+    }
+}
+
+impl PersistentIngestObserver for AppendHook {
+    fn observe(&self, boundary: PersistentIngestBoundary) {
+        self.seen.lock().unwrap().push((boundary, Instant::now()));
+        if boundary == PersistentIngestBoundary::AfterCanonicalAppend {
+            let appends = self.appends();
+            (self.on_append.lock().unwrap())(appends);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires CALQUE_SOURCE_DATABASE_URL or TEST_DATABASE_URL"]
+fn groups_of_a_busy_source_share_a_status_update_each_100_ms() {
+    const TRANSACTIONS: usize = 100;
+    let _logical_stream = LogicalStreamLock::acquire(&database_url().unwrap());
+    let mut fixture = GroupFixture::start("shared_feedback");
+    fixture.commit_each(&[1]);
+    let mut session = fixture.establish();
+    // Each append commits the next transaction, so each is a group of its own.
+    let mut writer = Client::connect(&fixture.source_url, NoTls).unwrap();
+    let table = fixture.table.clone();
+    let hook = AppendHook::new(move |appends| {
+        if appends < TRANSACTIONS {
+            thread::sleep(Duration::from_millis(10));
+            let id = appends + 1;
+            writer
+                .batch_execute(&format!("INSERT INTO public.{table} VALUES ({id}, 'next')"))
+                .unwrap();
+        }
+    });
+
+    let started = Instant::now();
+    let (mut cycles, mut committed, mut feedback_writes) = (0, 0, 0);
+    while committed < TRANSACTIONS {
+        let stats = session
+            .ingest_bounded(
+                &fixture.registry,
+                &fixture.policy,
+                fixture
+                    .config(TRANSACTIONS - committed)
+                    .with_observer(hook.clone()),
+            )
+            .unwrap();
+        cycles += 1;
+        committed += stats.committed_transactions;
+        feedback_writes += stats.feedback_writes;
+        assert_eq!(
+            slot_confirmed_lsn_reaches(&mut fixture.source, &fixture.slot, stats.flushed_lsn),
+            stats.flushed_lsn,
+            "a cycle that ended has confirmed what it appended"
+        );
+    }
+    let allowed = cycles + started.elapsed().as_millis() / 100;
+    assert_eq!(hook.appends(), TRANSACTIONS);
+    assert!(
+        u128::try_from(feedback_writes).unwrap() <= allowed,
+        "{feedback_writes} status updates for {TRANSACTIONS} groups; one each 100 ms and one at \
+         the end of a cycle allow {allowed}"
+    );
+    let waits = hook.waits();
+    assert!(
+        waits.iter().all(|wait| *wait < Duration::from_millis(700)),
+        "a source that never pauses must not put its status update off: {waits:?}"
+    );
+    fixture.remove(session);
+}
+
+#[test]
+#[ignore = "requires CALQUE_SOURCE_DATABASE_URL or TEST_DATABASE_URL"]
+fn a_group_nothing_follows_is_confirmed_before_its_cycle_ends() {
+    let _logical_stream = LogicalStreamLock::acquire(&database_url().unwrap());
+    let mut fixture = GroupFixture::start("idle_feedback");
+    let relay = postgres_connect::relay::SilenceableRelay::start(&fixture.source_url);
+    fixture.replication_url = replication_url(relay.url());
+    fixture.commit_each(&[1]);
+    let mut session = fixture.establish();
+    // Not even a keepalive wakes the session after the append.
+    let hook = AppendHook::new(move |_| relay.silence_replies());
+
+    // The bound of two transactions is never met, so the cycle lasts its 3 s.
+    let stats = session
+        .ingest_bounded(
+            &fixture.registry,
+            &fixture.policy,
+            PersistentIngestConfig::new(state_dir())
+                .with_bounds(2, Duration::from_secs(3))
+                .unwrap()
+                .with_observer(hook.clone()),
+        )
+        .unwrap();
+    assert_eq!(stats.committed_transactions, 1);
+    assert_eq!(stats.feedback_writes, 1);
+    let waits = hook.waits();
+    assert!(
+        waits.iter().all(|wait| *wait < Duration::from_secs(2)),
+        "{waits:?}"
+    );
+    assert_eq!(
+        slot_confirmed_lsn_reaches(&mut fixture.source, &fixture.slot, stats.flushed_lsn),
+        stats.flushed_lsn
+    );
+    fixture.remove(session);
+}
+
+#[test]
+#[ignore = "requires CALQUE_SOURCE_DATABASE_URL or TEST_DATABASE_URL"]
+fn a_status_update_confirms_what_was_appended_and_not_what_was_received() {
+    let _logical_stream = LogicalStreamLock::acquire(&database_url().unwrap());
+    let mut fixture = GroupFixture::start("received_past_appended");
+    fixture.commit_each(&[1]);
+    // The stream passes this WAL, which carries nothing to append, before the
+    // cycle ends.
+    let outside = format!("{}_outside", fixture.table);
+    fixture
+        .source
+        .batch_execute(&format!(
+            "CREATE TABLE public.{outside} AS SELECT generate_series(1, 1000) AS id;"
+        ))
+        .unwrap();
+    let mut session = fixture.establish_now();
+    let stats = session
+        .ingest_bounded(
+            &fixture.registry,
+            &fixture.policy,
+            fixture.config(10).ending_once_current(),
+        )
+        .unwrap();
+    assert_eq!(stats.committed_transactions, 1);
+    assert!(stats.received_lsn > stats.flushed_lsn);
+    assert_eq!(
+        slot_confirmed_lsn_reaches(&mut fixture.source, &fixture.slot, stats.flushed_lsn),
+        stats.flushed_lsn
+    );
+    fixture
+        .source
+        .batch_execute(&format!("DROP TABLE public.{outside};"))
+        .unwrap();
+    fixture.remove(session);
+}
+
+#[test]
+#[ignore = "requires CALQUE_SOURCE_DATABASE_URL or TEST_DATABASE_URL"]
+fn a_crash_while_a_status_update_is_owed_replays_its_groups_once() {
+    let _logical_stream = LogicalStreamLock::acquire(&database_url().unwrap());
+    let mut fixture = GroupFixture::start("owed_feedback_crash");
+    fixture.commit_each(&[1]);
+    let mut session = fixture.establish();
+    let mut writer = Client::connect(&fixture.source_url, NoTls).unwrap();
+    let table = fixture.table.clone();
+    let crash = AppendHook::new(move |appends| {
+        assert!(appends < 3, "crash while a status update is owed");
+        let id = appends + 1;
+        writer
+            .batch_execute(&format!("INSERT INTO public.{table} VALUES ({id}, 'next')"))
+            .unwrap();
+    });
+    let crashed = catch_unwind(AssertUnwindSafe(|| {
+        session.ingest_bounded(
+            &fixture.registry,
+            &fixture.policy,
+            fixture.config(10).with_observer(crash.clone()),
+        )
+    }));
+    assert!(crashed.is_err(), "the observer must crash the ingest");
+    drop(session);
+    let (appended, durable) = fixture.canonical_state();
+    assert_eq!(appended.len(), 3);
+    assert!(slot_confirmed_lsn(&mut fixture.source, &fixture.slot) < durable);
+
+    let mut session = fixture.take_over();
+    let xids = [appended, fixture.commit_each(&[4])].concat();
+    let mut flushed_lsn = durable;
+    while fixture.canonical_state().0.len() < xids.len() {
+        flushed_lsn = ingest_until_decided(
+            &mut session,
+            &fixture.registry,
+            &fixture.policy,
+            &fixture.config(4).ending_once_current(),
+            None,
+        )
+        .unwrap()
+        .flushed_lsn;
+    }
+    assert_eq!(fixture.canonical_state(), (xids, flushed_lsn));
+    fixture.remove(session);
+}
+
 /// Panics at one boundary of the persistent ingest: a crash there.
 #[derive(Debug)]
 struct CrashAt(PersistentIngestBoundary);
@@ -1368,7 +1616,7 @@ fn a_tenant_move_in_flight_reaches_the_log_once_after_a_crash_at_any_boundary() 
                 &mut session,
                 &fixture.registry,
                 &fixture.policy,
-                &fixture.config(2),
+                &fixture.config(2).ending_once_current(),
                 None,
             )
             .unwrap();

@@ -1,13 +1,14 @@
-//! A TCP relay to a live PostgreSQL that a test can silence, for tests of
-//! [`Endpoint::bound_replies`](crate::Endpoint::bound_replies) and of the
-//! replication stream's silence bound. Built only with the `test-relay`
+//! A TCP relay to a live PostgreSQL that a test can silence and that counts
+//! round trips, for tests of
+//! [`Endpoint::bound_replies`](crate::Endpoint::bound_replies), of the
+//! replication stream's silence bound and of what a path waits for. Built only with the `test-relay`
 //! feature.
 
 use std::{
     io::{Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -27,6 +28,7 @@ struct Shared {
     silent: AtomicBool,
     replies_silent: AtomicBool,
     sent_unanswered: Mutex<Vec<u8>>,
+    round_trips: AtomicUsize,
 }
 
 impl SilenceableRelay {
@@ -60,9 +62,15 @@ impl SilenceableRelay {
                     continue;
                 };
                 let requests = Arc::clone(&accepting);
-                thread::spawn(move || forward(client_reader, server, &requests, false));
+                let answered = Arc::new(AtomicBool::new(true));
+                let answering = Arc::clone(&answered);
+                thread::spawn(move || {
+                    forward(client_reader, server, &requests, false, &answered);
+                });
                 let replies = Arc::clone(&accepting);
-                thread::spawn(move || forward(server_reader, client, &replies, true));
+                thread::spawn(move || {
+                    forward(server_reader, client, &replies, true, &answering);
+                });
             }
         });
         let (credentials, rest) = url.split_once('@').expect("a URL with credentials");
@@ -81,6 +89,12 @@ impl SilenceableRelay {
         self.shared.silent.store(true, Ordering::SeqCst);
     }
 
+    /// How many times a client sent something after hearing from the server:
+    /// the round trips it has waited for or is waiting for.
+    pub fn round_trips(&self) -> usize {
+        self.shared.round_trips.load(Ordering::SeqCst)
+    }
+
     /// Stops forwarding what the server sends, and starts keeping a copy of
     /// what the client sends.
     pub fn silence_replies(&self) {
@@ -97,7 +111,13 @@ impl SilenceableRelay {
     }
 }
 
-fn forward(mut from: TcpStream, mut to: TcpStream, shared: &Shared, replies: bool) {
+fn forward(
+    mut from: TcpStream,
+    mut to: TcpStream,
+    shared: &Shared,
+    replies: bool,
+    answered: &AtomicBool,
+) {
     let mut buffer = [0; 16 * 1024];
     loop {
         let read = match from.read(&mut buffer) {
@@ -118,6 +138,11 @@ fn forward(mut from: TcpStream, mut to: TcpStream, shared: &Shared, replies: boo
                 .lock()
                 .expect("relay copy mutex poisoned")
                 .extend_from_slice(&buffer[..read]);
+        }
+        if replies {
+            answered.store(true, Ordering::SeqCst);
+        } else if answered.swap(false, Ordering::SeqCst) {
+            shared.round_trips.fetch_add(1, Ordering::SeqCst);
         }
         if to.write_all(&buffer[..read]).is_err() {
             break;

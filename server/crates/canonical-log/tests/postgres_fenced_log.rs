@@ -1766,6 +1766,269 @@ fn postgres_plan_lease_racing_retention_is_atomic_and_fails_closed() {
     remove_retained_source(&mut control, &source_id);
 }
 
+struct LeaseFixture {
+    url: String,
+    source_id: SourceId,
+    epoch: SourceEpoch,
+    control: Client,
+    datastore: PostgresDatastoreIdentity,
+}
+
+impl LeaseFixture {
+    /// A source whose log holds three records, all retained.
+    fn start() -> Self {
+        let url =
+            std::env::var("CALQUE_CONTROL_DATABASE_URL").expect("live control-store database URL");
+        let source_id = unique_source_id();
+        let epoch = SourceEpoch::new("epoch-1").unwrap();
+        let mut control = Client::connect(&url, NoTls).unwrap();
+        let datastore = PostgresDatastoreIdentity::inspect(&mut control).unwrap();
+        install_active_writer_fence(&mut control, &source_id, &epoch);
+        let fixture = Self {
+            url,
+            source_id,
+            epoch,
+            control,
+            datastore,
+        };
+        let mut log = fixture.log(&fixture.url);
+        for sequence in 1..=3 {
+            log.append_barrier(barrier(&fixture.epoch, sequence))
+                .unwrap();
+        }
+        log.retain_from(1).unwrap();
+        fixture
+    }
+
+    fn log(&self, url: &str) -> PostgresFencedCanonicalLog {
+        PostgresFencedCanonicalLog::connect(
+            url,
+            FencedWriterIdentity::new(
+                self.source_id.clone(),
+                self.epoch.clone(),
+                1,
+                self.datastore.clone(),
+            )
+            .unwrap(),
+            state_dir(),
+        )
+        .unwrap()
+    }
+
+    fn now_ms(&mut self) -> i64 {
+        self.control
+            .query_one(
+                "SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint",
+                &[],
+            )
+            .unwrap()
+            .get(0)
+    }
+
+    fn leases(&mut self) -> Vec<(String, i64)> {
+        self.control
+            .query(
+                "SELECT plan_id, minimum_sequence
+                   FROM calque_control.canonical_log_plan_retention_lease
+                  WHERE source_id = $1 ORDER BY plan_id",
+                &[&self.source_id.as_str()],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect()
+    }
+
+    /// The outcome of a lease on `plan-1` from sequence 2 that waited while
+    /// `held` ran in a transaction holding the retention row, then committed.
+    fn lease_behind(
+        &mut self,
+        expires_ms: i64,
+        held: impl FnOnce(&mut postgres::Transaction<'_>, &str),
+    ) -> Result<(), LogError> {
+        let mut log = self.log(&self.url);
+        let now_ms = self.now_ms();
+        let mut holder = Client::connect(&self.url, NoTls).unwrap();
+        let mut trim = holder.transaction().unwrap();
+        trim.execute(
+            "SELECT 1 FROM calque_control.canonical_log_retention WHERE source_id = $1 FOR UPDATE",
+            &[&self.source_id.as_str()],
+        )
+        .unwrap();
+        held(&mut trim, self.source_id.as_str());
+        let pid: i32 = trim
+            .query_one("SELECT pg_backend_pid()", &[])
+            .unwrap()
+            .get(0);
+        thread::scope(|scope| {
+            let lease = scope.spawn(move || {
+                log.acquire_plan_retention_lease(
+                    PlanId::new("plan-1").unwrap(),
+                    2,
+                    expires_ms,
+                    now_ms,
+                )
+            });
+            while !self
+                .control
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                                     WHERE $1 = ANY (pg_blocking_pids(pid)))",
+                    &[&pid],
+                )
+                .unwrap()
+                .get::<_, bool>(0)
+            {
+                assert!(!lease.is_finished(), "the lease did not wait for the floor");
+                thread::sleep(Duration::from_millis(5));
+            }
+            trim.commit().unwrap();
+            lease.join().unwrap()
+        })
+    }
+}
+
+/// Every first visit waits for its plan's lease while it holds the planner.
+#[test]
+#[ignore = "requires CALQUE_CONTROL_DATABASE_URL"]
+fn a_plan_lease_is_one_round_trip_once_its_statement_is_prepared() {
+    let mut fixture = LeaseFixture::start();
+    let relay = SilenceableRelay::start(&fixture.url);
+    let mut log = fixture.log(relay.url());
+    let now_ms = fixture.now_ms();
+    let mut round_trips = Vec::new();
+    for plan in ["plan-1", "plan-2", "plan-3"] {
+        let before = relay.round_trips();
+        log.acquire_plan_retention_lease(PlanId::new(plan).unwrap(), 2, now_ms + 60_000, now_ms)
+            .unwrap();
+        round_trips.push(relay.round_trips() - before);
+    }
+    assert_eq!(round_trips, [2, 1, 1]);
+    assert_eq!(
+        fixture.leases(),
+        ["plan-1", "plan-2", "plan-3"].map(|plan| (plan.to_owned(), 2))
+    );
+    drop(log);
+    remove_retained_source(&mut fixture.control, &fixture.source_id);
+}
+
+#[test]
+#[ignore = "requires CALQUE_CONTROL_DATABASE_URL"]
+fn a_plan_lease_that_waited_for_a_trim_is_held_to_the_floor_it_left() {
+    let mut fixture = LeaseFixture::start();
+    let expires_ms = fixture.now_ms() + 60_000;
+    let raise = |floor: i64| {
+        move |trim: &mut postgres::Transaction<'_>, source_id: &str| {
+            trim.execute(
+                "UPDATE calque_control.canonical_log_retention
+                    SET minimum_retained_sequence = $2 WHERE source_id = $1",
+                &[&source_id, &floor],
+            )
+            .unwrap();
+        }
+    };
+    fixture.lease_behind(expires_ms, raise(2)).unwrap();
+    assert_eq!(fixture.leases(), [("plan-1".to_owned(), 2)]);
+    fixture
+        .control
+        .execute(
+            "DELETE FROM calque_control.canonical_log_plan_retention_lease WHERE source_id = $1",
+            &[&fixture.source_id.as_str()],
+        )
+        .unwrap();
+
+    assert!(matches!(
+        fixture.lease_behind(expires_ms, raise(3)),
+        Err(LogError::InvalidRetentionLease)
+    ));
+    assert!(fixture.leases().is_empty());
+    remove_retained_source(&mut fixture.control, &fixture.source_id);
+}
+
+#[test]
+#[ignore = "requires CALQUE_CONTROL_DATABASE_URL"]
+fn a_plan_leased_twice_keeps_its_first_lease_unless_that_expired() {
+    let mut fixture = LeaseFixture::start();
+    let expires_ms = fixture.now_ms() + 60_000;
+    let earlier = |minimum: i64, expires_ms: i64| {
+        move |held: &mut postgres::Transaction<'_>, source_id: &str| {
+            held.execute(
+                "INSERT INTO calque_control.canonical_log_plan_retention_lease
+                    (source_id, source_epoch, plan_id, minimum_sequence, expires_at)
+                 SELECT $1, 'epoch-1', plan_id, $2::bigint,
+                        TIMESTAMPTZ 'epoch' + ($3::bigint * interval '1 millisecond')
+                   FROM unnest(ARRAY['plan-1', 'plan-2']) AS plan_id
+                 ON CONFLICT (source_id, source_epoch, plan_id) DO UPDATE
+                    SET minimum_sequence = EXCLUDED.minimum_sequence,
+                        expires_at = EXCLUDED.expires_at",
+                &[&source_id, &minimum, &expires_ms],
+            )
+            .unwrap();
+        }
+    };
+    fixture
+        .lease_behind(expires_ms, earlier(2, expires_ms))
+        .unwrap();
+    for (minimum, expires) in [(1, expires_ms), (2, expires_ms + 1)] {
+        assert!(matches!(
+            fixture.lease_behind(expires_ms, earlier(minimum, expires)),
+            Err(LogError::RetentionLeaseConflict)
+        ));
+        assert_eq!(
+            fixture.leases(),
+            ["plan-1", "plan-2"].map(|plan| (plan.to_owned(), minimum))
+        );
+    }
+
+    fixture.lease_behind(expires_ms, earlier(1, 1)).unwrap();
+    let mut log = fixture.log(&fixture.url);
+    let now_ms = fixture.now_ms();
+    log.acquire_plan_retention_lease(PlanId::new("plan-3").unwrap(), 3, expires_ms, now_ms)
+        .unwrap();
+    assert_eq!(
+        fixture.leases(),
+        [("plan-1".to_owned(), 2), ("plan-3".to_owned(), 3)],
+        "an expired lease is removed by the next"
+    );
+    drop(log);
+    remove_retained_source(&mut fixture.control, &fixture.source_id);
+}
+
+#[test]
+#[ignore = "requires CALQUE_CONTROL_DATABASE_URL"]
+fn a_plan_lease_that_returned_is_flushed() {
+    let mut fixture = LeaseFixture::start();
+    let mut log = fixture.log(&fixture.url);
+    let expires_ms = fixture.now_ms() + 60_000;
+    for plan in 0..20 {
+        let now_ms = fixture.now_ms();
+        // The lease's own records start at or after this position.
+        let before: String = fixture
+            .control
+            .query_one("SELECT pg_current_wal_insert_lsn()::text", &[])
+            .unwrap()
+            .get(0);
+        log.acquire_plan_retention_lease(
+            PlanId::new(format!("plan-{plan}")).unwrap(),
+            2,
+            expires_ms,
+            now_ms,
+        )
+        .unwrap();
+        let flushed: bool = fixture
+            .control
+            .query_one(
+                "SELECT pg_current_wal_flush_lsn() > $1::text::pg_lsn",
+                &[&before],
+            )
+            .unwrap()
+            .get(0);
+        assert!(flushed, "lease {plan} returned before its WAL was flushed");
+    }
+    drop(log);
+    remove_retained_source(&mut fixture.control, &fixture.source_id);
+}
+
 /// An append holds the head row until its commit returns, which takes over a
 /// second when PostgreSQL's WAL flush stalls. A plan's lease reads the head
 /// without waiting on it, so the bootstrap is not refused for the stall.

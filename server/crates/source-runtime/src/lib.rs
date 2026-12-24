@@ -11,14 +11,14 @@ use std::{
     fmt,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
     },
     time::{Duration, Instant},
 };
 
 use canonical_log::{PostgresDatastoreIdentity, CONTROL_SCHEMA_BOOTSTRAP_LOCK_KEY};
 use pg_walstream::PgReplicationShutdownHandle;
-use postgres::{error::SqlState, Client, Transaction};
+use postgres::{error::SqlState, Client, Statement, ToStatement, Transaction};
 use sync_types::{SourceEpoch, SourceId};
 use thiserror::Error;
 
@@ -1098,6 +1098,7 @@ impl FenceAuthority<PostgresFenceStore> {
 /// a non-cycling durable sequence for globally unique monotonic tokens.
 pub struct PostgresFenceStore {
     client: Mutex<Client>,
+    feedback_lock_statement: OnceLock<Statement>,
     datastore: PostgresDatastoreIdentity,
     control_connection: Arc<str>,
 }
@@ -1114,6 +1115,7 @@ impl PostgresFenceStore {
             .map_err(|_| store_error_unavailable())?;
         Ok(Self {
             client: Mutex::new(client),
+            feedback_lock_statement: OnceLock::new(),
             datastore,
             control_connection: Arc::from(connection_string),
         })
@@ -1164,8 +1166,7 @@ impl FenceStore for PostgresFenceStore {
         transaction
             .batch_execute("SET LOCAL synchronous_commit = on")
             .map_err(store_error)?;
-        let row =
-            load_source_for_update(&mut transaction, &request.source_id, LeaseCommit::Flushed)?;
+        let row = load_source_for_update(&mut transaction, &request.source_id)?;
         let stored_epoch: String = row.get("source_epoch");
         if stored_epoch != request.source_epoch.as_str() {
             return Err(FenceError::EpochMismatch {
@@ -1855,8 +1856,7 @@ impl PostgresFenceStore {
         transaction
             .batch_execute("SET LOCAL synchronous_commit = on")
             .map_err(store_error)?;
-        let row =
-            load_source_for_update(&mut transaction, &previous.source_id, LeaseCommit::Flushed)?;
+        let row = load_source_for_update(&mut transaction, &previous.source_id)?;
         let stored_epoch: String = row.get("source_epoch");
         if stored_epoch != previous.source_epoch.as_str() {
             return Err(FenceError::EpochMismatch {
@@ -1904,16 +1904,41 @@ impl PostgresFenceStore {
         lease: &LeaseIdentity,
         operation: impl FnOnce() -> T,
     ) -> Result<T, FenceError> {
-        // The lock is the fence; a takeover's synchronous commit flushes the WAL past this one's.
-        self.with_locked_lease(lease, LeaseCommit::Unflushed, |_transaction, current| {
-            if current.phase != LeasePhase::Active || current.source_backend_pid.is_none() {
-                return Err(FenceError::WrongLeasePhase {
-                    expected: LeasePhase::Active,
-                    actual: current.phase,
-                });
-            }
-            Ok(operation())
-        })
+        let mut client = self.client()?;
+        let mut transaction = client.transaction().map_err(store_error)?;
+        let statement = self.feedback_lock_statement(&mut transaction)?;
+        let row = lock_source_with(&mut transaction, &statement, &lease.source_id)?;
+        let current = owned_snapshot_from_row(row, lease)?;
+        if current.phase != LeasePhase::Active || current.source_backend_pid.is_none() {
+            return Err(FenceError::WrongLeasePhase {
+                expected: LeasePhase::Active,
+                actual: current.phase,
+            });
+        }
+        let result = operation();
+        transaction.commit().map_err(store_error)?;
+        Ok(result)
+    }
+
+    /// The lock of a feedback fence, whose commit waits for no flush: the lock
+    /// is the fence, and a takeover's synchronous commit flushes the WAL past
+    /// this one's.
+    fn feedback_lock_statement(
+        &self,
+        transaction: &mut Transaction<'_>,
+    ) -> Result<Statement, FenceError> {
+        if let Some(statement) = self.feedback_lock_statement.get() {
+            return Ok(statement.clone());
+        }
+        let statement = transaction
+            .prepare(&lock_source_sql(
+                ", set_config('synchronous_commit', 'off', true)",
+            ))
+            .map_err(store_error)?;
+        Ok(self
+            .feedback_lock_statement
+            .get_or_init(|| statement)
+            .clone())
     }
 
     fn with_owned_lease<T>(
@@ -1921,18 +1946,9 @@ impl PostgresFenceStore {
         lease: &LeaseIdentity,
         operation: impl FnOnce(&mut Transaction<'_>, LeaseSnapshot) -> Result<T, FenceError>,
     ) -> Result<T, FenceError> {
-        self.with_locked_lease(lease, LeaseCommit::Flushed, operation)
-    }
-
-    fn with_locked_lease<T>(
-        &self,
-        lease: &LeaseIdentity,
-        commit: LeaseCommit,
-        operation: impl FnOnce(&mut Transaction<'_>, LeaseSnapshot) -> Result<T, FenceError>,
-    ) -> Result<T, FenceError> {
         let mut client = self.client()?;
         let mut transaction = client.transaction().map_err(store_error)?;
-        let row = load_source_for_update(&mut transaction, &lease.source_id, commit)?;
+        let row = load_source_for_update(&mut transaction, &lease.source_id)?;
         let current = owned_snapshot_from_row(row, lease)?;
         let result = operation(&mut transaction, current)?;
         transaction.commit().map_err(store_error)?;
@@ -1940,33 +1956,31 @@ impl PostgresFenceStore {
     }
 }
 
-#[derive(Clone, Copy)]
-enum LeaseCommit {
-    Flushed,
-    Unflushed,
+fn lock_source_sql(also_selected: &str) -> String {
+    format!(
+        "SELECT source_id, source_epoch, fence_token, owner_id, lease_phase,
+            CASE WHEN expires_at IS NULL THEN NULL
+                 ELSE floor(extract(epoch FROM expires_at) * 1000)::bigint END AS expires_at_unix_millis,
+            source_backend_pid,
+            COALESCE(expires_at <= clock_timestamp(), false) AS expired{also_selected}
+         FROM {LEASE_TABLE} WHERE source_id = $1 FOR UPDATE"
+    )
 }
 
 fn load_source_for_update(
     transaction: &mut Transaction<'_>,
     source_id: &SourceId,
-    commit: LeaseCommit,
 ) -> Result<postgres::Row, FenceError> {
-    let unflushed = match commit {
-        LeaseCommit::Flushed => "",
-        LeaseCommit::Unflushed => ", set_config('synchronous_commit', 'off', true)",
-    };
+    lock_source_with(transaction, &lock_source_sql(""), source_id)
+}
+
+fn lock_source_with(
+    transaction: &mut Transaction<'_>,
+    statement: &(impl ToStatement + ?Sized),
+    source_id: &SourceId,
+) -> Result<postgres::Row, FenceError> {
     transaction
-        .query_opt(
-            &format!(
-                "SELECT source_id, source_epoch, fence_token, owner_id, lease_phase,
-                    CASE WHEN expires_at IS NULL THEN NULL
-                         ELSE floor(extract(epoch FROM expires_at) * 1000)::bigint END AS expires_at_unix_millis,
-                    source_backend_pid,
-                    COALESCE(expires_at <= clock_timestamp(), false) AS expired{unflushed}
-                 FROM {LEASE_TABLE} WHERE source_id = $1 FOR UPDATE"
-            ),
-            &[&source_id.as_str()],
-        )
+        .query_opt(statement, &[&source_id.as_str()])
         .map_err(|error| {
             // Another transaction held the row for the whole `lock_timeout`.
             // Nothing was read or changed, so the caller may try again.
@@ -3268,23 +3282,9 @@ mod tests {
         authority_b.release(&replacement).unwrap();
     }
 
-    #[test]
-    #[ignore = "requires CALQUE_CONTROL_DATABASE_URL"]
-    fn live_feedback_fence_commits_without_a_flush_of_its_own() {
-        const FENCES: i64 = 20;
-        let url =
-            std::env::var("CALQUE_CONTROL_DATABASE_URL").expect("live control-store database URL");
-        let mut reader = Client::connect(&url, postgres::NoTls).unwrap();
-        let version: i32 = reader
-            .query_one("SELECT current_setting('server_version_num')::int", &[])
-            .unwrap()
-            .get(0);
-        if version < 180_000 {
-            eprintln!("PostgreSQL {version} keeps no per-backend I/O statistics; nothing to read");
-            return;
-        }
+    fn live_active_lease(store: &PostgresFenceStore, name: &str) -> LeaseIdentity {
         let source_id = SourceId::new(format!(
-            "feedback-flush-{}-{}",
+            "{name}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -3293,7 +3293,6 @@ mod tests {
         ))
         .unwrap();
         let epoch = SourceEpoch::new("epoch-1").unwrap();
-        let store = PostgresFenceStore::connect(&url).unwrap();
         store.enroll_source(&source_id, &epoch).unwrap();
         let identity = store
             .acquire(&AcquireRequest {
@@ -3314,6 +3313,43 @@ mod tests {
                 },
             )
             .unwrap();
+        identity
+    }
+
+    #[test]
+    #[ignore = "requires CALQUE_CONTROL_DATABASE_URL"]
+    fn live_feedback_fence_prepares_its_lock_once() {
+        let url =
+            std::env::var("CALQUE_CONTROL_DATABASE_URL").expect("live control-store database URL");
+        let relay = postgres_connect::relay::SilenceableRelay::start(&url);
+        let store = PostgresFenceStore::connect(relay.url()).unwrap();
+        let identity = live_active_lease(&store, "feedback-round-trips");
+        let round_trips = [(), (), ()].map(|()| {
+            let before = relay.round_trips();
+            store.with_feedback_fence(&identity, || ()).unwrap();
+            relay.round_trips() - before
+        });
+        assert_eq!(round_trips, [4, 3, 3]);
+        store.release(&identity).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires CALQUE_CONTROL_DATABASE_URL"]
+    fn live_feedback_fence_commits_without_a_flush_of_its_own() {
+        const FENCES: i64 = 20;
+        let url =
+            std::env::var("CALQUE_CONTROL_DATABASE_URL").expect("live control-store database URL");
+        let mut reader = Client::connect(&url, postgres::NoTls).unwrap();
+        let version: i32 = reader
+            .query_one("SELECT current_setting('server_version_num')::int", &[])
+            .unwrap()
+            .get(0);
+        if version < 180_000 {
+            eprintln!("PostgreSQL {version} keeps no per-backend I/O statistics; nothing to read");
+            return;
+        }
+        let store = PostgresFenceStore::connect(&url).unwrap();
+        let identity = live_active_lease(&store, "feedback-flush");
         let pid = store.control_backend_pid().unwrap();
         let after_stats_report = |reader: &mut Client| {
             for _ in 0..2 {

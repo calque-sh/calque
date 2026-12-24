@@ -657,6 +657,77 @@ CREATE TABLE IF NOT EXISTS calque_control.canonical_log_retired_record (
 );
 "#;
 
+/// A plan's lease from sequence `$4` until `$5` in Unix milliseconds, in one
+/// statement, which returns no row for a source with no retention row yet.
+///
+/// The retention row's lock keeps the lease and a trim apart: the statement's
+/// snapshot predates its wait for that lock, but a locked row is read as the
+/// lock's last holder left it, so `retention` holds the current floor and
+/// everything else is decided after it. The head is read without a lock, so a
+/// plan never waits on an append that holds the head through a slow commit.
+/// It only grows within an epoch, so an older value only refuses more. A plan
+/// that already holds a lease keeps it and gets its terms back, unless that
+/// lease has expired.
+const PLAN_LEASE_SQL: &str = "WITH
+ retention AS MATERIALIZED (
+    SELECT source_epoch, minimum_retained_sequence
+      FROM calque_control.canonical_log_retention
+     WHERE source_id = $1
+     FOR UPDATE
+ ),
+ head AS MATERIALIZED (
+    SELECT source_epoch, head_sequence
+      FROM calque_control.canonical_log_head
+     WHERE source_id = $1
+ ),
+ clock AS MATERIALIZED (
+    SELECT clock_timestamp() AS now FROM retention
+ ),
+ checked AS MATERIALIZED (
+    SELECT clock.now,
+           retention.source_epoch = $2
+             AND retention.minimum_retained_sequence > 0
+             AND $5::bigint > floor(extract(epoch FROM clock.now) * 1000)
+             AS lease_is_current,
+           head.source_epoch IS NULL
+             OR (head.source_epoch = $2 AND head.head_sequence >= 0)
+             AS head_is_sound,
+           $4::bigint >= retention.minimum_retained_sequence
+             AND $4::bigint - 1 <= coalesce(head.head_sequence, 0)
+             AS log_reaches
+      FROM retention
+      CROSS JOIN clock
+      LEFT JOIN head ON true
+ ),
+ admitted AS MATERIALIZED (
+    SELECT now FROM checked WHERE lease_is_current AND head_is_sound AND log_reaches
+ ),
+ expired AS (
+    DELETE FROM calque_control.canonical_log_plan_retention_lease AS lease
+     USING admitted
+     WHERE lease.source_id = $1 AND lease.source_epoch = $2 AND lease.plan_id <> $3
+       AND lease.expires_at <= admitted.now
+ ),
+ leased AS (
+    INSERT INTO calque_control.canonical_log_plan_retention_lease AS held
+        (source_id, source_epoch, plan_id, minimum_sequence, expires_at)
+    SELECT $1, $2, $3, $4::bigint,
+           TIMESTAMPTZ 'epoch' + ($5::bigint * interval '1 millisecond')
+      FROM admitted
+    ON CONFLICT (source_id, source_epoch, plan_id) DO UPDATE
+       SET minimum_sequence = CASE WHEN held.expires_at <= (SELECT now FROM admitted)
+               THEN EXCLUDED.minimum_sequence ELSE held.minimum_sequence END,
+           expires_at = CASE WHEN held.expires_at <= (SELECT now FROM admitted)
+               THEN EXCLUDED.expires_at ELSE held.expires_at END
+    RETURNING minimum_sequence, expires_at
+ )
+ SELECT checked.lease_is_current,
+        checked.head_is_sound,
+        leased.minimum_sequence AS leased_minimum,
+        floor(extract(epoch FROM leased.expires_at) * 1000)::bigint AS leased_expires_ms
+   FROM checked
+   LEFT JOIN leased ON true";
+
 /// Appends a group of canonical entries under the writer fence, in array order.
 ///
 /// `$4`, `$5`, `$6` and `$8` hold each entry's transaction key, bytes, SHA-256
@@ -862,6 +933,7 @@ pub struct PostgresFencedCanonicalLog {
     /// retired backend's routes swapped out under `axum::serve`.
     client: Mutex<DropOffRuntime<Client>>,
     append_statement: OnceLock<Statement>,
+    plan_lease_statement: OnceLock<Statement>,
     read_statements: OnceLock<ReadStatements>,
     plans: PlanAge,
     writer: FencedWriterIdentity,
@@ -931,6 +1003,7 @@ impl PostgresFencedCanonicalLog {
         let log = Self {
             client: Mutex::new(DropOffRuntime::new(client)),
             append_statement: OnceLock::new(),
+            plan_lease_statement: OnceLock::new(),
             read_statements: OnceLock::new(),
             plans: PlanAge::default(),
             writer,
@@ -1119,111 +1192,47 @@ impl PostgresFencedCanonicalLog {
             .client
             .lock()
             .map_err(|_| LogError::PostgresUnavailable)?;
-        let mut transaction = client.transaction().map_err(postgres_log_error)?;
-        transaction
-            .batch_execute("SET LOCAL synchronous_commit = on")
+        let statement = self.plan_lease_statement(&mut client)?;
+        let parameters: [&(dyn postgres::types::ToSql + Sync); 5] = [
+            &self.writer.source_id.as_str(),
+            &self.writer.source_epoch.as_str(),
+            &plan_id.as_str(),
+            &minimum,
+            &expires_ms,
+        ];
+        let mut answer = client
+            .query_opt(&statement, &parameters)
             .map_err(postgres_log_error)?;
-        ensure_postgres_retention_state(&mut transaction, &self.writer)?;
-        let retention = transaction
-            .query_one(
-                "SELECT source_epoch, minimum_retained_sequence,
-                        floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint
-                   FROM calque_control.canonical_log_retention
-                  WHERE source_id = $1
-                  FOR UPDATE",
-                &[&self.writer.source_id.as_str()],
-            )
-            .map_err(postgres_log_error)?;
-        let stored_epoch: String = retention.get(0);
-        let stored_minimum: i64 = retention.get(1);
-        let database_now_ms: i64 = retention.get(2);
-        if stored_epoch != self.writer.source_epoch.as_str()
-            || stored_minimum <= 0
-            || expires_ms <= database_now_ms
-        {
-            return Err(LogError::InvalidRetentionLease);
+        if answer.is_none() {
+            ensure_postgres_retention_state(&mut **client, &self.writer)?;
+            answer = client
+                .query_opt(&statement, &parameters)
+                .map_err(postgres_log_error)?;
         }
-        // Read without a lock, so a plan never waits on an append that holds
-        // the head through a slow commit. The head only grows within an
-        // epoch, so an older value only refuses more; the retention row's lock
-        // keeps the lease and a trim apart.
-        let head = transaction
-            .query_opt(
-                "SELECT source_epoch, head_sequence
-                   FROM calque_control.canonical_log_head
-                  WHERE source_id = $1",
-                &[&self.writer.source_id.as_str()],
-            )
-            .map_err(postgres_log_error)?;
-        let head_sequence = match head {
-            None => 0_i64,
-            Some(row) => {
-                let source_epoch: String = row.get(0);
-                let sequence: i64 = row.get(1);
-                if source_epoch != self.writer.source_epoch.as_str() || sequence < 0 {
-                    return Err(LogError::PostgresHeadCorrupt);
-                }
-                sequence
-            }
-        };
-        if minimum < stored_minimum
-            || minimum
-                > head_sequence
-                    .checked_add(1)
-                    .ok_or(LogError::SequenceExhausted)?
-        {
-            return Err(LogError::InvalidRetentionLease);
-        }
-        transaction
-            .execute(
-                "DELETE FROM calque_control.canonical_log_plan_retention_lease
-                  WHERE source_id = $1 AND source_epoch = $2
-                    AND expires_at <= clock_timestamp()",
-                &[
-                    &self.writer.source_id.as_str(),
-                    &self.writer.source_epoch.as_str(),
-                ],
-            )
-            .map_err(postgres_log_error)?;
-        if let Some(existing) = transaction
-            .query_opt(
-                "SELECT minimum_sequence,
-                        floor(extract(epoch FROM expires_at) * 1000)::bigint
-                   FROM calque_control.canonical_log_plan_retention_lease
-                  WHERE source_id = $1 AND source_epoch = $2 AND plan_id = $3
-                  FOR UPDATE",
-                &[
-                    &self.writer.source_id.as_str(),
-                    &self.writer.source_epoch.as_str(),
-                    &plan_id.as_str(),
-                ],
-            )
-            .map_err(postgres_log_error)?
-        {
-            let existing_minimum: i64 = existing.get(0);
-            let existing_expires_ms: i64 = existing.get(1);
-            if existing_minimum != minimum || existing_expires_ms != expires_ms {
+        let answer = answer.ok_or(LogError::PostgresUnavailable)?;
+        if let Some(leased_minimum) = answer.get::<_, Option<i64>>("leased_minimum") {
+            if leased_minimum != minimum || answer.get::<_, i64>("leased_expires_ms") != expires_ms
+            {
                 return Err(LogError::RetentionLeaseConflict);
             }
-            transaction.commit().map_err(postgres_log_error)?;
             return Ok(());
         }
-        transaction
-            .execute(
-                "INSERT INTO calque_control.canonical_log_plan_retention_lease
-                    (source_id, source_epoch, plan_id, minimum_sequence, expires_at)
-                 VALUES ($1, $2, $3, $4::bigint,
-                         TIMESTAMPTZ 'epoch' + ($5::bigint * interval '1 millisecond'))",
-                &[
-                    &self.writer.source_id.as_str(),
-                    &self.writer.source_epoch.as_str(),
-                    &plan_id.as_str(),
-                    &minimum,
-                    &expires_ms,
-                ],
-            )
-            .map_err(postgres_log_error)?;
-        transaction.commit().map_err(postgres_log_error)
+        if !answer.get::<_, bool>("lease_is_current") {
+            return Err(LogError::InvalidRetentionLease);
+        }
+        if !answer.get::<_, bool>("head_is_sound") {
+            return Err(LogError::PostgresHeadCorrupt);
+        }
+        Err(LogError::InvalidRetentionLease)
+    }
+
+    /// The plan lease statement, prepared once on this connection.
+    fn plan_lease_statement(&self, client: &mut Client) -> Result<Statement, LogError> {
+        if let Some(statement) = self.plan_lease_statement.get() {
+            return Ok(statement.clone());
+        }
+        let statement = client.prepare(PLAN_LEASE_SQL).map_err(postgres_log_error)?;
+        Ok(self.plan_lease_statement.get_or_init(|| statement).clone())
     }
 
     /// Advances the durable PostgreSQL retention floor and removes obsolete
@@ -2855,10 +2864,10 @@ fn compact_retired_records(
 }
 
 fn ensure_postgres_retention_state(
-    transaction: &mut Transaction<'_>,
+    client: &mut impl GenericClient,
     writer: &FencedWriterIdentity,
 ) -> Result<(), LogError> {
-    transaction
+    client
         .execute(
             "INSERT INTO calque_control.canonical_log_retention
                 (source_id, source_epoch, minimum_retained_sequence,

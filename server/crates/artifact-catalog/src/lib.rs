@@ -17,6 +17,7 @@ use std::{
 
 use artifact_contract::{ArtifactCacheKey, ManifestError, ValidatedArtifactManifest};
 use blob_store::{BlobStore, ObjectMetadata, StorageError};
+use futures_util::future::join_all;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use sync_types::{ArtifactId, ObjectId, PlanId};
 use thiserror::Error;
@@ -949,8 +950,8 @@ impl SqliteArtifactCatalog {
             });
         }
         let objects = expected_objects(&transaction, &lease.artifact_id)?;
-        for (object, expected) in objects {
-            let Some(actual) = store.head(&object).await? else {
+        for (object, expected, observed) in head_all(store, objects).await {
+            let Some(actual) = observed? else {
                 if already_published {
                     quarantine_published(
                         &transaction,
@@ -1162,8 +1163,8 @@ impl SqliteArtifactCatalog {
             return Err(CatalogError::ArtifactIsNotPublished(row.state));
         }
         let objects = expected_objects(&transaction, artifact)?;
-        for (object, expected) in objects {
-            let Some(actual) = store.head(&object).await? else {
+        for (object, expected, observed) in head_all(store, objects).await {
+            let Some(actual) = observed? else {
                 quarantine_published(
                     &transaction,
                     artifact,
@@ -1587,6 +1588,23 @@ fn install_schema(connection: &mut Connection, path: &Path) -> Result<()> {
     transaction.pragma_update(None, "user_version", CATALOG_SCHEMA_VERSION)?;
     transaction.commit()?;
     Ok(())
+}
+
+/// Heads every object at once and returns when all have answered, so none
+/// outlives the transaction its caller holds.
+async fn head_all<S: BlobStore + ?Sized>(
+    store: &S,
+    objects: Vec<(ObjectId, ObjectMetadata)>,
+) -> Vec<(
+    ObjectId,
+    ObjectMetadata,
+    blob_store::Result<Option<ObjectMetadata>>,
+)> {
+    join_all(objects.into_iter().map(|(object, expected)| async move {
+        let observed = store.head(&object).await;
+        (object, expected, observed)
+    }))
+    .await
 }
 
 fn expected_objects(
@@ -3028,6 +3046,123 @@ mod tests {
         async fn delete(&self, object: &ObjectId) -> blob_store::Result<()> {
             self.inner.delete(object).await
         }
+    }
+
+    /// Answers no `head` before all of an artifact's are waiting on one.
+    struct OverlapRequiredStore<'a> {
+        inner: &'a LocalFilesystemBlobStore,
+        together: tokio::sync::Barrier,
+        absent: Option<&'a ObjectId>,
+        unavailable: Option<&'a ObjectId>,
+        running: AtomicUsize,
+    }
+
+    struct Running<'a>(&'a AtomicUsize);
+
+    impl Drop for Running<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl BlobStore for OverlapRequiredStore<'_> {
+        async fn put_if_absent(
+            &self,
+            object: &ObjectId,
+            body: ByteStream,
+            metadata: &ObjectMetadata,
+        ) -> blob_store::Result<PutOutcome> {
+            self.inner.put_if_absent(object, body, metadata).await
+        }
+
+        async fn head(&self, object: &ObjectId) -> blob_store::Result<Option<ObjectMetadata>> {
+            self.running.fetch_add(1, Ordering::SeqCst);
+            let _running = Running(&self.running);
+            tokio::time::timeout(std::time::Duration::from_secs(2), self.together.wait())
+                .await
+                .expect("the artifact's HEADs did not overlap");
+            if self.unavailable == Some(object) {
+                return Err(StorageError::Provider {
+                    operation: "head-object",
+                    code: "InjectedUnavailable".to_owned(),
+                });
+            }
+            if self.absent == Some(object) {
+                return Ok(None);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            self.inner.head(object).await
+        }
+
+        async fn get(&self, object: &ObjectId) -> blob_store::Result<Option<ByteStream>> {
+            self.inner.get(object).await
+        }
+
+        async fn delete(&self, object: &ObjectId) -> blob_store::Result<()> {
+            self.inner.delete(object).await
+        }
+    }
+
+    #[tokio::test]
+    async fn an_artifact_s_heads_overlap_and_all_end_with_the_check() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut catalog =
+            SqliteArtifactCatalog::open(directory.path().join("catalog.sqlite3")).unwrap();
+        let blobs = LocalFilesystemBlobStore::open(directory.path().join("blobs"), 1024).unwrap();
+        let bytes = b"overlapping heads";
+        let manifest = manifest(bytes);
+        upload_all_manifest_objects(&blobs, &manifest, bytes).await;
+        let artifact = manifest.manifest().artifact_id.clone();
+        let lease = catalog
+            .register_build(&manifest, "worker-1", 1_000, 1_000_000)
+            .unwrap();
+        catalog.mark_uploading(&lease, 1_100).unwrap();
+        catalog.mark_uploaded(&lease, 1_200).unwrap();
+        let objects = expected_objects(&catalog.connection, &artifact).unwrap();
+        assert!(objects.len() > 1);
+        let (first, _) = &objects[0];
+        let mut store = OverlapRequiredStore {
+            inner: &blobs,
+            together: tokio::sync::Barrier::new(objects.len()),
+            absent: None,
+            unavailable: None,
+            running: AtomicUsize::new(0),
+        };
+
+        catalog
+            .verify_and_publish(&lease, &store, 1_300)
+            .await
+            .unwrap();
+        catalog
+            .reverify_published(&artifact, &store, 1_400)
+            .await
+            .unwrap();
+
+        store.unavailable = Some(first);
+        assert!(matches!(
+            catalog.reverify_published(&artifact, &store, 1_500).await,
+            Err(CatalogError::Storage(StorageError::Provider { .. }))
+        ));
+        assert_eq!(store.running.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            catalog
+                .artifacts_in_state(ArtifactState::Published)
+                .unwrap(),
+            std::slice::from_ref(&artifact)
+        );
+
+        store.unavailable = None;
+        store.absent = Some(first);
+        assert!(matches!(
+            catalog.reverify_published(&artifact, &store, 1_600).await,
+            Err(CatalogError::MissingObject(object)) if object == *first
+        ));
+        assert_eq!(store.running.load(Ordering::SeqCst), 0);
+        assert!(catalog
+            .artifacts_in_state(ArtifactState::Published)
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
