@@ -1,5 +1,6 @@
 import {
   ColumnarQueryEngine,
+  columnsRead,
   MAX_QUERY_RESTARTS,
   OverlayEngine,
   artifactBase,
@@ -282,15 +283,22 @@ function runningFrame(
     task: undefined,
     result: null,
   }));
-  const holds = (at: Readonly<Record<string, number>>) =>
-    Object.entries(at).every(
-      ([collection, generation]) => mount.generation(collection) === generation,
+  const reading = members.map(({ specification }) =>
+    columnsRead(specification),
+  );
+  const holds = (at: Readonly<Record<string, number>>, index: number) =>
+    Object.entries(at).every(([collection, generation]) =>
+      mount.unmovedSince(
+        collection,
+        generation,
+        reading[index]?.get(collection) ?? [],
+      ),
     );
   let restarts = 0;
   return {
     step: (pause) => {
-      for (const read of reads)
-        if (read.at && !holds(read.at)) {
+      for (const [index, read] of reads.entries())
+        if (read.at && !holds(read.at, index)) {
           if (read.result) restarts++;
           read.at = undefined;
           read.result = null;

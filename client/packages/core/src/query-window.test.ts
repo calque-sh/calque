@@ -587,13 +587,40 @@ describe("query tasks", () => {
     let moves = 0;
     const { steps, completion } = drive(task, () => {
       moves++;
-      applyCanonical(overlay, [eventUpdate(moves, { amount: BigInt(moves) })]);
+      applyCanonical(overlay, [
+        eventUpdate(moves, { level: `level ${String(moves)}` }),
+      ]);
     });
     expect(moves).toBe(MAX_QUERY_RESTARTS);
     expect(steps).toBe(MAX_QUERY_RESTARTS + 1);
     expect(completion.result.rows).toEqual(
       referenceQuery(overlay, SCHEMAS, specification).rows.slice(0, 5),
     );
+  }, 60_000);
+
+  test("a task runs on while only columns it does not read move, and answers at the newest state", async () => {
+    const rows = fixtureRows(LARGE_ROWS, 0x5a1);
+    const window = { offset: 0, count: 5 };
+    const narrow = {
+      ...specification,
+      select: fields("id", "level", "occurred"),
+    };
+    const undisturbed = drive(
+      engineOver(await overlayOf(rows)).startWindow(narrow, window),
+    );
+    const overlay = await overlayOf(rows);
+    const { steps, completion } = drive(
+      engineOver(overlay).startWindow(narrow, window),
+      (step) => {
+        applyCanonical(overlay, [eventUpdate(step, { amount: -1n })]);
+      },
+    );
+    expect(steps).toBe(undisturbed.steps);
+    expect(steps).toBeGreaterThan(MAX_QUERY_RESTARTS + 1);
+    expect(completion.result).toEqual(undisturbed.completion.result);
+    expect(completion.generations).toEqual({
+      events: overlay.generation("events"),
+    });
   }, 60_000);
 
   test("cancelling a task releases its reservation", async () => {

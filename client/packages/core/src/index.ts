@@ -22,6 +22,7 @@ export {
 export {
   canonicalQuerySpecification,
   ColumnarQueryEngine,
+  columnsRead,
   DEFAULT_QUERY_RESULT_BYTES,
   DEFAULT_QUERY_RESULT_ROWS,
   MAX_QUERY_RESTARTS,

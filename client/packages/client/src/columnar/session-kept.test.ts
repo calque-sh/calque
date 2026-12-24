@@ -128,6 +128,24 @@ describe("kept queries", () => {
     await client.close();
   });
 
+  it("keeps a kept query's rows when a change moved none of the columns it reads", async () => {
+    const { client, page, publish, worker, listened, kept, frames } =
+      await keptPage();
+    await page.paint();
+    await until(() => kept.getSnapshot().status === "ready", "the first read");
+    const [rows, listenedRows] = [kept.getSnapshot(), listened.getSnapshot()];
+    worker.rowsUnmoved = true;
+    const before = frames().length;
+    await publish();
+    await listened.promise;
+    await page.paint();
+    await until(() => frames().length === before + 2, "the kept read");
+    await turn();
+    expect(kept.getSnapshot()).toBe(rows);
+    expect(listened.getSnapshot()).toBe(listenedRows);
+    await client.close();
+  });
+
   it("hands a component that subscribes a current kept query its rows without a read", async () => {
     const { client, page, kept, frames } = await keptPage();
     await page.paint();

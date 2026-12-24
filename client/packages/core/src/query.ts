@@ -4627,6 +4627,30 @@ function statisticsSum(
   return total;
 }
 
+/** The columns a specification reads, by collection. */
+export function columnsRead(
+  specification: QuerySpecification,
+): ReadonlyMap<string, ReadonlySet<string>> {
+  const read = new Map<string, Set<string>>();
+  const collections = new Map<string, string>();
+  for (const { collection, as } of [
+    specification.from,
+    ...(specification.joins ?? []),
+  ]) {
+    collections.set(as, collection);
+    if (!read.has(collection)) read.set(collection, new Set());
+  }
+  const visit = (value: unknown): void => {
+    if (typeof value !== "object" || value === null) return;
+    const { source, column } = value as Partial<QueryField>;
+    if (typeof source === "string" && typeof column === "string")
+      read.get(collections.get(source) ?? "")?.add(column);
+    else Object.values(value).forEach(visit);
+  };
+  visit(specification);
+  return read;
+}
+
 /**
  * Query evaluator over one overlay. Its memory pool is fixed when it is
  * created. Each execution takes a single-use reservation before allocating and
@@ -4790,10 +4814,15 @@ export class ColumnarQueryEngine {
       this.#observeStatistics(current.collections.values());
       this.#release(current.reservation);
     };
+    const reads = columnsRead(validated);
     const moved = (current: Attempt<Result>) => {
-      for (const snapshot of current.collections.values())
+      for (const { collection, generation } of current.collections.values())
         if (
-          this.#overlay.generation(snapshot.collection) !== snapshot.generation
+          !this.#overlay.unmovedSince(
+            collection,
+            generation,
+            reads.get(collection) ?? [],
+          )
         )
           return true;
       return false;
@@ -4888,7 +4917,7 @@ export class ColumnarQueryEngine {
               Object.fromEntries(
                 snapshots.map((snapshot) => [
                   snapshot.collection,
-                  snapshot.generation,
+                  this.#overlay.generation(snapshot.collection),
                 ]),
               ),
             );

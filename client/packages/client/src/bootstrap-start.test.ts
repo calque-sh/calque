@@ -1294,4 +1294,78 @@ describe("the starter a page inlines in its head", () => {
     ).toHaveLength(1);
     await expect(takeStartedBootstrap()?.response).rejects.toBe(failure);
   });
+
+  describe("and the artifacts of the plan that answers it", () => {
+    const HELD = "a".repeat(64);
+    const url = (name: string) => `https://sync.test/artifacts/${name}`;
+    const planOf = (...names: string[]) => ({
+      artifacts: names.map((name) => ({
+        decodedSha256: name === "held" ? HELD : "b".repeat(64),
+        selectedRepresentation: { downloadUrl: url(name) },
+      })),
+    });
+
+    /** The preloads each path left, answered with `body` as `status`. */
+    async function preloads(
+      body: string,
+      status = 200,
+      whileAnswering: () => void = () => undefined,
+    ) {
+      const run = async (starter: () => void) => {
+        const links: object[] = [];
+        page(rendered(start), `calque-stored-rows=${"c".repeat(32)}.${HELD}`);
+        Object.assign(globalThis.document, {
+          createElement: () => ({}),
+          head: { append: (link: object) => links.push(link) },
+        });
+        const answered = Promise.withResolvers<Response>();
+        stubFetch(() => answered.promise);
+        starter();
+        whileAnswering();
+        answered.resolve(new Response(body, { status }));
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        const text = await (await takeStartedBootstrap()?.response)?.text();
+        return { links, text };
+      };
+      const fromCall = await run(() => startBootstrap(start));
+      expect(await run(runScript)).toEqual(fromCall);
+      return fromCall;
+    }
+
+    it("are preloaded as the session will request them, and the answer is still the session's to read", async () => {
+      const body = JSON.stringify(planOf("one", "two"));
+      expect(await preloads(body)).toEqual({
+        links: ["one", "two"].map((name) => ({
+          rel: "preload",
+          as: "fetch",
+          crossOrigin: "anonymous",
+          href: url(name),
+        })),
+        text: body,
+      });
+    });
+
+    it("are not preloaded when the page holds them", async () => {
+      expect((await preloads(JSON.stringify(planOf("held")))).links).toEqual(
+        [],
+      );
+    });
+
+    it("are left to a session that took the request before its answer", async () => {
+      const { links } = await preloads(
+        JSON.stringify(planOf("one")),
+        200,
+        takeStartedBootstrap,
+      );
+      expect(links).toEqual([]);
+    });
+
+    it.each([
+      ["a refusal", JSON.stringify(planOf("one")), 503],
+      ["text that is not a plan", "null", 200],
+      ["text that is not JSON", "<html>", 200],
+    ])("are not looked for in %s", async (_case, body, status) => {
+      expect(await preloads(body, status)).toEqual({ links: [], text: body });
+    });
+  });
 });

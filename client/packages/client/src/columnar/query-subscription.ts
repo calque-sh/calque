@@ -204,10 +204,13 @@ export class QuerySubscription<
     return this.#read.promise;
   }
 
-  /** This resource in a frame; a stale one is read whatever its `seen`. */
-  member(stale: boolean): FrameMember {
+  /**
+   * This resource in a frame, which answers null while its rows still hold.
+   * `unseen` asks for the rows whatever this resource already has.
+   */
+  member(unseen = false): FrameMember {
     const seen =
-      stale || this.#seen === undefined
+      unseen || this.#seen === undefined || this.#snapshot.status !== "ready"
         ? undefined
         : Object.fromEntries(
             this.dependencies.map((collection) => [
@@ -258,6 +261,8 @@ export class QuerySubscription<
     generations: Readonly<Record<string, number>>,
     snapshot: LiveQuerySnapshot<Result> | undefined,
   ): boolean {
+    // Forgotten since the frame was asked, so there are no rows that hold.
+    if (!snapshot && this.#seen === undefined) return false;
     this.#seen = generations;
     this.#ran = true;
     if (!snapshot) return false;

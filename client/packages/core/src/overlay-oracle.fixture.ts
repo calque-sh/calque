@@ -665,6 +665,7 @@ export async function runSteps(
       materializeReference(reference),
     );
     if (initial) return { index: -1, detail: `base: ${initial}` };
+    const past: PastState[] = [];
     for (const [index, step] of steps.entries()) {
       const overlayError = attempt(() => {
         applyStepToOverlay(overlay, step);
@@ -684,6 +685,8 @@ export async function runSteps(
       if (detail) return { index, detail };
       const orderDetail = checkOrder(overlay);
       if (orderDetail) return { index, detail: orderDetail };
+      const movedDetail = checkMoves(overlay, past);
+      if (movedDetail) return { index, detail: movedDetail };
     }
     return null;
   } finally {
@@ -716,6 +719,44 @@ function checkOrder(engine: OverlayEngine): string | null {
     if (view.order.length !== engine.rowCount(collection.name))
       return `${collection.name}: order vector length disagrees with the row count`;
   }
+  return null;
+}
+
+/** What one collection held at one generation, column by column. */
+interface PastState {
+  readonly collection: OracleCollection;
+  readonly generation: number;
+  readonly columns: readonly string[];
+}
+
+const PAST_STATES = 8 * ORACLE_COLLECTIONS.length;
+
+/**
+ * A column `unmovedSince` says has not moved must read as it did then, in the
+ * same order. Remembers this state for the steps that follow.
+ */
+function checkMoves(engine: OverlayEngine, past: PastState[]): string | null {
+  const now = ORACLE_COLLECTIONS.map((collection) => {
+    const rows = engine.rows(collection.name);
+    return {
+      collection,
+      generation: engine.generation(collection.name),
+      columns: collection.columns.map((_unused, ordinal) =>
+        rows.map((row) => token(row[ordinal] ?? null)).join("\n"),
+      ),
+    };
+  });
+  for (const { collection, generation, columns } of past) {
+    const newest = now.find((state) => state.collection === collection);
+    for (const [ordinal, { name }] of collection.columns.entries())
+      if (
+        engine.unmovedSince(collection.name, generation, [name]) &&
+        newest?.columns[ordinal] !== columns[ordinal]
+      )
+        return `${collection.name}.${name}: moved since generation ${String(generation)} unreported`;
+  }
+  past.push(...now);
+  past.splice(0, past.length - PAST_STATES);
   return null;
 }
 

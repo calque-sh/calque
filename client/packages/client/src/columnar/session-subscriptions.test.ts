@@ -140,6 +140,31 @@ describe("subscriptions no component listens to", () => {
     await client.close();
   });
 
+  it("reads the rows of a component that mounts while a frame answers that they have not moved", async () => {
+    const { client, worker, publish } = makePublishingClient();
+    expect(await settled(client)).toEqual({ state: "ready" });
+    const idle = client.db.events.query().subscribe();
+    const other = client.db.events.query().where(eq("id", 1n)).subscribe();
+    const stop = other.subscribe(() => undefined);
+    await Promise.all([idle.promise, other.promise]);
+    const rows = idle.getSnapshot();
+    worker.rowsUnmoved = true;
+    await publish();
+    await other.promise;
+    worker.holdQueries = true;
+    const awaited = idle.promise;
+    await until(() => worker.held.length === 1, "the awaited read");
+    const leave = idle.subscribe(() => undefined);
+    expect(idle.getSnapshot()).toEqual({ status: "loading" });
+    worker.holdQueries = false;
+    worker.releaseHeld();
+    await awaited;
+    expect(idle.getSnapshot()).toEqual(rows);
+    leave();
+    stop();
+    await client.close();
+  });
+
   it("does not reuse an evicted resource across mounts with equal generation numbers", async () => {
     const { client } = makeRebuildableClient([
       { cursor: "cursor-p", marker: "before", change: { cursor: "cursor-p" } },

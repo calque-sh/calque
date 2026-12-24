@@ -457,6 +457,93 @@ describe("merged reads through the order vector", () => {
   });
 });
 
+describe("whether rows moved since a generation", () => {
+  const moved = (
+    act: (engine: OverlayEngine) => void,
+    columns: readonly string[],
+  ) => {
+    const engine = engineOf(10);
+    engine.applyCanonical(
+      batch(update(2, [{ column: STATUS, value: "open" }])),
+    );
+    const generation = engine.generation("c");
+    act(engine);
+    expect(engine.generation("c")).toBeGreaterThan(generation);
+    return !engine.unmovedSince("c", generation, columns);
+  };
+  const patch = (engine: OverlayEngine, column: number) => {
+    engine.applyOptimistic({
+      mutationId: "m",
+      actions: [
+        {
+          kind: "patch",
+          collection: "c",
+          primaryKey: keyBytes(3),
+          key: key(3),
+          changes: [{ column, mode: "set", value: 99 }],
+        },
+      ],
+    });
+  };
+
+  test("an update moves only the columns whose value it changes", () => {
+    // A whole row, as PostgreSQL sends it: one cell a delta wrote, one of the
+    // base, and one that is new.
+    const whole = (engine: OverlayEngine) => {
+      engine.applyCanonical(
+        batch(
+          update(2, [
+            { column: STATUS, value: "open" },
+            { column: COUNT, value: 2 },
+            { column: TITLE, value: "new" },
+          ]),
+        ),
+      );
+    };
+    expect(moved(whole, ["id", "status", "count"])).toBe(false);
+    expect(moved(whole, ["title"])).toBe(true);
+    expect(moved(whole, ["status", "title"])).toBe(true);
+  });
+
+  test("a row that comes, goes or is replaced moves every column, and a count", () => {
+    for (const operation of [
+      insert(20, ["row-20", "s", 1, "t"]),
+      remove(4),
+      { kind: "truncate", collection: "c" } as const,
+    ])
+      for (const columns of [["title"], []])
+        expect(
+          moved((engine) => {
+            engine.applyCanonical(batch(operation));
+          }, columns),
+        ).toBe(true);
+  });
+
+  test("a pending write moves its columns when it comes and when it goes", () => {
+    const act = (engine: OverlayEngine) => {
+      patch(engine, COUNT);
+    };
+    expect(moved(act, ["status", "title"])).toBe(false);
+    expect(moved(act, ["count"])).toBe(true);
+    const engine = engineOf(10);
+    patch(engine, COUNT);
+    const generation = engine.generation("c");
+    engine.dropMutation("m");
+    expect(engine.unmovedSince("c", generation, ["status"])).toBe(true);
+    expect(engine.unmovedSince("c", generation, ["count"])).toBe(false);
+  });
+
+  test("an unknown column and a generation ahead of this one have moved", () => {
+    const engine = engineOf(10);
+    const generation = engine.generation("c");
+    expect(engine.unmovedSince("c", generation + 1, ["id"])).toBe(false);
+    engine.applyCanonical(
+      batch(update(2, [{ column: STATUS, value: "open" }])),
+    );
+    expect(engine.unmovedSince("c", generation, ["nope"])).toBe(false);
+  });
+});
+
 describe("truncate", () => {
   test("suppresses the base wholesale and empties both maps", () => {
     const engine = engineOf(10);

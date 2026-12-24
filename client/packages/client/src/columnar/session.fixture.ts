@@ -122,6 +122,8 @@ export class FakeWorker extends EventTarget {
   onChange: (() => void) | undefined;
   /** Why a query is refused, as the real worker would report it. */
   queryError: { name: string; message: string; code?: string } | undefined;
+  /** Changes move the state but no column a query reads. */
+  rowsUnmoved = false;
   /** Why a whole frame fails, before any of its members is read. */
   frameError: { name: string; message: string } | undefined;
   /** What a `rows` window answers with, on the same per-mount rule. */
@@ -452,7 +454,8 @@ export class FakeWorker extends EventTarget {
             seen &&
             Object.entries(seen).every(
               ([collection, generation]) =>
-                generations[collection] === generation,
+                generations[collection] === generation ||
+                (this.rowsUnmoved && generation >= 0),
             )
           )
             return null;

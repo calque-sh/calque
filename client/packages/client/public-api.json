@@ -256,7 +256,7 @@
     "BootstrapStart",
     "RenderedConnection"
   ],
-  "bootstrapStartDeclarationGraphSha256": "a89805bfec89be1b942136c26e743e3334ab8553a05b1d3a652b0c3fb7804b52",
+  "bootstrapStartDeclarationGraphSha256": "9af6dcdc6cbf4689e32f57e71d6349b72a464a4ce722c2ca9c26c81018b00c85",
   "bootstrapRenderValues": ["renderBootstrap"],
   "bootstrapRenderTypes": [
     "BootstrapRequest",

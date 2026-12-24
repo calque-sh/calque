@@ -679,6 +679,13 @@ interface Collection {
   orderBuffer: Uint32Array;
   order: Uint32Array;
   generation: number;
+  /** Rows came, went or moved since the last publish. */
+  rowsTouched: boolean;
+  /** Per column, whether a cell of a standing row moved since then. */
+  readonly touched: Uint8Array;
+  /** The generation the row set, and each column, last moved at. */
+  rowsMovedAt: number;
+  readonly movedAt: Float64Array;
   /**
    * `#baseDirt`'s answer for one generation. Every public write publishes
    * before it returns, so no query snapshots a plane written under a
@@ -770,6 +777,10 @@ export class OverlayEngine {
         orderBuffer: EMPTY_U32,
         order: EMPTY_U32,
         generation: 0,
+        rowsTouched: false,
+        touched: new Uint8Array(width),
+        rowsMovedAt: 0,
+        movedAt: new Float64Array(width),
         baseDirt: undefined,
       };
       this.#collections.set(schema.name, collection);
@@ -962,6 +973,28 @@ export class OverlayEngine {
   generation(collection: string): number {
     this.#assertIntact();
     return this.#require(collection).generation;
+  }
+
+  /**
+   * Whether `collection` holds, at its newest generation, the rows it held at
+   * `generation`, in the same order and with the same `columns`.
+   */
+  unmovedSince(
+    collection: string,
+    generation: number,
+    columns: Iterable<string>,
+  ): boolean {
+    this.#assertIntact();
+    const target = this.#require(collection);
+    if (generation === target.generation) return true;
+    if (generation > target.generation || target.rowsMovedAt > generation)
+      return false;
+    for (const name of columns) {
+      const column = target.schema.columns.indexOf(name);
+      if (column < 0 || (target.movedAt[column] ?? 0) > generation)
+        return false;
+    }
+    return true;
   }
 
   rowCount(collection: string): number {
@@ -1257,6 +1290,11 @@ export class OverlayEngine {
     this.#wrote = true;
     for (const collection of this.#collections.values()) {
       if (collection.pending.store.slotCount > 0) {
+        if (collection.pendingMembership) collection.rowsTouched = true;
+        for (const slot of collection.pending.patched.values())
+          collection.pending.store.writtenColumns(slot, (column) => {
+            collection.touched[column] = 1;
+          });
         collection.pending.patched.clear();
         collection.pending.inserted.length = 0;
         collection.pending.insertedByKey.clear();
@@ -1279,8 +1317,15 @@ export class OverlayEngine {
   #publish(): void {
     for (const collection of this.#collections.values()) {
       if (collection.dirty) {
-        collection.generation++;
+        const generation = ++collection.generation;
         collection.dirty = false;
+        if (collection.rowsTouched) collection.rowsMovedAt = generation;
+        collection.rowsTouched = false;
+        for (let column = 0; column < collection.touched.length; column++)
+          if (collection.touched[column] === 1) {
+            collection.movedAt[column] = generation;
+            collection.touched[column] = 0;
+          }
       }
     }
   }
@@ -1432,6 +1477,7 @@ export class OverlayEngine {
       target.canonical.insertedByKey.clear();
       target.canonical.store.reset();
       target.orderDirty = true;
+      target.rowsTouched = true;
       target.dirty = true;
       return;
     }
@@ -1472,6 +1518,7 @@ export class OverlayEngine {
         target.canonical.inserted.push(slot);
       }
       target.orderDirty = true;
+      target.rowsTouched = true;
       target.dirty = true;
       return;
     }
@@ -1498,7 +1545,7 @@ export class OverlayEngine {
     const changes =
       operation.kind === "update"
         ? operation.changed.filter(
-            (change) => !this.#baseHolds(target, address, slot, change),
+            (change) => !this.#holds(target, address, slot, change),
           )
         : [];
     if (operation.kind === "update" && changes.length === 0) return;
@@ -1513,32 +1560,40 @@ export class OverlayEngine {
       store.setTombstone(slot, true);
       store.clearCells(slot);
       target.orderDirty = true;
+      target.rowsTouched = true;
       target.dirty = true;
       return;
     }
-    for (const change of changes)
+    for (const change of changes) {
       store.setCell(slot, change.column, change.value);
+      target.touched[change.column] = 1;
+    }
     target.dirty = true;
   }
 
   /**
-   * Whether the base already holds `change` for a cell no canonical delta has
-   * written, so that skipping the write changes no read. Identity, not SQL
-   * equality: `-0` is not `0`, and two spellings of one numeric are two values.
+   * Whether the canonical row already holds `change`, in the cell a delta wrote
+   * or else in the base, so that skipping the write changes no read. Identity,
+   * not SQL equality: `-0` is not `0`, and two spellings of one numeric are two
+   * values.
    */
-  #baseHolds(
+  #holds(
     target: Collection,
     address: number,
     slot: number,
     change: ColumnChange,
   ): boolean {
-    if (address >= target.schema.base.rows || target.truncated) return false;
+    const written =
+      slot >= 0 ? target.canonical.store.cellAt(slot, change.column) : UNSET;
     if (
-      slot >= 0 &&
-      target.canonical.store.cellAt(slot, change.column) !== UNSET
+      written === UNSET &&
+      (address >= target.schema.base.rows || target.truncated)
     )
       return false;
-    const base = target.schema.base.valueAt(change.column, address);
+    const base =
+      written === UNSET
+        ? target.schema.base.valueAt(change.column, address)
+        : written;
     return base instanceof Uint8Array
       ? change.value instanceof Uint8Array && equalBytes(base, change.value)
       : Object.is(base, change.value);
@@ -1588,6 +1643,7 @@ export class OverlayEngine {
         target.pending.inserted.push(slot);
       }
       target.orderDirty = true;
+      target.rowsTouched = true;
       target.pendingMembership = true;
       target.dirty = true;
       return undefined;
@@ -1604,6 +1660,7 @@ export class OverlayEngine {
       store.setTombstone(slot, true);
       store.clearCells(slot);
       target.orderDirty = true;
+      target.rowsTouched = true;
       target.pendingMembership = true;
       target.dirty = true;
       return undefined;
@@ -1626,6 +1683,7 @@ export class OverlayEngine {
           "optimistic patch has duplicate or unknown columns",
         );
       seen.add(change.column);
+      target.touched[change.column] = 1;
       // `#read` is evaluated before the write lands, so an `increment` sees the
       // value beneath it and never its own result.
       store.setCell(

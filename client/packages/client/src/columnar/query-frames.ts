@@ -341,7 +341,7 @@ export class QueryFrames {
     let answer: FrameCompletion;
     try {
       answer = await activation.engine.frame(
-        kept.map((subscription) => subscription.member(true)),
+        kept.map((subscription) => subscription.member()),
       );
       if (this.#host.active() !== activation) return;
     } catch {
@@ -399,9 +399,7 @@ export class QueryFrames {
     let answer: FrameCompletion;
     try {
       answer = await activation.engine.frame(
-        members.map((subscription) =>
-          subscription.member(stale.has(subscription)),
-        ),
+        members.map((subscription) => subscription.member()),
         controller.signal,
       );
       if (this.#host.active() !== activation) {

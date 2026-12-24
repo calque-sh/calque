@@ -152,8 +152,9 @@ export interface RenderedPlan extends Omit<
 type Slot = Record<typeof STARTED_BOOTSTRAP_SLOT, unknown>;
 
 /**
- * Posts the bootstrap request the client would post, and leaves it in the
- * slot; given a usable `renderedPlan`, it posts nothing. It does nothing if
+ * Posts the bootstrap request the client would post, leaves it in the slot,
+ * and preloads the artifacts of the plan that answers it; given a usable
+ * `renderedPlan`, it posts nothing. It does nothing if
  * the slot is full, in a browser the client would refuse, or for an endpoint
  * `createSyncClient` would refuse, so a page can call it unconditionally and
  * a token never goes where the client would not send it.
@@ -309,13 +310,12 @@ function postBootstrap(requested: BootstrapParameters): void {
   });
   const clientInstanceId = globalThis.crypto.randomUUID();
   globalThis.performance?.mark?.("calque:bootstrap:started");
+  const held = heldCopy()?.decodedSha256;
   let response: Promise<Response>;
   try {
     response = globalThis.fetch(
       parameters.url,
-      bootstrapInit(parameters, clientInstanceId, {
-        held: heldCopy()?.decodedSha256,
-      }),
+      bootstrapInit(parameters, clientInstanceId, { held }),
     );
   } catch (error) {
     response = Promise.reject(error);
@@ -323,11 +323,44 @@ function postBootstrap(requested: BootstrapParameters): void {
   // A request no session adopts is never read; its failure is not an
   // unhandled rejection. The session that adopts it still sees the failure.
   response.catch(() => undefined);
-  (globalThis as unknown as Slot)[STARTED_BOOTSTRAP_SLOT] = Object.freeze({
-    parameters,
-    clientInstanceId,
-    response,
-  });
+  const started = Object.freeze({ parameters, clientInstanceId, response });
+  (globalThis as unknown as Slot)[STARTED_BOOTSTRAP_SLOT] = started;
+  void preloadArtifacts(started, held);
+}
+
+/**
+ * Has the browser download what the plan names while the page's scripts still
+ * load; the session's own request then takes that download. A session that has
+ * taken the slot asks for it itself, and the copy the page holds needs none.
+ */
+async function preloadArtifacts(
+  started: StartedBootstrap,
+  held: string | undefined,
+): Promise<void> {
+  const waiting = () =>
+    (globalThis as unknown as Slot)[STARTED_BOOTSTRAP_SLOT] === started;
+  try {
+    const answer = await started.response;
+    if (answer.status !== 200 || !waiting()) return;
+    const plan = (await answer.clone().json()) as {
+      readonly artifacts: readonly {
+        readonly decodedSha256: string;
+        readonly selectedRepresentation: { readonly downloadUrl: string };
+      }[];
+    };
+    if (!waiting()) return;
+    for (const { decodedSha256, selectedRepresentation } of plan.artifacts) {
+      if (decodedSha256 === held) continue;
+      const link = globalThis.document.createElement("link");
+      link.rel = "preload";
+      link.as = "fetch";
+      link.crossOrigin = "anonymous";
+      link.href = selectedRepresentation.downloadUrl;
+      globalThis.document.head.append(link);
+    }
+  } catch {
+    // The session reads the same answer and reports what is wrong with it.
+  }
 }
 
 /**

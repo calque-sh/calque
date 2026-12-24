@@ -334,7 +334,10 @@ until their graphs had loaded. Beside it, the page carries the client's
 parameters as
 `<script type="application/json" id="calque-bootstrap">{"requiredTables":[…],"memoryBudgetBytes":…}</script>`,
 with `<` written as `\u003c`; the backend still renders `calque-connection`
-with each response. The script sends nothing unless both elements are there
+with each response. Once the plan arrives, the starter also preloads the
+artifacts it names, unless the page holds a stored copy of them, so that the
+download does not wait for the page's scripts either; the client takes that
+download. The script sends nothing unless both elements are there
 and well formed, and it fills the same slot, so the page's first module can
 still call `startBootstrap`: with the slot full, that call sends nothing. A
 page with a Content-Security-Policy adds `BOOTSTRAP_START_SCRIPT_SHA256` to

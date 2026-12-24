@@ -81,6 +81,23 @@ const decodes = () => {
     return false;
   }
 };
+const preload = async (started, held) => {
+  try {
+    const answer = await started.response;
+    if (answer.status !== 200 || globalThis[slot] !== started) return;
+    const plan = await answer.clone().json();
+    if (globalThis[slot] !== started) return;
+    for (const { decodedSha256, selectedRepresentation } of plan.artifacts) {
+      if (held.includes(decodedSha256)) continue;
+      const link = document.createElement("link");
+      link.rel = "preload";
+      link.as = "fetch";
+      link.crossOrigin = "anonymous";
+      link.href = selectedRepresentation.downloadUrl;
+      document.head.append(link);
+    }
+  } catch {}
+};
 const start = () => {
   const connection = rendered("calque-connection");
   if (
@@ -185,6 +202,7 @@ const start = () => {
     deviceId: request.deviceId ?? device(),
   });
   const clientInstanceId = crypto.randomUUID();
+  const hints = held();
   performance.mark("calque:bootstrap:started");
   let response;
   try {
@@ -199,7 +217,7 @@ const start = () => {
       body: JSON.stringify({
         protocolVersion: parameters.protocolVersion,
         requiredTables: parameters.requiredTables,
-        cachedArtifactHints: held(),
+        cachedArtifactHints: hints,
         acceptedEncodings: parameters.acceptedEncodings,
         memoryBudgetBytes: parameters.memoryBudgetBytes,
         clientHeapReserveBytes: parameters.clientHeapReserveBytes,
@@ -211,10 +229,12 @@ const start = () => {
     response = Promise.reject(error);
   }
   response.catch(() => undefined);
-  globalThis[slot] = Object.freeze({ parameters, clientInstanceId, response });
+  const started = Object.freeze({ parameters, clientInstanceId, response });
+  globalThis[slot] = started;
+  void preload(started, hints);
 };
 start();`;
 
 /** `BOOTSTRAP_START_SCRIPT`'s hash, as a CSP `script-src` source. */
 export const BOOTSTRAP_START_SCRIPT_SHA256 =
-  "sha256-THi52J5kiSaA1Awv1rdUjvwKEsgokgWlVkVQjQb02p0=";
+  "sha256-7/SQRg8USD82WFvHxeYlHUONb2NKAfI0/iz/Z7eW090=";

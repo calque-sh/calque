@@ -451,6 +451,64 @@ describe("the engine worker runs queries beside its live requests", () => {
     await ask<"drop">({ type: "drop", mutationId: "m-joined" }).answer;
   }, 60_000);
 
+  test("a change to a column no query reads neither restarts a sort nor sends rows again", async () => {
+    const { state } = await ask<"state">({ type: "state" }).answer;
+    const seen = { projects: state.collectionGenerations.projects ?? -1 };
+    const rename = (mutationId: string, table: string, column: string) =>
+      ask<"mutate">({
+        type: "mutate",
+        mutationId,
+        operations: [
+          renameOperation(
+            table === "users" ? "user-1" : "project-0",
+            "other",
+            table,
+            column,
+          ),
+        ],
+      });
+    const again = () =>
+      ask<"frame">({
+        type: "frame",
+        members: [
+          { type: "query", specification: PROJECT_NAMES, seen },
+          { type: "query", specification: PROJECT_NAMES },
+        ],
+      }).answer;
+    const slug = await rename("m-slug", "projects", "slug").answer;
+    const unread = await again();
+    expect(unread.generations).toEqual(slug.state.collectionGenerations);
+    expect(unread.generations.projects).toBeGreaterThan(seen.projects);
+    expect(unread.results).toEqual([
+      null,
+      {
+        ok: true,
+        result: { columns: ["name"], rows: [["Alpha"], ["Beta"], ["Gamma"]] },
+      },
+    ]);
+
+    // A sort by name in flight while an email moves answers at that state.
+    const sort = ask<"window">({
+      type: "window",
+      specification: {
+        ...BY_NAME,
+        orderBy: [{ by: "id", direction: "desc" }],
+      },
+      window: { offset: 0, count: 1 },
+    });
+    await macrotask();
+    expect(answered).not.toContain(sort.id);
+    const written = await rename("m-email", "users", "email").answer;
+    expect((await sort.answer).generations).toEqual({
+      users: written.state.collectionGenerations.users,
+    });
+
+    await rename("m-name", "projects", "name").answer;
+    expect((await again()).results[0]).toMatchObject({ ok: true });
+    for (const mutationId of ["m-slug", "m-email", "m-name"])
+      await ask<"drop">({ type: "drop", mutationId }).answer;
+  }, 60_000);
+
   test("a cancelled query is never answered and gives back its share of the pool", async () => {
     const specification: QuerySpecification = {
       ...BY_NAME,
@@ -619,7 +677,7 @@ describe("the engine worker runs queries beside its live requests", () => {
       await ask<"drop">({ type: "drop", mutationId }).answer;
   }, 120_000);
 
-  test("a frame reads a member sent with `seen` only once a collection it names has moved past it", async () => {
+  test("a frame reads a member sent with `seen` only once a column it reads has moved past it", async () => {
     const { state } = await ask<"state">({ type: "state" }).answer;
     const projects = state.collectionGenerations.projects ?? -1;
     const held = await ask<"frame">({
