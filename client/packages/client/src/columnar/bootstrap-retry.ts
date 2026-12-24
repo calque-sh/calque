@@ -1,5 +1,6 @@
 import { SyncError } from "../error.js";
 import {
+  ArtifactPreparingError,
   AuthUnavailableError,
   MAX_PREPARING_WAIT_MS,
   UnavailableError,
@@ -59,7 +60,9 @@ export function retryDelayMs(
 export function laterMs(error: SyncError): number {
   return Math.max(
     4_000 + Math.random() * 2_000,
-    error instanceof UnavailableError ? error.retryAfterMs : 0,
+    error instanceof UnavailableError || error instanceof ArtifactPreparingError
+      ? error.retryAfterMs
+      : 0,
   );
 }
 

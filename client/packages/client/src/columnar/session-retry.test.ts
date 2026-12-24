@@ -381,6 +381,40 @@ describe("direct-columnar session", () => {
         await closed(made);
       });
 
+    for (const code of ["ARTIFACT_PREPARING", "SCHEMA_SUSPENDED"])
+      it(`loads once the server is done, however long it answers ${code}`, async () => {
+        let waiting = true;
+        const { client, requests } = makeAttemptedClient(
+          (inner) => async (input, init) =>
+            waiting && String(input).endsWith("/v1/bootstrap")
+              ? preparing(1, code)
+              : inner(input, init),
+        );
+        const statuses: string[] = [];
+        client.subscribe(() => {
+          const { state } = client.status;
+          if (statuses.at(-1) !== state) statuses.push(state);
+        });
+        for (let step = 0; step < 200; step += 1) {
+          if (client.status.state === "error") break;
+          await pass(1_000);
+        }
+        expect(client.status).toMatchObject({ error: { code } });
+        const asked = requests("/v1/bootstrap");
+        for (let step = 0; step < 60; step += 1) await pass(5_000);
+        expect(requests("/v1/bootstrap")).toBeGreaterThan(asked + 10);
+        expect(statuses).toEqual(["preparing", "error"]);
+
+        waiting = false;
+        for (let second = 0; second < 7; second += 1) await pass(1_000);
+        await vi.waitFor(() =>
+          expect(client.status).toEqual({ state: "ready" }),
+        );
+        expect(statuses).toEqual(["preparing", "error", "ready"]);
+        vi.useRealTimers();
+        await client.close();
+      });
+
     it("stops when the client closes", async () => {
       const made = await failed(cut);
       const asked = made.requests("/v1/bootstrap");

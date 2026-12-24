@@ -925,7 +925,8 @@ export class ColumnarSession {
       if (reported) {
         this.#retirePrevious();
         this.#settle(reported);
-        if (transient(reported)) void this.#loadLater(epoch, reported);
+        if (reported instanceof ArtifactPreparingError || transient(reported))
+          void this.#loadLater(epoch, reported);
       }
       return;
     }
@@ -944,9 +945,10 @@ export class ColumnarSession {
   }
 
   /**
-   * Loads again after an outage the load's own retries did not outlast. The
-   * status stays `error` until the load succeeds or meets another error, and
-   * `reset()`, `refresh()` and `close()` end the wait with the epoch.
+   * Loads again after an outage, or a preparation, that the load did not
+   * outlast. The status stays `error` until the load succeeds or meets another
+   * error, and `reset()`, `refresh()` and `close()` end the wait with the
+   * epoch.
    */
   async #loadLater(epoch: AbortSignal, reporting: SyncError): Promise<void> {
     await delay(laterMs(reporting), epoch);
@@ -1193,10 +1195,12 @@ export class ColumnarSession {
   /**
    * Requests the bootstrap plan, retrying a network failure or a server that
    * is away on `retryDelayMs`, and a `503 ARTIFACT_PREPARING` or
-   * `SCHEMA_SUSPENDED` on the server's `Retry-After`, up to `MAX_PREPARING_WAIT_MS` from the first such answer,
-   * while the status is `preparing`. The bound is wall time, because a server
-   * may hold each request open while it prepares. Any other answer is
-   * reported without a second request, and so is a failure when asking `once`.
+   * `SCHEMA_SUSPENDED` on the server's `Retry-After`, up to
+   * `MAX_PREPARING_WAIT_MS` from the first such answer, while the status is
+   * `preparing`. The bound is wall time, because a server may hold each
+   * request open while it prepares. Any other answer is reported without a
+   * second request, and so is a failure while the session is `reporting` one:
+   * a preparation it already reported does not go back to `preparing`.
    */
   async #requestPlan(
     bearerToken: string,
@@ -1204,14 +1208,14 @@ export class ColumnarSession {
     epoch: AbortSignal,
     adopted: Promise<Response> | undefined,
     newestCut: boolean,
-    once: boolean,
+    reporting: SyncError | undefined,
   ): Promise<BootstrapPlan> {
     let preparingSince: number | undefined;
     let failingSince: number | undefined;
     // An adopted request is the first attempt; every later one is the
     // session's own.
     let first = adopted;
-    for (let attempt = once ? Infinity : 0; ;) {
+    for (let attempt = reporting ? Infinity : 0; ;) {
       try {
         const response = first;
         first = undefined;
@@ -1232,6 +1236,7 @@ export class ColumnarSession {
         });
       } catch (error) {
         if (error instanceof ArtifactPreparingError) {
+          if (reporting instanceof ArtifactPreparingError) throw error;
           // The server's schedule, not an attempt of ours: waiting out an
           // artifact the server is publishing does not consume the budget for
           // a service that is not answering at all.
@@ -1337,7 +1342,7 @@ export class ColumnarSession {
         epoch,
         adopted,
         retry?.exhaustedCut !== undefined,
-        reporting !== undefined,
+        reporting,
       );
     };
     const answered = reporting ? await request() : undefined;

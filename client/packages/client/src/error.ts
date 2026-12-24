@@ -115,8 +115,8 @@ export type SyncErrorCode =
    * The source's live schema no longer binds the server's configuration, so
    * the server answers the bootstrap `503 SCHEMA_SUSPENDED` until it does
    * again. The client waits it out on the server's schedule as it waits out
-   * `ARTIFACT_PREPARING` and reports it only when the wait would pass 120 s.
-   * Recovery `retry`.
+   * `ARTIFACT_PREPARING`, reports it when the wait would pass 120 s, and goes
+   * on asking. Recovery `retry`.
    */
   | "SCHEMA_SUSPENDED"
   /**

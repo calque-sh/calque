@@ -1172,7 +1172,8 @@ up to `--tenant-hold-open-seconds`, 25 by default, below the 30 s at which
 common proxies close an idle request, and a second request for the same
 tenant waits on the same preparation. A preparation that takes longer is
 answered `503` `ARTIFACT_PREPARING` with `Retry-After: 1`; the client reports
-the `preparing` status and asks again, for up to two minutes. A tenant with
+the `preparing` status and asks again. After two minutes it reports `error`,
+and goes on asking every 4 to 6 s until the tenant is prepared. A tenant with
 no rows gets an empty working set. A tenant larger than `--max-tenant-bytes`
 decoded, 1,280 MiB by default, is refused with `422` `CAPACITY_EXCEEDED` and
 is not built in part. A bootstrap that waits on its tenant's preparation
