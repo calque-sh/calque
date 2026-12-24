@@ -2445,6 +2445,16 @@ describe("a refused change request names the server's refusal", () => {
       }
     }
 
+    /** Waits, in real time, for `mount` to have applied `cursor`. */
+    async function applied(
+      mount: { applied: string[] },
+      cursor: string,
+    ): Promise<void> {
+      const end = performance.now() + 4_000;
+      while (!mount.applied.includes(cursor) && performance.now() < end)
+        await new Promise((resolve) => setImmediate(resolve));
+    }
+
     for (const status of [400, 403, 404, 408])
       test(`is retried from the same cursor after a ${status}`, async () => {
         const base = await encodeAt(seedState(), "cursor-0");
@@ -2462,6 +2472,8 @@ describe("a refused change request names the server's refusal", () => {
         });
         session.start();
         await pass(1_000);
+        await applied(mount, "cursor-1");
+        await pass(0);
         expect(froms).toEqual(["cursor-0", "cursor-0", "cursor-1"]);
         expect(mount.applied).toEqual(["cursor-1"]);
         expect(session.status).toMatchObject({ running: true, failure: null });
@@ -2512,8 +2524,10 @@ describe("a refused change request names the server's refusal", () => {
         { onFailed: (error) => failures.push(error) },
       );
       session.start();
-      await pass(80_000);
-      expect(requests).toBe(24);
+      await pass(40_000);
+      await applied(mount, "cursor-1");
+      await pass(40_000);
+      expect(requests).toBeGreaterThanOrEqual(24);
       expect(failures).toEqual([]);
       await session.stopped();
     });

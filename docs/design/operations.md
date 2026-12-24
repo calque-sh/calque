@@ -480,7 +480,8 @@ may have committed, and calls `auth()`. A grant of the new generation rebuilds
 the session from the new generation's artifact, which the fence starts
 publishing; the status is `preparing` until it is ready. Narrowing a
 principal's access is this case, with a grant that carries fewer commands. If
-`auth()` throws, if the server refuses what it returned, or if the rebuild
+`auth()` throws or has not settled for 30 s, if the server refuses what it
+returned, or if the rebuild
 fails for any other reason, the status becomes
 `{ state: "locked", reason: "revoked" }` and `reset()` is the only way out.
 
@@ -791,6 +792,9 @@ A page whose load outlasts those retries shows `error` and asks for a plan
 again every 4 to 6 s, or as `Retry-After` asks, with a fresh `auth()` each
 time, until the server answers. Expect that traffic from every open page after
 a long outage.
+An application's `auth()` that rejects, or has not settled for 30 s, is asked
+again on the same schedule. A page that already shows rows keeps them and asks
+until their grant ends, then locks with `reason: "expired"`.
 A source that is behind still serves them from the canonical
 log at the log's own cursor: a refusal would not make the client current,
 only add its retry delay to the lag.

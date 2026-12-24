@@ -23,6 +23,7 @@ import {
   terminal,
   type MutationTarget,
 } from "./mutation-tracking.js";
+import { AuthUnavailableError } from "../transport.js";
 import { cancelled } from "./session-errors.js";
 
 type Send = () => Promise<MutationResult>;
@@ -30,7 +31,7 @@ type Send = () => Promise<MutationResult>;
 export interface ResubmittableMutation<Mount> {
   readonly activation: Mount;
   readonly target: MutationTarget;
-  /** A retry needs fresh credentials even though the mutation ID stays the same. */
+  /** Each attempt takes fresh credentials though the mutation ID stays the same. */
   readonly prepare: () => Promise<Send>;
 }
 
@@ -54,6 +55,8 @@ export class MutationTracker<Mount> {
   #closed: SyncError | undefined;
   readonly #statuses = new Map<string, MutationStatus>();
   readonly #settling = new Map<string, Promise<MutationAccepted>>();
+  /** The writes on the page that no request has carried yet. */
+  readonly #unsent = new Set<string>();
   /** Ends the wait before each automatic resend on an echo or `retryMutation`. */
   readonly #resendNow = new Map<string, () => void>();
   readonly #listeners = new Map<string, ObserverRegistry<true>>();
@@ -105,12 +108,12 @@ export class MutationTracker<Mount> {
   }
 
   submitting(target: MutationTarget): void {
+    this.#unsent.add(target.mutationId);
     this.#publish({ ...target, state: "submitting" });
   }
 
-  submit(attempt: MutationAttempt<Mount>): Promise<MutationAccepted> {
-    const { mutationId } = attempt.target;
-    return this.#track(mutationId, attempt);
+  submit(write: ResubmittableMutation<Mount>): Promise<MutationAccepted> {
+    return this.#track(write.target.mutationId, write);
   }
 
   /** A manual retry wakes any automatic resend and joins the same call. */
@@ -153,7 +156,17 @@ export class MutationTracker<Mount> {
       )
         continue;
       this.#settling.delete(mutationId);
-      this.#withoutRetry(status, message);
+      if (this.#unsent.delete(mutationId))
+        this.#publish({
+          ...mutationTarget(status),
+          state: "rejected",
+          result: {
+            mutationId,
+            state: "rejected",
+            message: "the session ended or rebuilt before this write was sent",
+          },
+        });
+      else this.#withoutRetry(status, message);
     }
   }
 
@@ -189,11 +202,12 @@ export class MutationTracker<Mount> {
 
   #track(
     mutationId: string,
-    first?: MutationAttempt<Mount>,
+    first?: ResubmittableMutation<Mount>,
   ): Promise<MutationAccepted> {
     const settling = this.#submitUntilDecided(mutationId, first);
     this.#settling.set(mutationId, settling);
     const forget = () => {
+      this.#unsent.delete(mutationId);
       if (this.#settling.get(mutationId) === settling) {
         this.#settling.delete(mutationId);
         this.#trimStatuses();
@@ -205,17 +219,18 @@ export class MutationTracker<Mount> {
 
   async #submitUntilDecided(
     mutationId: string,
-    first?: MutationAttempt<Mount>,
+    first?: ResubmittableMutation<Mount>,
   ): Promise<MutationAccepted> {
     const { count, delayMs } = this.#session.mutationResends;
-    let attempt = first ?? (await this.#prepareResend(mutationId, false));
+    let write = first ?? (await this.#undecided(mutationId, false));
+    let sent = first === undefined;
     for (let resend = 0; ; resend++) {
-      if (!("send" in attempt)) return attempt;
-      // Publishing "submitting" can synchronously reset or close the client.
-      if (this.#session.active() !== attempt.activation)
-        throw cancelled("mutation", attempt === first ? "retry" : "none");
+      if (!("prepare" in write)) return write;
       let delay: number;
       try {
+        const attempt = await this.#prepare(write, sent, resend >= count);
+        if (!("send" in attempt)) return attempt;
+        sent = true;
         const result = await this.#send(attempt);
         if (result.state !== "retryable") return result;
         if (resend >= count)
@@ -245,15 +260,71 @@ export class MutationTracker<Mount> {
           throw error;
         delay = delayMs * 2 ** resend;
       }
-      await this.#waitToResend(attempt.activation, mutationId, delay);
-      attempt = await this.#prepareResend(mutationId, true);
+      await this.#waitToResend(write.activation, mutationId, delay);
+      if (!sent) continue;
+      this.#assertStanding(write.activation, mutationId);
+      write = await this.#undecided(mutationId, true);
     }
   }
 
-  async #prepareResend(
+  /**
+   * Takes the grant of one attempt. Without one, a write no request has
+   * carried did not commit: it is asked for again, and past the `last` attempt
+   * the write is refused, which removes it from the page. One a request has
+   * carried stays undecided.
+   */
+  async #prepare(
+    write: ResubmittableMutation<Mount>,
+    sent: boolean,
+    last: boolean,
+  ): Promise<MutationAccepted | MutationAttempt<Mount>> {
+    const { activation, target } = write;
+    const { mutationId } = target;
+    // Publishing "submitting" can synchronously reset or close the client.
+    const assertActive = (): void => {
+      if (this.#session.active() !== activation)
+        throw cancelled("mutation", sent ? "none" : "retry");
+    };
+    assertActive();
+    let send: Send;
+    try {
+      send = await write.prepare();
+    } catch (error) {
+      assertActive();
+      const confirmed = this.#confirmed(mutationId);
+      if (confirmed) return confirmed;
+      const cause = error instanceof Error ? error.message : String(error);
+      if (sent || (!last && error instanceof AuthUnavailableError))
+        throw new MutationSubmissionError(
+          mutationId,
+          "MUTATION_AMBIGUOUS",
+          `the mutation may have committed, and was not sent again: ${cause}`,
+          { cause: error },
+        );
+      const refusal = new MutationSubmissionError(
+        mutationId,
+        "MUTATION_REJECTED",
+        `the mutation was not sent: ${cause}`,
+        { cause: error },
+      );
+      return { ...write, send: () => Promise.reject(refusal) };
+    }
+    assertActive();
+    if (sent) {
+      // The echo can arrive during credential refresh. Never reopen that write.
+      const confirmed = this.#confirmed(mutationId);
+      if (confirmed) return confirmed;
+      this.#publish({ ...target, state: "submitting" });
+      assertActive();
+    }
+    this.#unsent.delete(mutationId);
+    return { ...write, send };
+  }
+
+  async #undecided(
     mutationId: string,
     automatic: boolean,
-  ): Promise<MutationAccepted | MutationAttempt<Mount>> {
+  ): Promise<MutationAccepted | ResubmittableMutation<Mount>> {
     const accepted = this.#confirmed(mutationId);
     if (accepted) return accepted;
     const resubmittable = this.#resubmittable.get(mutationId);
@@ -281,14 +352,7 @@ export class MutationTracker<Mount> {
         `mutation ${mutationId} was submitted before the current activation`,
         { recovery: "none" },
       );
-    const send = await resubmittable.prepare();
-    if (this.#session.active() !== activation)
-      throw cancelled("mutation", "none");
-    // The echo can arrive during credential refresh. Never reopen that write.
-    const confirmed = this.#confirmed(mutationId);
-    if (confirmed) return confirmed;
-    this.submitting(resubmittable.target);
-    return { ...resubmittable, send };
+    return resubmittable;
   }
 
   async #waitToResend(
@@ -310,6 +374,9 @@ export class MutationTracker<Mount> {
         signal.addEventListener("abort", done, { once: true });
         this.#resendNow.set(mutationId, done);
       });
+  }
+
+  #assertStanding(activation: Mount, mutationId: string): void {
     if (this.#session.active() !== activation && !this.#confirmed(mutationId))
       throw new MutationSubmissionError(
         mutationId,

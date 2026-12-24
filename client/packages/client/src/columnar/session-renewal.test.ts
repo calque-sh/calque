@@ -412,6 +412,24 @@ describe("a session renews its plan before it expires", () => {
     await close(made);
   });
 
+  it("asks again when auth() has not settled for 30 seconds", async () => {
+    let calls = 0;
+    const auth = vi.fn(() => {
+      calls += 1;
+      return calls === 2
+        ? new Promise<never>(() => undefined)
+        : { bearerToken: "token" };
+    });
+    const made = makeRenewingClient(renewing, acceptedResponder, { auth });
+    await ready(made);
+    await vi.advanceTimersByTimeAsync(10 * MINUTE);
+    await until(() => auth.mock.calls.length === 2, "the silent auth()");
+    await vi.advanceTimersByTimeAsync(31_000);
+    await until(() => marks("plan:renewed") === 1, "the retried renewal");
+    expect(made.client.status).toEqual({ state: "ready" });
+    await close(made);
+  });
+
   it("refuses a renewal plan that does not continue the mount", async () => {
     const made = makeRenewingClient((request, count) =>
       json(renewedPlan(count, `${request.residentCursor}-elsewhere`)),

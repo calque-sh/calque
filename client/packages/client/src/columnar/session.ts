@@ -30,7 +30,7 @@ import {
 
 import { isAbortSignalAborted } from "../abort-signal.js";
 import type { SealedSyncClientOptions } from "../client-options.js";
-import type { SyncPublication, SyncStatus } from "../client.js";
+import type { SyncAuth, SyncPublication, SyncStatus } from "../client.js";
 import { SyncError } from "../error.js";
 import {
   commandInputJson,
@@ -76,6 +76,8 @@ import {
 import {
   ArtifactPreparingError,
   ArtifactCapabilityError,
+  AuthUnavailableError,
+  MAX_AUTH_WAIT_MS,
   MAX_PREPARING_WAIT_MS,
   artifactTransportProfile,
   DIRECT_COLUMNAR_ARTIFACT_MEDIA_TYPE,
@@ -83,7 +85,7 @@ import {
   mutationOutcomeResult,
   readBootstrapPlan,
   requestBootstrapPlan,
-  sealAuthSnapshot,
+  requestGrant,
   submitMutationBatch,
 } from "../transport.js";
 import type { BootstrapPlan, PlanArtifact } from "../plan.js";
@@ -228,6 +230,8 @@ export class ColumnarSession {
    * rather than reporting an error an application might retry.
    */
   #recovering: AuthorizationRecovery | undefined;
+  /** When the grant of the rows a rebuild left on the page ends. */
+  #heldUntil: number | undefined;
 
   constructor(
     options: SealedSyncClientOptions,
@@ -340,6 +344,8 @@ export class ColumnarSession {
     const epoch = this.#nextEpoch();
     const previous = this.#activation;
     this.#activation = undefined;
+    this.#heldUntil =
+      reason === "reset" ? undefined : previous?.grant.expiresAt;
     if (
       previous &&
       reason === "snapshot" &&
@@ -614,7 +620,7 @@ export class ColumnarSession {
         // Fresh credentials, and the scope token of the plan in force, which
         // a renewal may have replaced since the attempt before.
         prepare: async () => {
-          const { bearerToken } = sealAuthSnapshot(await this.#options.auth());
+          const { bearerToken } = await requestGrant(this.#options.auth);
           return async () =>
             mutationOutcomeResult(
               await submitMutationBatch({
@@ -708,8 +714,8 @@ export class ColumnarSession {
   /**
    * Applies one mutation to the overlay, nudges the change stream so the poll
    * in flight restarts carrying the new pending id unless that stream
-   * acknowledges the write unnamed, then submits it. Only the canonical echo
-   * confirms it.
+   * acknowledges the write unnamed, then takes a grant and submits it. Only
+   * the canonical echo confirms it.
    */
   async #mutate(
     written: ResubmittableMutation<Activation>,
@@ -717,8 +723,6 @@ export class ColumnarSession {
   ): Promise<MutationAccepted> {
     const { activation, target } = written;
     const { mutationId } = target;
-    const send = await written.prepare();
-    if (this.#activation !== activation) throw cancelled("mutation");
     let applied: { readonly state: ColumnarMountState };
     this.#applying += 1;
     try {
@@ -736,7 +740,7 @@ export class ColumnarSession {
     this.#queries.rerun(activation);
     if (target.command === undefined) activation.live?.nudgeForWrite();
     else activation.live?.nudge();
-    return this.mutations.submit({ ...written, send });
+    return this.mutations.submit(written);
   }
 
   async #dropMutation(
@@ -1137,9 +1141,9 @@ export class ColumnarSession {
    * later change request and write sends.
    */
   async #renew(activation: Activation, signal: AbortSignal): Promise<void> {
-    let auth: ReturnType<typeof sealAuthSnapshot>;
+    let auth: SyncAuth;
     try {
-      auth = sealAuthSnapshot(await this.#options.auth());
+      auth = await requestGrant(this.#options.auth);
     } catch (error) {
       // The application's own grant endpoint may answer by the next attempt.
       throw new SyncError(
@@ -1255,6 +1259,48 @@ export class ColumnarSession {
   }
 
   /**
+   * A grant for one load. An `auth()` that gives none is asked again: on the
+   * bootstrap's schedule by a load with no rows at stake, and until their
+   * grant ends by a rebuild whose rows are still on the page, which then
+   * locks. A grant the server ended, by expiry or revocation, holds nothing,
+   * so `auth()` has one call to replace it.
+   */
+  async #grant(epoch: AbortSignal, once: boolean): Promise<SyncAuth> {
+    const heldUntil = this.#heldUntil;
+    const final =
+      once ||
+      this.#recovering !== undefined ||
+      (heldUntil !== undefined && heldUntil <= Date.now());
+    let waitMs = MAX_AUTH_WAIT_MS;
+    let failingSince: number | undefined;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await requestGrant(this.#options.auth, waitMs);
+      } catch (error) {
+        epoch.throwIfAborted();
+        if (final || !(error instanceof AuthUnavailableError)) throw error;
+        failingSince ??= Date.now();
+        let delayMs = retryDelayMs(error, attempt, failingSince);
+        if (heldUntil !== undefined)
+          delayMs = Math.min(
+            delayMs ?? laterMs(error),
+            Math.max(0, heldUntil - Date.now()),
+          );
+        if (delayMs === undefined) throw error;
+        await delay(delayMs, epoch);
+        epoch.throwIfAborted();
+        if (heldUntil !== undefined) {
+          waitMs = Math.min(MAX_AUTH_WAIT_MS, heldUntil - Date.now());
+          if (waitMs <= 0) {
+            this.#recovering = "expired";
+            throw error;
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * One load, from `auth()` to a mount on the plan's fence. One that starts
    * while the session is `reporting` an outage asks for the plan once, starts
    * its workers only for a server that answers, and takes a failing `auth()`
@@ -1268,18 +1314,16 @@ export class ColumnarSession {
     const started = this.#started;
     this.#started = undefined;
     mark("activate");
-    let auth: ReturnType<typeof sealAuthSnapshot>;
+    let auth: SyncAuth;
     let transport: ReturnType<typeof artifactTransportProfile>;
     let adopted: Promise<Response> | undefined;
     try {
       transport = artifactTransportProfile();
-      let grant: unknown;
       try {
-        grant = await this.#options.auth();
+        auth = await this.#grant(epoch, reporting !== undefined);
       } catch (error) {
-        throw reporting ?? error;
+        throw reporting && transient(error) ? reporting : error;
       }
-      auth = sealAuthSnapshot(grant);
       epoch.throwIfAborted();
       adopted = this.#adopt(started, auth.bearerToken, transport);
     } finally {

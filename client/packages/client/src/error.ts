@@ -57,8 +57,9 @@ export type SyncErrorCode =
    */
   | "INTEGRITY_FAILED"
   /**
-   * A failure the client does not classify, such as `auth()` throwing; the
-   * message carries the cause. Recovery `reset`.
+   * A failure the client does not classify, or `auth()` throwing or taking
+   * more than 30 seconds; the message carries the cause. The client goes on
+   * calling an `auth()` that failed. Recovery `reset`.
    */
   | "INTERNAL_ERROR"
   /**
@@ -161,8 +162,9 @@ export type SyncErrorCode =
   /**
    * The mutation was refused and nothing committed: the server found its
    * input invalid or the grant does not allow it, the server answered 400,
-   * 404 or 422, the client could not apply it locally, or `retryMutation`
-   * found nothing to resend. The page dropped its optimistic change.
+   * 404 or 422, the client could not apply it locally, `auth()` gave no grant
+   * to send it with, or `retryMutation` found nothing to resend. The page
+   * dropped its optimistic change.
    * Recovery `none`.
    */
   | "MUTATION_REJECTED";

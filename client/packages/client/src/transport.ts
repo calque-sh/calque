@@ -721,6 +721,39 @@ export class InvalidSyncAuthError extends Error {
   }
 }
 
+/** `auth()` rejected or did not settle, which most often is the network. */
+export class AuthUnavailableError extends SyncError {
+  constructor(cause: unknown) {
+    super(
+      "INTERNAL_ERROR",
+      "sync",
+      "reset",
+      `auth() failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+      { cause },
+    );
+  }
+}
+
+/**
+ * How long `auth()` may take: several times what a slow token endpoint needs,
+ * and short enough to ask it again before a renewal's plan expires.
+ */
+export const MAX_AUTH_WAIT_MS = 30_000;
+
+/** Asks the application for a grant; a call given up on is not listened to. */
+export async function requestGrant(
+  auth: () => SyncAuth | Promise<SyncAuth>,
+  waitMs = MAX_AUTH_WAIT_MS,
+): Promise<SyncAuth> {
+  let grant: unknown;
+  try {
+    grant = await unlessSilent(Promise.resolve(auth()), waitMs);
+  } catch (error) {
+    throw new AuthUnavailableError(error);
+  }
+  return sealAuthSnapshot(grant);
+}
+
 export function sealAuthSnapshot(value: unknown): SyncAuth {
   if (
     value === null ||

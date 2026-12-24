@@ -41,7 +41,9 @@ export interface SyncClientOptions<
   /**
    * Returns the grant the client presents. Called before each mount (at
    * creation, on `reset()` and on every rebuild) and before each mutation, so
-   * return the newest grant the application holds.
+   * return the newest grant the application holds. A call that rejects, or
+   * takes more than 30 seconds, is made again, so reject instead of waiting
+   * for a person to sign in, and call `reset()` once they have.
    */
   readonly auth: () => SyncAuth | Promise<SyncAuth>;
   /** The `schema` the generated `calque.generated.ts` exports. */
@@ -138,7 +140,8 @@ export type SyncStatus =
    * The application's authorization no longer admits this session, and the
    * session will not try again on its own. `revoked`: a revocation barrier
    * retired the grant's generation and the rebuild from `auth()` failed.
-   * `expired`: the grant expired and the same rebuild failed. Every
+   * `expired`: the grant expired and the same rebuild failed, or `auth()`
+   * gave a rebuild no new grant before the old one ended. Every
    * subscription publishes `error`, queries reject and pending mutations are
    * cancelled. `reset()` is the only way out.
    */

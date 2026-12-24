@@ -39,9 +39,10 @@ function session(resends = 0) {
     prepare,
     ready,
     submit(send: () => Promise<MutationResult>) {
-      const attempt = { activation, target, prepare, send };
+      prepare.mockResolvedValueOnce(send as () => Promise<typeof accepted>);
+      const write = { activation, target, prepare };
       tracker.submitting(target);
-      return tracker.submit(attempt);
+      return tracker.submit(write);
     },
     reset() {
       activation++;
@@ -58,13 +59,14 @@ describe("mutation reconciliation", () => {
     tracker.subscribeAll(({ state }) => states.push(state));
     const reply = Promise.withResolvers<MutationResult>();
     const write = submit(() => reply.promise);
+    await Promise.resolve();
     held.add(mutationId);
     reply.reject(new Error("lost response"));
     await expect(write).resolves.toMatchObject({ state: "already_canonical" });
     await expect(tracker.retry(mutationId)).resolves.toMatchObject({
       state: "already_canonical",
     });
-    expect(prepare).not.toHaveBeenCalled();
+    expect(prepare).toHaveBeenCalledOnce();
     expect(states).toEqual(["submitting"]);
     expect(tracker.hasPending).toBe(true);
     held.clear();
@@ -84,7 +86,7 @@ describe("mutation reconciliation", () => {
       expect(tracker.status(mutationId)?.state).toBe("ambiguous");
       const retry = tracker.retry(mutationId);
       expect(await Promise.all([write, retry])).toEqual([accepted, accepted]);
-      expect(prepare).toHaveBeenCalledOnce();
+      expect(prepare).toHaveBeenCalledTimes(2);
       expect(vi.getTimerCount()).toBe(0);
       expect(tracker.hasPending).toBe(true);
       tracker.confirm(mutationId);
@@ -120,7 +122,7 @@ describe("mutation reconciliation", () => {
       await expect(tracker.retry(mutationId)).rejects.toMatchObject({
         code: "MUTATION_REJECTED",
       });
-      expect(prepare).not.toHaveBeenCalled();
+      expect(prepare).toHaveBeenCalledOnce();
     },
   );
 
@@ -128,6 +130,7 @@ describe("mutation reconciliation", () => {
     const { submit, tracker, reset, drop } = session();
     const reply = Promise.withResolvers<MutationResult>();
     const write = submit(() => reply.promise);
+    await Promise.resolve();
     reset();
     const abandoned = tracker.status(mutationId);
     const refusal = new MutationSubmissionError(
@@ -139,6 +142,39 @@ describe("mutation reconciliation", () => {
     await expect(write).rejects.toBe(refusal);
     expect(tracker.status(mutationId)).toBe(abandoned);
     expect(drop).not.toHaveBeenCalled();
+  });
+
+  it("reports a resent write's echo that arrives while its grant fails", async () => {
+    const { tracker, submit, prepare } = session();
+    await expect(
+      submit(async () => {
+        throw new Error("lost response");
+      }),
+    ).rejects.toMatchObject({ recovery: "retry" });
+    prepare.mockImplementationOnce(async () => {
+      tracker.confirm(mutationId);
+      throw new Error("no grant");
+    });
+    await expect(tracker.retry(mutationId)).resolves.toMatchObject({
+      state: "already_canonical",
+    });
+    expect(tracker.status(mutationId)?.state).toBe("canonical");
+  });
+
+  it("offers no retry of a resend whose grant fails after a reset", async () => {
+    const { tracker, submit, prepare, reset } = session();
+    await expect(
+      submit(async () => {
+        throw new Error("lost response");
+      }),
+    ).rejects.toMatchObject({ recovery: "retry" });
+    prepare.mockImplementationOnce(async () => {
+      reset();
+      throw new Error("no grant");
+    });
+    await expect(tracker.retry(mutationId)).rejects.toMatchObject({
+      recovery: "none",
+    });
   });
 
   it("cancels the POST if a submitting listener resets the session", async () => {
@@ -155,6 +191,7 @@ describe("mutation reconciliation", () => {
     const { submit, tracker, reset } = session();
     const reply = Promise.withResolvers<MutationResult>();
     const write = submit(() => reply.promise);
+    await Promise.resolve();
     reset();
     const retry = tracker.retry(mutationId);
     reply.resolve(accepted);
@@ -180,7 +217,7 @@ describe("mutation reconciliation", () => {
       code: "MUTATION_AMBIGUOUS",
       recovery: "none",
     });
-    expect(prepare).not.toHaveBeenCalled();
+    expect(prepare).toHaveBeenCalledOnce();
   });
 
   it("refuses retries after close even for an already confirmed write", async () => {

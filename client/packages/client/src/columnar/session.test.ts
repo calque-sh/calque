@@ -1682,7 +1682,114 @@ describe("direct-columnar session", () => {
     await client.close();
   });
 
-  it("cancels a mutation whose auth() a reset overtook before it reaches an engine", async () => {
+  describe("a write whose auth() has not answered", () => {
+    /** A ready page whose `auth()` answers with `later` after the load. */
+    async function ready(
+      later: () => unknown,
+      mutationFetch: typeof fetch = acceptedResponder,
+    ) {
+      let loaded = false;
+      const auth = vi.fn(() => (loaded ? later() : { bearerToken: "token" }));
+      const made = makeClient(plan(), undefined, mutationFetch, undefined, {
+        auth,
+        automaticMutationResends: 2,
+        mutationResendDelayMs: 1,
+      });
+      expect(await settled(made.client)).toEqual({ state: "ready" });
+      loaded = true;
+      auth.mockClear();
+      const sent = (type: string) =>
+        made.worker.requests.filter((request) => request.type === type).length;
+      const posts = () =>
+        made.fetcher.mock.calls.filter(([input]) =>
+          String(input).endsWith("/v1/mutations"),
+        ).length;
+      const states: string[] = [];
+      made.client.subscribeMutations(({ state }) => states.push(state));
+      const write = made.client.db.events
+        .update({ id: 1n }, { level: "warn" })
+        .then(
+          (accepted) => accepted as unknown,
+          (error: unknown) => error,
+        );
+      return { ...made, auth, sent, posts, states, write };
+    }
+
+    const unreachable = (): never => {
+      throw new TypeError("Failed to fetch");
+    };
+
+    it("is on the page before it, and sent once it answers", async () => {
+      const grant = Promise.withResolvers<{ bearerToken: string }>();
+      const { client, auth, sent, posts, states, write } = await ready(
+        () => grant.promise,
+      );
+      await until(() => auth.mock.calls.length === 1, "the write's auth()");
+      expect(sent("mutate")).toBe(1);
+      expect(states).toEqual(["submitting"]);
+      expect(posts()).toBe(0);
+      grant.resolve({ bearerToken: "token" });
+      expect(await write).toMatchObject({ state: "awaiting_canonical_echo" });
+      expect(posts()).toBe(1);
+      await client.close();
+    });
+
+    it("is sent after an auth() that failed once", async () => {
+      let calls = 0;
+      const { client, sent, posts, states, write } = await ready(() =>
+        (calls += 1) === 1 ? unreachable() : { bearerToken: "token" },
+      );
+      expect(await write).toMatchObject({ state: "awaiting_canonical_echo" });
+      expect(states).toEqual(["submitting", "awaiting_canonical_echo"]);
+      expect([sent("mutate"), sent("drop"), posts()]).toEqual([1, 0, 1]);
+      await client.close();
+    });
+
+    for (const [name, later, calls, message] of [
+      ["keeps failing", unreachable, 3, "Failed to fetch"],
+      [
+        "answers with a malformed grant",
+        () => ({ bearerToken: "" }),
+        1,
+        "auth() bearerToken must be a non-empty string",
+      ],
+    ] as const)
+      it(`leaves the page, never sent, when auth() ${name}`, async () => {
+        const { client, auth, sent, posts, states, write } = await ready(later);
+        const error = await write;
+        expect(error).toMatchObject({
+          name: "MutationSubmissionError",
+          code: "MUTATION_REJECTED",
+        });
+        expect((error as Error).message).toContain(message);
+        expect((error as Error).message).toContain("was not sent");
+        expect(auth).toHaveBeenCalledTimes(calls);
+        expect([sent("mutate"), sent("drop"), posts()]).toEqual([1, 1, 0]);
+        expect(states).toEqual(["submitting", "rejected"]);
+        expect(client.status).toEqual({ state: "ready" });
+        await client.close();
+      });
+
+    it("stays undecided when auth() fails after a send whose answer was lost", async () => {
+      let calls = 0;
+      const { client, auth, sent, posts, write } = await ready(
+        () => ((calls += 1) === 1 ? { bearerToken: "token" } : unreachable()),
+        unreachable,
+      );
+      const error = await write;
+      // The first send may have committed, so the write keeps its place.
+      expect(error).toMatchObject({
+        name: "MutationSubmissionError",
+        code: "MUTATION_AMBIGUOUS",
+        recovery: "retry",
+      });
+      expect(auth).toHaveBeenCalledTimes(3);
+      expect([sent("mutate"), sent("drop"), posts()]).toEqual([1, 0, 1]);
+      await client.close();
+    });
+  });
+
+  it("withdraws a write a reset overtook while its auth() was out, and never sends it", async () => {
     const held = Promise.withResolvers<{ bearerToken: string }>();
     let auths = 0;
     const { client, worker, fetcher } = makeClient(
@@ -1697,11 +1804,18 @@ describe("direct-columnar session", () => {
     );
     expect(await settled(client)).toEqual({ state: "ready" });
     const write = client.db.events.update({ id: 1n }, { level: "warn" });
+    const states: string[] = [];
+    client.subscribeMutations(({ state }) => states.push(state));
     await until(() => auths === 2, "the mutation's auth()");
+    expect(worker.requests.some(({ type }) => type === "mutate")).toBe(true);
     await client.reset();
     held.resolve({ bearerToken: "token" });
-    await expect(write).rejects.toMatchObject({ code: "CANCELLED" });
-    expect(worker.requests.some(({ type }) => type === "mutate")).toBe(false);
+    await expect(write).rejects.toMatchObject({
+      code: "CANCELLED",
+      recovery: "retry",
+    });
+    // Nothing left the page, so no status says it may have committed.
+    expect(states).toEqual(["submitting", "rejected"]);
     expect(
       fetcher.mock.calls.some(([input]) =>
         String(input).endsWith("/v1/mutations"),

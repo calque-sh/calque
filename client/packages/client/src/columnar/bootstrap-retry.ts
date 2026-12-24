@@ -1,5 +1,9 @@
 import { SyncError } from "../error.js";
-import { MAX_PREPARING_WAIT_MS, UnavailableError } from "../transport.js";
+import {
+  AuthUnavailableError,
+  MAX_PREPARING_WAIT_MS,
+  UnavailableError,
+} from "../transport.js";
 
 /**
  * Delays before a bootstrap or an artifact download is asked for again. Every
@@ -11,12 +15,14 @@ const RETRY_DELAYS_MS: readonly number[] = [
 ];
 
 /**
- * Whether `error` passes by itself: the network cut the request, or the
- * server, or a proxy in front of it, answered that it is away for now.
+ * Whether `error` passes by itself: the network cut the request, the server,
+ * or a proxy in front of it, answered that it is away for now, or `auth()`
+ * gave nothing.
  */
 export function transient(error: unknown): error is SyncError {
   return (
     error instanceof UnavailableError ||
+    error instanceof AuthUnavailableError ||
     (error instanceof SyncError &&
       error.code === "NETWORK_ERROR" &&
       error.scope === "sync")

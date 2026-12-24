@@ -4,8 +4,11 @@ import { eq } from "../facade/predicates.js";
 import {
   controllableLongPoll,
   makeAttemptedClient,
+  FakeRowStore,
   makeClient,
+  makeRebuildableClient,
   plan,
+  planAt,
   settled,
   until,
 } from "./session.fixture.js";
@@ -387,6 +390,258 @@ describe("direct-columnar session", () => {
         expect(made.requests("/v1/bootstrap")).toBe(asked);
         await closed(made);
       });
+  });
+
+  describe("an auth() that gives no grant", () => {
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    const MINUTE = 60_000;
+    const token = { bearerToken: "token" };
+    const unreachable = (): never => {
+      throw new TypeError("Failed to fetch");
+    };
+    const silent = () => new Promise<never>(() => undefined);
+
+    async function passSeconds(seconds: number): Promise<void> {
+      for (let second = 0; second < seconds; second += 1) await pass(1_000);
+    }
+
+    async function closed(client: { close(): Promise<void> }) {
+      vi.useRealTimers();
+      await client.close();
+    }
+
+    /**
+     * A ready page showing a query, whose plan lives five minutes. Its server
+     * ends the change stream with `code` once the poll is answered.
+     */
+    async function readyPage(code = "RESNAPSHOT_REQUIRED") {
+      const store = new FakeRowStore(true);
+      const grants = vi.fn<() => unknown>(() => token);
+      const made = makeRebuildableClient(
+        [
+          {
+            cursor: "cursor-p",
+            marker: "epoch-one",
+            change: { error: "the stream ended", code },
+          },
+          {
+            cursor: "cursor-q",
+            marker: "epoch-two",
+            change: { cursor: "cursor-q" },
+          },
+        ],
+        undefined,
+        {
+          store,
+          auth: grants as () => { bearerToken: string },
+          bootstrap: (index) =>
+            new Response(
+              JSON.stringify({
+                ...planAt(index === 0 ? "cursor-p" : "cursor-q"),
+                expiresAt: new Date(Date.now() + 5 * MINUTE).toISOString(),
+              }),
+              { headers: { "content-type": "application/json" } },
+            ),
+        },
+      );
+      const { client, poll } = made;
+      await vi.waitFor(() => expect(client.status.state).toBe("ready"));
+      const rows = client.db.events.query().subscribe();
+      rows.subscribe(() => undefined);
+      await rows.promise;
+      await vi.waitFor(() => expect(poll.open).toBe(1));
+      grants.mockClear();
+      const erasures = store.erasures;
+      return {
+        ...made,
+        rows,
+        grants,
+        erased: () => store.erasures - erasures,
+      };
+    }
+
+    /**
+     * That page once its stream has ended, `sleptMs` later by the clock.
+     * `auth` answers every call from then on.
+     */
+    async function rebuilding(
+      code: string,
+      auth: () => { bearerToken: string } | Promise<never>,
+      sleptMs = 0,
+    ) {
+      const page = await readyPage(code);
+      page.grants.mockImplementation(auth);
+      vi.setSystemTime(Date.now() + sleptMs);
+      page.poll.answer();
+      await vi.waitFor(() => expect(page.grants).toHaveBeenCalled());
+      return page;
+    }
+
+    const shown = (marker: string) => ({
+      status: "ready",
+      result: [{ level: marker }, { level: marker }],
+    });
+
+    it("is asked again by a rebuild while the page's grant lasts, with its rows shown", async () => {
+      const made = await rebuilding("RESNAPSHOT_REQUIRED", unreachable);
+      const { client, rows, grants } = made;
+      await passSeconds(4 * 60);
+      expect(client.status.state).toBe("initializing");
+      expect(rows.getSnapshot()).toMatchObject(shown("epoch-one"));
+      expect(grants.mock.calls.length).toBeGreaterThan(30);
+      expect(grants.mock.calls.length).toBeLessThan(70);
+
+      grants.mockImplementation(() => token);
+      await passSeconds(7);
+      expect(client.status).toEqual({ state: "ready" });
+      expect(rows.getSnapshot()).toMatchObject(shown("epoch-two"));
+      expect(made.erased()).toBe(0);
+      await closed(client);
+    });
+
+    for (const [name, answer] of [
+      ["rejects", unreachable],
+      ["never settles", silent],
+    ] as const)
+      it(`locks a rebuild whose auth() ${name} when the page's grant ends`, async () => {
+        const { client, rows, grants, erased } = await rebuilding(
+          "RESNAPSHOT_REQUIRED",
+          answer,
+        );
+        await passSeconds(5 * 60 - 5);
+        expect(client.status.state).toBe("initializing");
+        expect(rows.getSnapshot()).toMatchObject(shown("epoch-one"));
+        await passSeconds(6);
+        expect(client.status).toMatchObject({
+          state: "locked",
+          reason: "expired",
+        });
+        expect(rows.getSnapshot()).toMatchObject({
+          status: "error",
+          error: { code: "AUTHORIZATION_EXPIRED" },
+        });
+        expect(erased()).toBeGreaterThan(0);
+        const asked = grants.mock.calls.length;
+        await passSeconds(60);
+        expect(grants).toHaveBeenCalledTimes(asked);
+        await closed(client);
+      });
+
+    it("ends a rebuild at its first rejection, without a lock, when the page's grant was already over", async () => {
+      const { client, grants, erased } = await rebuilding(
+        "RESNAPSHOT_REQUIRED",
+        unreachable,
+        6 * MINUTE,
+      );
+      await pass(0);
+      expect(grants).toHaveBeenCalledTimes(1);
+      expect(client.status).toMatchObject({
+        state: "error",
+        error: { code: "INTERNAL_ERROR" },
+      });
+      expect(erased()).toBe(0);
+      await closed(client);
+    });
+
+    it("ends a rebuild at once when what it returns is malformed", async () => {
+      const { client, grants } = await rebuilding(
+        "RESNAPSHOT_REQUIRED",
+        () => ({
+          bearerToken: "",
+        }),
+      );
+      await passSeconds(60);
+      expect(client.status).toMatchObject({
+        state: "error",
+        error: { code: "AUTH_FAILED" },
+      });
+      expect(grants).toHaveBeenCalledTimes(1);
+      await closed(client);
+    });
+
+    // The plan's own expiry is minutes away in these: the server's word on
+    // the grant is what ends it.
+    for (const [code, reason] of [
+      ["AUTHORIZATION_EXPIRED", "expired"],
+      ["AUTHORIZATION_REVOKED", "revoked"],
+    ] as const) {
+      it(`locks at its first rejection once the server answered ${code}`, async () => {
+        const { client, grants } = await rebuilding(code, unreachable);
+        await pass(0);
+        expect(client.status).toMatchObject({ state: "locked", reason });
+        await passSeconds(60);
+        expect(grants).toHaveBeenCalledTimes(1);
+        await closed(client);
+      });
+
+      it(`locks after 30 seconds of silence once the server answered ${code}`, async () => {
+        const { client, grants } = await rebuilding(code, silent);
+        await passSeconds(29);
+        expect(client.status.state).toBe("initializing");
+        await passSeconds(2);
+        expect(client.status).toMatchObject({ state: "locked", reason });
+        expect(grants).toHaveBeenCalledTimes(1);
+        await closed(client);
+      });
+    }
+
+    it("does not carry the old grant into a reset", async () => {
+      const { client, rows, grants } = await readyPage();
+      grants.mockImplementation(unreachable);
+      const reset = client.reset();
+      await pass(0);
+      expect(rows.getSnapshot()).not.toMatchObject({ status: "ready" });
+      await passSeconds(12);
+      await reset;
+      expect(client.status).toMatchObject({ state: "error" });
+      await passSeconds(5 * 60);
+      expect(client.status).toMatchObject({ state: "error" });
+      await closed(client);
+    });
+
+    for (const [name, answer, seconds] of [
+      ["rejected", unreachable, 1],
+      ["did not settle for 30 seconds", silent, 32],
+    ] as const)
+      it(`is asked again by a first load when it ${name}`, async () => {
+        const auth = vi.fn<() => unknown>(() => token);
+        auth.mockImplementationOnce(answer);
+        const { client } = makeClient(plan(), undefined, undefined, undefined, {
+          auth,
+        });
+        await passSeconds(seconds);
+        expect(client.status).toEqual({ state: "ready" });
+        expect(auth).toHaveBeenCalledTimes(2);
+        await closed(client);
+      });
+
+    it("is reported by a first load after the schedule, which then loads by itself", async () => {
+      const auth = vi.fn<() => unknown>(unreachable);
+      const { client } = makeClient(plan(), undefined, undefined, undefined, {
+        auth,
+      });
+      await passSeconds(9);
+      expect(client.status.state).toBe("initializing");
+      await passSeconds(2);
+      expect(client.status).toMatchObject({
+        state: "error",
+        error: {
+          code: "INTERNAL_ERROR",
+          message: "auth() failed: Failed to fetch",
+        },
+      });
+      await passSeconds(60);
+      auth.mockImplementation(() => token);
+      await passSeconds(7);
+      expect(client.status).toEqual({ state: "ready" });
+      await closed(client);
+    });
   });
 
   describe("a change request refused with no word from calque", () => {

@@ -95,8 +95,8 @@ collections, so keep only the queries a view is likely to show next.
 
 ## Writes and errors
 
-`insert`, `update` and `delete` show the change on the page at once and send
-it to the server. The call resolves once the server has committed it. The row
+`insert`, `update` and `delete` show the change on the page at once, then call
+`auth()` and send the change to the server. The call resolves once the server has committed it. The row
 stays pending, as `client.mutationStatus(result.mutationId)` reports, until
 the change comes back from PostgreSQL, which is when every other page sees it.
 
@@ -120,18 +120,21 @@ When no answer arrives, or the server answers that it is temporarily
 unavailable, the client sends the same write again under the same mutation
 id, up to four times: after 250 ms, 500 ms, 1 s and 2 s, or after the wait the
 server asked for. The server answers a write it already committed from its
-record of that id, so a resend never applies a write twice.
+record of that id, so a resend never applies a write twice. An `auth()` that
+rejects is called again on the same delays. Nothing was sent, so if it still
+fails after them, the change leaves the page and the call rejects with
+`MUTATION_REJECTED`. A page that closes loses the writes it has not sent.
 
 A call that does not resolve rejects with a `MutationSubmissionError`. Its
 `code` says what happened, and its `recovery` what can help:
 
-| `code`                                 | What happened                                                                                                       | The change on the page                                               | What to do                                                                                                    |
-| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `MUTATION_REJECTED`                    | The server found the input invalid, or the grant does not allow the write. Nothing committed.                       | Removed                                                              | Fix the input or the grant; the same write fails the same way.                                                |
-| `MUTATION_CONFLICT`                    | The write conflicts with the rows PostgreSQL holds. Nothing committed. `error.conflict.kind` names the rule broken. | Removed                                                              | Show the current row and let the user decide.                                                                 |
-| `MUTATION_AMBIGUOUS`, recovery `retry` | No decision reached the page through every resend. The write may have committed.                                    | Kept                                                                 | `client.retryMutation(error.mutationId)` sends it again. Its change arriving from PostgreSQL also settles it. |
-| `MUTATION_AMBIGUOUS`, recovery `none`  | The client discarded the retry after a reset, rebuild, close or eviction.                                           | An eviction keeps the optimistic change. A reset or close clears it. | Check the canonical rows before issuing another write.                                                        |
-| `AUTH_FAILED`                          | The server refused the credentials, and the client stopped in `error`.                                              | Kept until `reset()`                                                 | Get a new grant from `auth`, then `reset()`.                                                                  |
+| `code`                                 | What happened                                                                                                                         | The change on the page                                               | What to do                                                                                                                                         |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MUTATION_REJECTED`                    | The server found the input invalid, the grant does not allow the write, or `auth()` gave no grant to send it with. Nothing committed. | Removed                                                              | Fix the input or the grant; the same write fails the same way. After a failed `auth()`, whose message says the write was not sent, issue it again. |
+| `MUTATION_CONFLICT`                    | The write conflicts with the rows PostgreSQL holds. Nothing committed. `error.conflict.kind` names the rule broken.                   | Removed                                                              | Show the current row and let the user decide.                                                                                                      |
+| `MUTATION_AMBIGUOUS`, recovery `retry` | No decision reached the page through every resend. The write may have committed.                                                      | Kept                                                                 | `client.retryMutation(error.mutationId)` sends it again. Its change arriving from PostgreSQL also settles it.                                      |
+| `MUTATION_AMBIGUOUS`, recovery `none`  | The client discarded the retry after a reset, rebuild, close or eviction.                                                             | An eviction keeps the optimistic change. A reset or close clears it. | Check the canonical rows before issuing another write.                                                                                             |
+| `AUTH_FAILED`                          | The server refused the credentials, and the client stopped in `error`.                                                                | Kept until `reset()`                                                 | Get a new grant from `auth`, then `reset()`.                                                                                                       |
 
 The client retains up to 64 undecided writes for retry. The 65th evicts the
 oldest retry. Its optimistic change remains visible, and the change stream
@@ -147,8 +150,8 @@ constraint name can spell out a column the publication leaves out or a table
 the page was never shown.
 
 A write can also reject with a plain `SyncError` before anything is sent:
-`CANCELLED` with recovery `retry` when a `reset()` overtook it, so issuing it
-again is the retry, or the client's own error while its status is `error`,
+`CANCELLED` with recovery `retry` when a `reset()` or a rebuild overtook it, so
+issuing it again is the retry, or the client's own error while its status is `error`,
 `locked` or `closed`.
 
 ## Backend commands
@@ -211,14 +214,26 @@ A plan ends one second before the grant that admitted it expires, so it lasts
 at most 15 minutes. Two thirds into a plan's life, the client calls `auth()` and asks the server to
 renew the plan for the rows it holds. The renewed plan downloads nothing: the
 page keeps its rows, its pending writes and its subscriptions, and its status
-stays `ready`. A renewal that fails on the network, on a server error, or on a
-grant that expires no later than the last one is sent again after 1, 5 and 15
-seconds and then every 30, until 5 seconds before the plan expires; then the
-page rebuilds from a fresh download, as it does without renewal.
+stays `ready`. A renewal that fails on the network, on a server error, on an
+`auth()` that rejects, or on a grant that expires no later than the last one is
+sent again after 1, 5 and 15 seconds and then every 30, until 5 seconds before
+the plan expires; then the page rebuilds from a fresh download, as it does
+without renewal.
 
 So `auth()` must return a fresh grant whenever the client asks. An `auth()`
 that caches its grant until it expires renews nothing, and its page downloads
 its working set again each time a grant runs out.
+
+An `auth()` that rejects is asked again, since the cause is usually the
+network. A page that shows rows and has to rebuild keeps them and asks until
+their grant ends; then its status becomes `locked`. A page that is still
+loading reports `error` after about 10 seconds and goes on asking every few
+seconds. Once the server has refused or revoked a grant, one failed `auth()`
+locks the page.
+
+A call to `auth()` has 30 seconds, and one that takes longer counts as
+rejected. So do not make it wait for a person to sign in: throw, and call
+`client.reset()` once they have.
 
 ## Rows kept between visits
 
