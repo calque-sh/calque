@@ -98,7 +98,9 @@ const SUBJECT_REVOCATION_CLAIMS = new Set([
  * The order the backend posts as `{"order": …}` to
  * `POST /v1/authorization/revocations`: it ends every grant `subject` was
  * issued until now, and nobody else's. Post it once the subject's new access
- * is committed, so that every grant `auth()` gives after it carries that.
+ * is committed. `auth()` has to take a grant's `issuedAtUnixSeconds` before it
+ * reads the subject's access: a grant made from the old access is then dated
+ * before the order, which covers it.
  */
 export function mintSubjectRevocation(
   claims: SubjectRevocationClaims,

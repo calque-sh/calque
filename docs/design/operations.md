@@ -453,11 +453,17 @@ revocation is refused too, with the code `GRANT_REVOKED`. The page asks `auth()`
 again until it gets a later one, which adds up to about a second. The second is
 Calque's: a backend whose clock runs behind Calque's signs grants dated before
 the revocation, and the page waits that much longer. After about five minutes
-of refusals it locks. An `auth()` that caches grants has to drop the cached one
-when it revokes.
+of refusals it locks. A backend whose clock runs ahead signs grants dated after
+the revocation, which it does not cover, so keep the backends' clocks in step.
+
+`auth()` takes the grant's issue time before it reads the person's access. In
+the other order, a request that read the old access just before the change and
+the clock just after the revocation signs a grant that outlives it. An `auth()`
+that caches grants has to drop the cached one when it revokes.
 
 The same order posted again revokes nothing more, so a backend that lost the
-answer repeats it. `503` means the revocation may not be in force: post it
+answer repeats it. Only when another order for the same person came in between
+does the repeat revoke again, and their page loads once more. `503` means the revocation may not be in force: post it
 again.
 
 `mintSubjectRevocation` in `@calque/grant` signs the order, `calque-grant

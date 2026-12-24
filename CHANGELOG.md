@@ -5,6 +5,68 @@ Every `@calque` package, the `calque` binary and the
 covers all of them. Calque is alpha: a minor version may break
 configurations, stored state and APIs, and its section says how.
 
+## 0.8.0 (2026-12-24)
+
+### Breaking
+
+- `calque init --tenant-column` and `calque dev --tenant-column` refuse a table
+  that references a tenant's table and has no tenant column, such as the comments
+  of a task; every tenant used to read it whole. The refusal prints the statements
+  that give its rows their tenant. Pass `--shared-table SCHEMA.TABLE` for a table
+  every tenant may read whole, and run `calque inspect` again before `init`.
+
+### Added
+
+- `client.catchUp()` resolves once the page holds every transaction PostgreSQL
+  committed before the call. Await it after one of your own routes wrote rows,
+  before you read them again. It works with a grant that only reads, and
+  `calque serve` now opens its writing connection for every manifest. A proxy
+  that lists Calque's paths has to pass `/v1/catch-up`.
+- The backend can end one person's access at once: post
+  `mintSubjectRevocation(...)` from `@calque/grant`, or the output of
+  `calque-grant revoke`, to `/v1/authorization/revocations`. Their pages load
+  what `auth()` gives them next, and nobody else's page rebuilds. A page open
+  while the server is upgraded loads its rows once more.
+- `client.runTogether([...queries])` reads several queries at one state, so a
+  screen built from more than one never shows half of a transaction. Its rows
+  come back in the order asked, each with its query's own type.
+- A grant may name several tenants: `{ text: ["workspace-1", "project-4"] }`
+  gives a page the rows of both at one cursor, with writes to either. Lists hold
+  1 to 64 values of an integer, `uuid` or `text` tenant column.
+  `calque-grant mint` spells one `--attribute tenant_id=text[]:a,b`, and
+  `calque dev` takes `--tenant` more than once. Each distinct set of tenants is
+  prepared once and shared by every user who has it, and evicting a tenant drops
+  every prepared set that holds it.
+- `calque init` and `calque dev` take `--tenant-column` more than once, as
+  `--tenant-column public.project=workspace_id` for a table whose tenant column
+  has another name. A name or table the database does not have is refused, and
+  `init` prints the tables it leaves shared by every tenant, so a table that
+  holds one tenant's rows under another column name is not missed.
+- A tenant column may be `text` or `varchar`, so an application whose ids are
+  CUIDs, ULIDs or slugs can give each grant one tenant without changing them.
+  Mint the grant with `{ text: "acme" }`, or
+  `calque-grant mint --attribute tenant_id=text:acme`. The value is matched byte
+  for byte, and is 1 to 256 bytes with no control character.
+
+### Changed
+
+- A row whose tenant column changes no longer makes every page that holds either
+  tenant load its rows again: the pages it leaves receive a delete and those it
+  enters an insert. Only when the update leaves out a value PostgreSQL stores out
+  of line do the pages the row enters load again, and `docs/postgresql.md` gives
+  a trigger that prevents it.
+- `calque serve` exits and asks to be started again when another server retired
+  the authorization generation while this one was starting.
+
+### Fixed
+
+- A page follows a row whose primary key changes. The row used to stay under its
+  old key: the next change to it made the page download everything again, and a
+  change to another row that took the old key could be shown on the wrong row.
+- `calque serve` and `calque dev` start on a partitioned scope whose every table
+  holds tenants' rows. They exited with `local snapshot table plan is invalid`
+  unless one table was shared. A table plan that cannot be prepared now says why.
+
 ## 0.7.1 (2026-12-24)
 
 ### Security

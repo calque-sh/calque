@@ -940,13 +940,24 @@ pub(crate) fn router(backend: LocalBackend) -> Router {
         .with_state(backend)
 }
 
+/// Runs one order to its end, even if the caller hangs up. A handler is dropped
+/// with its connection, and one dropped after PostgreSQL holds the order would
+/// leave this process serving what it ended.
+async fn to_the_end<T: Send + 'static>(
+    order: impl std::future::Future<Output = Result<T, RevocationError>> + Send + 'static,
+) -> Result<T, RevocationError> {
+    tokio::spawn(order)
+        .await
+        .map_err(|_| RevocationError::Unavailable)?
+}
+
 async fn fence(
     State(backend): State<LocalBackend>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, RevocationError> {
     let request: OrderRequest = parse_json(&headers, &body)?;
-    let fenced = backend.fence_generation(&request.order).await?;
+    let fenced = to_the_end(async move { backend.fence_generation(&request.order).await }).await?;
     let drafts = fenced
         .drafts
         .iter()
@@ -988,7 +999,8 @@ async fn revoke_subject(
     body: Bytes,
 ) -> Result<Response, RevocationError> {
     let request: OrderRequest = parse_json(&headers, &body)?;
-    let revoked_through_unix_seconds = backend.revoke_subject(&request.order).await?;
+    let revoked_through_unix_seconds =
+        to_the_end(async move { backend.revoke_subject(&request.order).await }).await?;
     Ok(no_store(
         StatusCode::OK,
         Json(SubjectRevocationResponse {

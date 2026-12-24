@@ -522,6 +522,8 @@ describe("an in-list predicate", () => {
       ["amount", () => BigInt(Math.floor(next() * ROWS) * 10)],
       ["id", () => BigInt(Math.floor(next() * ROWS * 1.1))],
     ];
+    // Joined, because a deep comparison of thousands of ids, hundreds of times, takes
+    // longer than the queries.
     for (const [name, engine] of await paths())
       for (let round = 0; round < 12; round++)
         for (const [column, draw] of lists) {
@@ -530,13 +532,13 @@ describe("an in-list predicate", () => {
             draw,
           );
           expect(
-            engineIds(engine, inList(column, values)),
+            engineIds(engine, inList(column, values)).join(),
             `${name}: ${column} round ${round}`,
-          ).toEqual(engineIds(engine, anyOf(column, values)));
+          ).toBe(engineIds(engine, anyOf(column, values)).join());
           expect(
-            engineIds(engine, not(inList(column, values))),
+            engineIds(engine, not(inList(column, values))).join(),
             `${name}: not ${column} round ${round}`,
-          ).toEqual(engineIds(engine, not(anyOf(column, values))));
+          ).toBe(engineIds(engine, not(anyOf(column, values))).join());
         }
     expect(rows.length).toBe(ROWS);
   }, 120_000);

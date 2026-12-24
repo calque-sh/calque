@@ -614,16 +614,6 @@ impl GenerationSource for ServeSource {
         })
         .await?;
         let prepared = apply_configured_policy(prepared, config)?;
-        // The generations fenced on this source that a plan may still name.
-        let retired = {
-            let fence = self.fence.clone();
-            let source_epoch = prepared.activated.source_epoch().clone();
-            run_blocking(move || fence.retirements(&source_epoch, PLAN_TTL)).await?
-        };
-        let revoked_subjects = {
-            let fence = self.fence.clone();
-            run_blocking(move || fence.revoked_subjects()).await?
-        };
         if self.tables_changed {
             state_store.write_state(&self.state)?;
             self.tables_changed = false;
@@ -695,6 +685,35 @@ impl GenerationSource for ServeSource {
             )
         })
         .await?;
+        // Only now does this process hold the source lease. While it waited for
+        // it, the server it takes over from may have answered a revocation.
+        let fenced = {
+            let fence = self.fence.clone();
+            let generation = config.authorization_generation;
+            let source_epoch = prepared.activated.source_epoch().clone();
+            run_blocking(move || {
+                let in_force = fence.establish(generation)?;
+                // The generations fenced on this source that a plan may still name.
+                let retired = fence.retirements(&source_epoch, PLAN_TTL)?;
+                Ok::<_, calque_engine::AuthorizationFenceError>((
+                    in_force,
+                    retired,
+                    fence.revoked_subjects()?,
+                ))
+            })
+            .await
+        };
+        let (retired, revoked_subjects) = match fenced {
+            Ok((in_force, retired, revoked_subjects))
+                if in_force == config.authorization_generation =>
+            {
+                (retired, revoked_subjects)
+            }
+            Ok(_) => {
+                return Err(shutdown_after(runtime, ServeError::FencedWhileStarting).await);
+            }
+            Err(error) => return Err(shutdown_after(runtime, error).await),
+        };
         let cancellation = CancellationToken::new();
         let builder = ArtifactBuilder {
             database_url: self.database_url.clone(),
@@ -2213,6 +2232,8 @@ pub enum ServeError {
     },
     /// `remedy` is the health slot's: what gets past the error the CDC loop
     /// stopped on.
+    #[error("another server retired the authorization generation while this one was starting; start `calque serve` again")]
+    FencedWhileStarting,
     #[error("persistent CDC stopped before the source-wide artifact became ready: {failure}. No incomplete browser state was served. {remedy}", failure = failure.strip_suffix('.').unwrap_or(failure.as_str()), remedy = after_stopped_runtime(Destroy::reading(state_dir, database_url_env), "serve", *remedy))]
     RuntimeUnhealthy {
         state_dir: PathBuf,

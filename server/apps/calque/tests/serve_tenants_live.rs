@@ -650,6 +650,18 @@ fn serve(fixture: &Fixture) -> Serving {
 }
 
 fn serve_with(fixture: &Fixture, extra: &[&str]) -> Serving {
+    start(fixture, extra).ready()
+}
+
+/// A `calque serve` that may not be ready yet.
+struct Starting {
+    child: Child,
+    port: u16,
+    started: Instant,
+    stderr: Arc<Mutex<Vec<String>>>,
+}
+
+fn start(fixture: &Fixture, extra: &[&str]) -> Starting {
     let port = reserved_port();
     let started = Instant::now();
     let mut child = serve_command(fixture, port, extra)
@@ -665,36 +677,70 @@ fn serve_with(fixture: &Fixture, extra: &[&str]) -> Serving {
             sink.lock().unwrap().push(line);
         }
     });
-
-    let stdout = BufReader::new(child.stdout.take().unwrap());
-    let mut lines = Vec::new();
-    let mut ready = false;
-    for line in stdout.lines() {
-        let line = line.unwrap();
-        ready = line.starts_with("Calque serve is ready");
-        lines.push(line);
-        if ready {
-            break;
-        }
-        assert!(
-            started.elapsed() < READY_TIMEOUT,
-            "serve did not report readiness within {READY_TIMEOUT:?}: {lines:#?}"
-        );
-    }
-    if !ready {
-        let _ = child.wait();
-        std::thread::sleep(Duration::from_millis(200));
-        panic!(
-            "serve exited before readiness.\nstdout: {lines:#?}\nstderr: {:#?}",
-            stderr.lock().unwrap()
-        );
-    }
-    Serving {
+    Starting {
         child,
-        lines,
         port,
-        stopped: false,
+        started,
         stderr,
+    }
+}
+
+impl Starting {
+    /// Waits until the server logs `text`.
+    fn logs(&self, text: &str) {
+        while !self
+            .stderr
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains(text))
+        {
+            assert!(
+                self.started.elapsed() < READY_TIMEOUT,
+                "serve did not log {text:?}: {:#?}",
+                self.stderr.lock().unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn ready(self) -> Serving {
+        let Self {
+            mut child,
+            port,
+            started,
+            stderr,
+        } = self;
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut lines = Vec::new();
+        let mut ready = false;
+        for line in stdout.lines() {
+            let line = line.unwrap();
+            ready = line.starts_with("Calque serve is ready");
+            lines.push(line);
+            if ready {
+                break;
+            }
+            assert!(
+                started.elapsed() < READY_TIMEOUT,
+                "serve did not report readiness within {READY_TIMEOUT:?}: {lines:#?}"
+            );
+        }
+        if !ready {
+            let _ = child.wait();
+            std::thread::sleep(Duration::from_millis(200));
+            panic!(
+                "serve exited before readiness.\nstdout: {lines:#?}\nstderr: {:#?}",
+                stderr.lock().unwrap()
+            );
+        }
+        Serving {
+            child,
+            lines,
+            port,
+            stopped: false,
+            stderr,
+        }
     }
 }
 
@@ -1873,6 +1919,43 @@ fn revoking_one_member_ends_their_plans_and_no_one_elses() {
     assert_eq!(revoke(serving.port), through);
     bootstrap(&fixture, serving.port, &fresh_grant);
     serving.shutdown();
+}
+
+/// A server that waits for the one it replaces acts on a revocation the old one
+/// answered in the meantime.
+#[test]
+#[ignore = "requires TEST_DATABASE_URL"]
+fn a_revocation_answered_while_the_next_server_waits_for_the_lease_holds_there() {
+    let _exclusive = exclusive();
+    let fixture = Fixture::new("handover");
+    fixture.seed();
+    let serving = serve(&fixture);
+    let grant = fixture.tenant_grant(SMALL_TENANT, 1);
+    let (plan, _) = bootstrap(&fixture, serving.port, &grant);
+    let next = start(&fixture, &[]);
+    next.logs("another process holds the source lease");
+    let order = fixture
+        .issuer
+        .issue_subject_revocation(MEMBER, unix_seconds(), 300)
+        .unwrap();
+    let revoked = http(
+        serving.port,
+        "POST",
+        "/v1/authorization/revocations",
+        &[("content-type", "application/json".to_owned())],
+        Some(
+            serde_json::to_vec(&serde_json::json!({ "order": order }))
+                .unwrap()
+                .as_slice(),
+        ),
+    );
+    assert_eq!(revoked.status, 200, "{}", revoked.text());
+    serving.shutdown();
+    let next = next.ready();
+    let again = bootstrap_response(&fixture, next.port, &grant);
+    assert_eq!(again.status, 401, "{}", again.text());
+    assert_eq!(poll(next.port, &plan, &plan.activation_cursor).0, 401);
+    next.shutdown();
 }
 
 /// The application endpoint, recency, pins, eviction, a restart and a fence.

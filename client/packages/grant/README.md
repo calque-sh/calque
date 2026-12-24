@@ -49,6 +49,8 @@ import { loadSigningKey, mintGrant } from "@calque/grant";
 
 const key = loadSigningKey(readFileSync("grant-key.pem"));
 
+// Before you read what the user may see, so a revocation covers a grant that
+// was being made while their access changed.
 const now = Math.floor(Date.now() / 1000);
 const token = mintGrant(
   {
@@ -181,9 +183,16 @@ await post("/v1/authorization/revocations", { order });
 Their pages call `auth()` and load what the new grant covers; nobody else's
 page notices. A grant signed in the same second as the revocation is refused
 with it, and the page asks `auth()` again. The second comes from Calque's clock,
-so a backend whose clock runs behind it adds the difference to that wait. If
-`auth()` caches grants, drop that user's before you post the order. Post the
-same order again if you lose the answer: it revokes nothing more.
+so a backend whose clock runs behind it adds the difference to that wait. One
+whose clock runs ahead signs grants dated after the revocation, which it does
+not cover: keep your backends' clocks in step.
+
+`auth()` has to take `issuedAtUnixSeconds` before it reads the user's access,
+a middleware's membership check included. A
+request that read the old access and took the time after the revocation would
+sign a grant that outlives it. If `auth()` caches grants, drop that user's before
+you post the order. Post the same order again if you lose the answer: it revokes
+nothing more, unless you revoked the same user again in between.
 
 To end everyone's access, retire the authorization generation every outstanding
 grant carries, in two requests:
