@@ -110,7 +110,7 @@ interface ClientGeneratedRuntime {
 // The digest of the built `@calque/react` declaration graph. It covers the
 // declarations' doc comments as well as their shapes.
 const CURRENT_REACT_DECLARATION_GRAPH_SHA256 =
-  "0b2c47849617b860e1a218d709bb59c8608246712a381dc37ded34c1cff78bdf";
+  "4dce260c81b515cf42391c6df60972e5e4ab6b0defa217469b84405ed4d4f5fc";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const clientRoot = join(root, "client/packages/client");

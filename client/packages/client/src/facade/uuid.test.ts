@@ -118,6 +118,7 @@ function facades() {
     runQuery,
     runWindow: async (specification, window) =>
       engine.window(specification, window),
+    runTogether: vi.fn(),
     subscribeQuery,
     subscribeWindow: vi.fn(),
     slice: async (collection, start, count) =>

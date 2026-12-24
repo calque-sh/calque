@@ -189,6 +189,9 @@ function onStatus(): void {
           render();
         })
         .catch((error: unknown) => failClosed(error));
+    } else {
+      // Rebuilt: no publication reports what the new copy already holds.
+      refreshNext();
     }
     return;
   }
@@ -205,7 +208,10 @@ function onStatus(): void {
 function onPublication(publication: SyncPublication): void {
   publications += 1;
   cursor = publication.cursor;
-  if (publication.changedCollections.length === 0) return;
+  if (publication.changedCollections.length > 0) refreshNext();
+}
+
+function refreshNext(): void {
   renderQueue = renderQueue
     .then(() => refresh())
     .catch((error: unknown) => failClosed(error));

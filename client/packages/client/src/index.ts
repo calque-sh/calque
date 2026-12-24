@@ -66,6 +66,8 @@ export type {
   QueryRunOptions,
   QueryWindow,
   QueryWindowOptions,
+  RowsOfQueries,
+  RunnableQuery,
 } from "./facade/types.js";
 export { MutationSubmissionError } from "./mutation.js";
 export type {

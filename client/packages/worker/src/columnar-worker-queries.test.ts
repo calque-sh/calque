@@ -155,9 +155,10 @@ const sendChange = (batch: Uint8Array) =>
   ask<"change">({ type: "change", batches: [batch] });
 
 /** A frame whose sort over every user runs for many slices. */
-const sortingFrame = () =>
+const sortingFrame = (unpainted?: true) =>
   ask<"frame">({
     type: "frame",
+    ...(unpainted && { unpainted }),
     members: [
       { type: "query", specification: PROJECT_NAMES },
       {
@@ -758,6 +759,42 @@ describe("the engine worker runs queries beside its live requests", () => {
     });
     expect(confirmed.acknowledgedMutationIds).toEqual(["m-echoed"]);
     expect(confirmed.state.pendingMutationIds).toEqual([]);
+  }, 60_000);
+
+  test("an unpainted frame neither holds the echo of a write nor counts as its answer", async () => {
+    await sendChange(
+      await nextBatch([renameOperation("user-3", "User 3 unpainted")], []),
+    ).answer;
+    const mutate = async (name: string, mutationId: string) => {
+      const rename = renameOperation("user-1", name);
+      await ask<"mutate">({ type: "mutate", mutationId, operations: [rename] })
+        .answer;
+      return nextBatch([rename], [mutationId]);
+    };
+    const read = sortingFrame(true);
+    await macrotask();
+    const first = sendChange(await mutate("A read", "m-read"));
+    await first.answer;
+    expect(answered).not.toContain(read.id);
+    const { results } = await read.answer;
+    expect(results[1]).toMatchObject({
+      result: { rows: [["user-1", "A read"]] },
+    });
+
+    // A read answered after the write leaves its echo to the page's frame.
+    const batch = await mutate("A painted", "m-painted-later");
+    await sortingFrame(true).answer;
+    await ask<"mutate">({
+      type: "mutate",
+      mutationId: "m-other",
+      operations: [renameOperation("user-3", "User 3 moved")],
+    }).answer;
+    const frame = sortingFrame();
+    await macrotask();
+    const echo = sendChange(batch);
+    await Promise.all([frame.answer, echo.answer]);
+    expect(answered.indexOf(frame.id)).toBeLessThan(answered.indexOf(echo.id));
+    await ask<"drop">({ type: "drop", mutationId: "m-other" }).answer;
   }, 60_000);
 
   test("a batch that echoes no unanswered write sends a running frame back to read it", async () => {

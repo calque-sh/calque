@@ -28,6 +28,7 @@ function fakePort() {
       ]),
     runQuery: vi.fn(),
     runWindow: vi.fn(),
+    runTogether: vi.fn(),
     subscribeQuery: vi.fn(),
     subscribeWindow: vi.fn(),
     slice,

@@ -115,6 +115,7 @@ function facades() {
     columnsOf: (collection) => kinds.get(collection),
     runQuery,
     runWindow: unused,
+    runTogether: vi.fn(),
     subscribeQuery: unused,
     subscribeWindow: unused,
     slice: vi.fn(async () => []),

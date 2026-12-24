@@ -69,6 +69,7 @@ function tasks(): CollectionFacade<Tasks> {
     runQuery: async (specification) => engine.query(specification),
     runWindow: async (specification, window) =>
       engine.window(specification, window),
+    runTogether: vi.fn(),
     subscribeQuery: vi.fn(),
     subscribeWindow: vi.fn(),
     slice: vi.fn(),

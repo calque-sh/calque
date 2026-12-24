@@ -400,6 +400,51 @@ async function run(
   return materializeRows(await port.runQuery(specification, sealed), readers);
 }
 
+/** What a builder the application holds reads, and the client it reads from. */
+const queries = new WeakMap<
+  object,
+  { readonly state: State; readonly port: FacadePort }
+>();
+
+/** The builder `view` as the application gets it. */
+function query<View extends object>(
+  view: RuntimeBuilder,
+  state: State,
+  port: FacadePort,
+): View {
+  queries.set(view, { state, port });
+  return Object.freeze(view) as unknown as View;
+}
+
+/** Runs queries of `port`'s client so that every result holds at one state. */
+export async function runTogether(
+  port: FacadePort,
+  asked: unknown,
+  options: unknown,
+): Promise<readonly (readonly Readonly<Record<string, unknown>>[])[]> {
+  if (!Array.isArray(asked)) invalid("runTogether needs an array of queries");
+  const compiled = Array.from(asked as readonly unknown[], (view) => {
+    const held =
+      typeof view === "object" && view !== null ? queries.get(view) : undefined;
+    if (!held) invalid("runTogether takes queries built from db");
+    if (held.port !== port)
+      invalid("runTogether takes queries of its own client");
+    return compile(held.state, port);
+  });
+  const sealed = sealRunOptions(options);
+  const results = await port.runTogether(
+    compiled.map(({ specification }) => specification),
+    sealed,
+  );
+  return Object.freeze(
+    compiled.map(({ readers }, index) => {
+      const result = results[index];
+      if (!result) throw new Error("a query run together has no result");
+      return materializeRows(result, readers);
+    }),
+  );
+}
+
 async function window(
   state: State,
   port: FacadePort,
@@ -487,7 +532,7 @@ function grouped(
     subscribeWindow: (offset: unknown, count: unknown, options?: unknown) =>
       subscribeWindow(state, port, offset, count, options),
   };
-  return Object.freeze(view) as unknown as GroupedQueryBuilder<object, object>;
+  return query<GroupedQueryBuilder<object, object>>(view, state, port);
 }
 
 function sealColumns(columns: readonly unknown[], label: string): string[] {
@@ -611,7 +656,7 @@ function builder(state: State, port: FacadePort): QueryBuilder<object, object> {
     subscribeWindow: (offset: unknown, count: unknown, options?: unknown) =>
       subscribeWindow(state, port, offset, count, options),
   };
-  return Object.freeze(view) as unknown as QueryBuilder<object, object>;
+  return query<QueryBuilder<object, object>>(view, state, port);
 }
 
 export function createQueryBuilder(

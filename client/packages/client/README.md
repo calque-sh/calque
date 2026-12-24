@@ -58,6 +58,21 @@ of it. By default it rejects a result over 1,000 rows or 4 MiB;
 16 MiB. `window(offset, count)` reads up to 10,000 consecutive rows from
 anywhere in a result of any size, together with the result's total row count.
 
+Two `run()` calls may read on either side of a change. When one screen is
+built from several queries, `runTogether` answers them all at one state, so no
+transaction shows in one result and not in another:
+
+```ts
+const [tasks, labels] = await client.runTogether([
+  client.db.tasks.query().where(eq("project_id", project)),
+  client.db.labels.query().where(eq("project_id", project)),
+]);
+```
+
+The rows come back in the order asked, with each query's own type. `maxRows`
+and `maxBytes` bound each result on its own, and the call rejects when one
+query does.
+
 Live queries are re-read together, so when one change moves several of them,
 a quick one is painted only once the slowest is ready. Under sustained writes,
 a long query that has restarted three times runs to completion in one step,

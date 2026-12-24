@@ -18,6 +18,9 @@ import type {
   CollectionDrafts,
   CollectionFacades,
   CollectionShapes,
+  QueryRunOptions,
+  RowsOfQueries,
+  RunnableQuery,
 } from "./facade/types.js";
 import type { ClientSchema } from "./schema.js";
 import {
@@ -246,7 +249,9 @@ export interface SyncClient<
    * Runs `listener` after each batch the client publishes, once every live
    * query whose collection moved has started re-reading; returns the
    * unsubscribe. A query's `promise`, awaited inside the listener, resolves
-   * once its rows hold at this batch's state or a later one.
+   * once its rows hold at this batch's state or a later one. Loading the rows
+   * again, after an upgrade of the server or when a grant ended, publishes no
+   * batch: `subscribe` reports it, as a return to `ready`.
    */
   readonly subscribePublications: (
     listener: (publication: SyncPublication) => void,
@@ -256,6 +261,17 @@ export interface SyncClient<
    * `db.events.query().where(...).run()`.
    */
   readonly db: SyncClientCollections<Collections>;
+  /**
+   * Runs several queries built from `db` and resolves with their rows in the
+   * order asked, all read at one state: no transaction shows in one result
+   * and not in another. Several `run()` calls do not promise that. `maxRows`
+   * and `maxBytes` bound each result on its own, and one failing query
+   * rejects the call.
+   */
+  readonly runTogether: <const Queries extends readonly RunnableQuery[]>(
+    queries: Queries,
+    options?: QueryRunOptions,
+  ) => Promise<RowsOfQueries<Queries>>;
   /**
    * Has the application's backend execute a command, with `input` as JSON,
    * and settles as a write's call does: it resolves once the backend accepted

@@ -115,6 +115,7 @@ function facades() {
     runQuery,
     runWindow: async (specification, window) =>
       engine.window(specification, window),
+    runTogether: vi.fn(),
     subscribeQuery,
     subscribeWindow: vi.fn(),
     slice: async (collection, start, count) =>
@@ -257,6 +258,7 @@ describe("int2 and int4 columns through the facade", () => {
         new Map(TICKETS.columns.map(({ name, kind }) => [name, kind])),
       runQuery: async (specification) => engine.query(specification),
       runWindow: vi.fn(),
+      runTogether: vi.fn(),
       subscribeQuery: vi.fn(),
       subscribeWindow: vi.fn(),
       slice: vi.fn(),

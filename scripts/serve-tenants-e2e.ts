@@ -545,8 +545,8 @@ UPDATE tasks SET title = '${CHANGED_ONE}' WHERE tenant_id = 1 AND id = 2;`);
     assertIsolated(changedTwo, TENANT_TWO, TENANT_ONE);
 
     // A task that moves to tenant 2, under an id tenant 2 does not hold yet,
-    // makes both open pages rebuild, and each ends with its own tenant's
-    // tasks alone.
+    // leaves one open page and enters the other as ordinary changes: neither
+    // loads its rows again, and each ends with its own tenant's tasks alone.
     const movedId = TASKS_PER_TENANT + 1;
     psql(
       `UPDATE tasks SET tenant_id = 2, id = ${String(movedId)}, title = '${MOVED}' WHERE tenant_id = 1 AND id = ${String(TASKS_PER_TENANT)};`,
@@ -569,10 +569,10 @@ UPDATE tasks SET title = '${CHANGED_ONE}' WHERE tenant_id = 1 AND id = 2;`);
       );
     const movedOne = await stateOf(one);
     const movedTwo = await stateOf(two);
-    assert.ok(
-      movedOne.bootstraps > changedOne.bootstraps &&
-        movedTwo.bootstraps > changedTwo.bootstraps,
-      "both pages rebuilt across the move",
+    assert.deepEqual(
+      [movedOne.bootstraps, movedTwo.bootstraps],
+      [changedOne.bootstraps, changedTwo.bootstraps],
+      "a page loaded its rows again across the move",
     );
     assert.ok(
       movedTwo.tasks.some(([, id, title]) => id === movedId && title === MOVED),

@@ -459,14 +459,16 @@ export class EngineWorkerClient {
 
   /**
    * Reads every member at one state, in slices like `query`, and answers once
-   * all of them hold there. Aborting withdraws the whole frame.
+   * all of them hold there. Aborting withdraws the whole frame. `unpainted`
+   * says that the page paints nothing for the answer.
    */
   async frame(
     members: readonly FrameMember[],
     signal?: AbortSignal,
+    unpainted = false,
   ): Promise<FrameCompletion> {
     const response = await this.#request(
-      { type: "frame", members },
+      { type: "frame", members, ...(unpainted ? { unpainted } : {}) },
       [],
       signal,
       false,

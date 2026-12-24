@@ -276,6 +276,7 @@ function runningFrame(
   mount: OverlayEngine,
   id: number,
   members: readonly FrameMember[],
+  painted: boolean,
 ): RunningQuery {
   const reads: FrameRead[] = members.map((member) => ({
     member,
@@ -340,7 +341,7 @@ function runningFrame(
       for (const read of reads) read.task?.cancel();
     },
     spent: 0,
-    frame: true,
+    frame: painted,
   };
 }
 
@@ -628,7 +629,13 @@ function admit(request: QueryRequest): void {
     const { id } = request;
     query =
       request.type === "frame"
-        ? runningFrame(queryEngine, overlay, id, request.members)
+        ? runningFrame(
+            queryEngine,
+            overlay,
+            id,
+            request.members,
+            !request.unpainted,
+          )
         : request.type === "query"
           ? runningQuery(
               queryEngine.start(request.specification, request.options),

@@ -7,7 +7,7 @@
     "./bootstrap-render",
     "./vite"
   ],
-  "reachableDeclarationGraphSha256": "1f9cf23036ff5d846af801dab8921604ed0da71e52be0725bd34661824c095b1",
+  "reachableDeclarationGraphSha256": "fbddfafb9cc45cf4fb4ed66b55fe882b4dbaab174d7a9912144891cdb72f842f",
   "rootValues": [
     "MutationSubmissionError",
     "SyncError",
@@ -70,6 +70,8 @@
     "Register",
     "RegisteredCollections",
     "RegisteredCommands",
+    "RowsOfQueries",
+    "RunnableQuery",
     "SyncAuth",
     "SyncClient",
     "SyncClientCollections",
@@ -93,6 +95,7 @@
     "refresh",
     "reset",
     "retryMutation",
+    "runTogether",
     "status",
     "subscribe",
     "subscribeMutation",
@@ -109,6 +112,7 @@
     "refresh",
     "reset",
     "retryMutation",
+    "runTogether",
     "subscribe",
     "subscribeMutation",
     "subscribeMutations",

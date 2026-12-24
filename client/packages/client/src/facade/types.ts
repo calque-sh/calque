@@ -84,6 +84,16 @@ export interface QueryRunOptions {
   readonly signal?: AbortSignal;
 }
 
+/** A query `runTogether` takes: any builder of `db`, grouped or not. */
+export interface RunnableQuery {
+  readonly run: (options?: QueryRunOptions) => Promise<readonly object[]>;
+}
+
+/** The rows of each query, in the order the queries were given. */
+export type RowsOfQueries<Queries extends readonly RunnableQuery[]> = {
+  readonly [Index in keyof Queries]: Awaited<ReturnType<Queries[Index]["run"]>>;
+};
+
 /** `subscribe`'s options: `run`'s bounds, without its `signal`. */
 export type QueryLiveOptions = Omit<QueryRunOptions, "signal">;
 

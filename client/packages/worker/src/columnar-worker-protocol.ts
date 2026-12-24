@@ -92,6 +92,11 @@ export type WorkerRequest =
       readonly type: "frame";
       /** Answered together, every result at the one state the answer names. */
       readonly members: readonly FrameMember[];
+      /**
+       * The caller only wants the rows. The page paints nothing for the
+       * answer, so it shows none of the page's writes.
+       */
+      readonly unpainted?: true;
     }
   | {
       readonly id: number;

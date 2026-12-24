@@ -221,6 +221,8 @@ export class ColumnarSession {
     | undefined;
   readonly mutations: MutationTracker<Activation>;
   readonly db: Readonly<Record<string, object>>;
+  /** What the facades of `db` ask this session for. */
+  readonly port: FacadePort;
   /**
    * Aborted when the session moves to another epoch, which ends the load the
    * epoch has in flight and keeps it from ever activating.
@@ -298,10 +300,12 @@ export class ColumnarSession {
         collection.id,
         new Map(collection.columns.map(({ name, kind }) => [name, kind])),
       );
-    const port: FacadePort = {
+    this.port = {
       columnsOf: (collection) => this.columnsOf(collection),
       runQuery: (specification, options) =>
         this.runQuery(specification, options),
+      runTogether: (specifications, options) =>
+        this.runTogether(specifications, options),
       runWindow: (specification, window, options) =>
         this.runWindow(specification, window, options),
       subscribeQuery: (specification, dependencies, options, readers) =>
@@ -325,7 +329,7 @@ export class ColumnarSession {
       mutate: (collection, operation, key, values) =>
         this.mutateCollection(collection, operation, key, values),
     };
-    this.db = createCollectionFacades(port, this.#collections);
+    this.db = createCollectionFacades(this.port, this.#collections);
     this.#started = takeStartedBootstrap();
     this.#pending = this.#load(this.#epoch.signal, false);
   }
@@ -529,15 +533,31 @@ export class ColumnarSession {
     options: SealedQueryRunOptions,
   ): Promise<QueryResult> {
     const activation = await this.#ready(options.signal, "read");
-    const executionOptions: QueryExecutionOptions = {
-      ...(options.maxRows === undefined ? {} : { maxRows: options.maxRows }),
-      ...(options.maxBytes === undefined ? {} : { maxBytes: options.maxBytes }),
-    };
     return (
       await this.#execute(activation, (engine) =>
-        engine.query(specification, executionOptions, options.signal),
+        engine.query(specification, executionBounds(options), options.signal),
       )
     ).result;
+  }
+
+  async runTogether(
+    specifications: readonly QuerySpecification[],
+    options: SealedQueryRunOptions,
+  ): Promise<readonly QueryResult[]> {
+    const activation = await this.#ready(options.signal, "read");
+    const members = specifications.map((specification) => ({
+      type: "query" as const,
+      specification,
+      options: executionBounds(options),
+    }));
+    return this.#execute(activation, async (engine) => {
+      const { results } = await engine.frame(members, options.signal, true);
+      return results.map((outcome) => {
+        if (!outcome) throw new Error("a query of the frame has no result");
+        if (!outcome.ok) throw outcome.error;
+        return outcome.result;
+      });
+    });
   }
 
   async runWindow(
@@ -2071,6 +2091,16 @@ export class ColumnarSession {
       copy?.release();
     }
   }
+}
+
+function executionBounds({
+  maxRows,
+  maxBytes,
+}: SealedQueryRunOptions): QueryExecutionOptions {
+  return {
+    ...(maxRows === undefined ? {} : { maxRows }),
+    ...(maxBytes === undefined ? {} : { maxBytes }),
+  };
 }
 
 function untilAborted(work: Promise<void>, signal: AbortSignal): Promise<void> {

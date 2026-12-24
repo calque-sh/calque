@@ -58,6 +58,11 @@ export interface FacadePort {
     specification: QuerySpecification,
     options: SealedQueryRunOptions,
   ) => Promise<QueryResult>;
+  /** Every result at one state, in the order asked. */
+  readonly runTogether: (
+    specifications: readonly QuerySpecification[],
+    options: SealedQueryRunOptions,
+  ) => Promise<readonly QueryResult[]>;
   readonly runWindow: (
     specification: QuerySpecification,
     window: QueryWindow,

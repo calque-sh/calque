@@ -1052,6 +1052,11 @@ describe("exactResponseBuffers", () => {
     return bytes;
   }
 
+  /** `toEqual` walks millions of bytes one by one, which takes seconds. */
+  function expectSameBytes(actual: Uint8Array, expected: Uint8Array) {
+    expect(Buffer.compare(actual, expected)).toBe(0);
+  }
+
   /** Reads `response` to its end in the session's 1 MiB buffers. */
   async function readAll(response: Response, expectedBytes: number) {
     const buffers: Uint8Array[] = [];
@@ -1087,7 +1092,8 @@ describe("exactResponseBuffers", () => {
       MAX_ARTIFACT_CHUNK_BYTES,
       MAX_ARTIFACT_CHUNK_BYTES * 2,
     ]);
-    expect(buffers.map((buffer) => new Uint8Array(buffer))).toEqual([body]);
+    expect(buffers).toHaveLength(1);
+    expectSameBytes(new Uint8Array(buffers[0] ?? new ArrayBuffer()), body);
   });
 
   it("fills buffers of the size asked for, the last holding the rest", async () => {
@@ -1126,7 +1132,7 @@ describe("exactResponseBuffers", () => {
       joined.set(buffer, offset);
       offset += buffer.byteLength;
     }
-    expect(joined).toEqual(body);
+    expectSameBytes(joined, body);
     await expect(
       exactResponseBuffers(byteResponse(body).response, 1, 0).next(),
     ).rejects.toThrow("at least one byte");

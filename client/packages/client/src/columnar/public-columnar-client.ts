@@ -1,4 +1,5 @@
 import type { SyncClient, SyncPublication, SyncStatus } from "../client.js";
+import { runTogether } from "../facade/query-builder.js";
 import type { CollectionShapes } from "../facade/types.js";
 import type { MutationStatus } from "../mutation.js";
 import type { ColumnarSession } from "./session.js";
@@ -22,6 +23,8 @@ export function publicColumnarClient<Collections extends CollectionShapes>(
       session.mutations.subscribeAll(listener),
     execute: (name: string, input?: unknown, options?: unknown) =>
       session.execute(name, input, options),
+    runTogether: (queries: unknown, options?: unknown) =>
+      runTogether(session.port, queries, options),
     catchUp: (options?: { readonly signal?: AbortSignal }) =>
       session.catchUp(options),
     retryMutation: (mutationId: string) => session.mutations.retry(mutationId),

@@ -169,7 +169,6 @@ interface RunOutcome {
     readonly optimisticDeltaStillVisible: boolean;
     readonly committedTitleUnchanged: string;
     /** What the page reads for that row after a source change to it. */
-    readonly titleAfterSourceChange: string;
     readonly sourceTitle: string;
   };
 }
@@ -777,26 +776,18 @@ async function main(): Promise<RunOutcome> {
     psql(
       `UPDATE tasks SET title = '${SOURCE_TITLE}' WHERE id = ${String(REFUSED_TASK_ID)};`,
     );
-    const publicationsBeforeSourceChange = atSettle.publications;
-    await waitFor(
-      "a publication carrying the source change to the refused row",
-      ECHO_TIMEOUT_MS,
-      async () => {
-        const state = await pageState(reader);
-        return state.publications > publicationsBeforeSourceChange;
-      },
-    );
-    const afterSourceChange = await pageState(reader);
-    const titleAfterSourceChange = titleOf(afterSourceChange, REFUSED_TASK_ID);
     assert.equal(
       committedTitle(REFUSED_TASK_ID),
       SOURCE_TITLE,
       "the source change did not commit",
     );
-    assert.equal(
-      titleAfterSourceChange,
-      SOURCE_TITLE,
-      "a refused mutation's delta is masking the canonical value CDC delivered",
+    // A publication is reported once the live queries have started to re-read,
+    // so the row, not the publication, says the change arrived.
+    await waitFor(
+      "the source's value of the refused row, which a delta left behind would mask",
+      ECHO_TIMEOUT_MS,
+      async () =>
+        titleOf(await pageState(reader), REFUSED_TASK_ID) === SOURCE_TITLE,
     );
 
     // Nothing retries on its own: the client dropped the refused mutation's
@@ -859,7 +850,6 @@ async function main(): Promise<RunOutcome> {
         clientStateAfterRefusal: atSettle.state,
         optimisticDeltaStillVisible,
         committedTitleUnchanged: REFUSED_TASK_SEEDED_TITLE,
-        titleAfterSourceChange: titleAfterSourceChange ?? "",
         sourceTitle: SOURCE_TITLE,
       },
     };
