@@ -1,6 +1,6 @@
 import { fromBinary, toBinary } from "@bufbuild/protobuf";
 import { mutation, validateMutationBatchResponse } from "@calque/protocol";
-import { stopReading } from "@calque/worker/columnar";
+import { stopReading, unlessSilent } from "@calque/worker/columnar";
 import { CONTROL_CHARACTER, MAX_ARTIFACT_CHUNK_BYTES } from "./limits.js";
 
 import { timeoutSignal } from "./abort-signal.js";
@@ -43,6 +43,8 @@ const MAX_BOOTSTRAP_ERROR_BYTES = 8 * 1024;
 const MIN_PREPARING_RETRY_MS = 1_000;
 const MAX_PREPARING_RETRY_MS = 300_000;
 const MAX_BEARER_TOKEN_CODE_UNITS = 16_384;
+/** How long a download may deliver nothing before the network counts as cut. */
+const MAX_DOWNLOAD_SILENCE_MS = 30_000;
 
 /**
  * The encodings a plan's selected representation may be in, preferred first.
@@ -104,6 +106,7 @@ interface BootstrapRequest {
 export function requestBootstrapPlan(
   request: BootstrapRequest,
 ): Promise<BootstrapPlan> {
+  const abandoned = new AbortController();
   let response: Promise<Response>;
   try {
     response = request.fetch(
@@ -121,7 +124,9 @@ export function requestBootstrapPlan(
         },
         request.clientInstanceId,
         {
-          signal: request.signal,
+          signal: request.signal
+            ? AbortSignal.any([request.signal, abandoned.signal])
+            : abandoned.signal,
           resident: request.resident,
           held: request.held,
         },
@@ -130,21 +135,24 @@ export function requestBootstrapPlan(
   } catch (error) {
     response = Promise.reject(error);
   }
-  return readBootstrapPlan(response, request.endpoint);
+  return readBootstrapPlan(response, request.endpoint, () => abandoned.abort());
 }
 
 /**
  * The parsed, unexpired plan a bootstrap request's response carries: the
  * session's own request's, or the one the page started and the session
- * adopted, through the same checks.
+ * adopted, through the same checks. One that does not come within
+ * `MAX_PREPARING_WAIT_MS`, which is longer than a server holds a request while
+ * it prepares, counts as cut, and `abandon` ends it.
  */
 export async function readBootstrapPlan(
   pending: Promise<Response>,
   endpoint: URL,
+  abandon?: () => void,
 ): Promise<BootstrapPlan> {
   let response: Response;
   try {
-    response = await pending;
+    response = await unlessSilent(pending, MAX_PREPARING_WAIT_MS, abandon);
   } catch (error) {
     throw networkError(
       error,
@@ -215,11 +223,19 @@ export async function fetchArtifact(
       "reset",
       "bootstrap selected an unsupported artifact encoding",
     );
+  const abandoned = new AbortController();
   let response: Response;
   try {
-    response = await fetchImplementation(
-      artifact.selectedRepresentation.downloadUrl,
-      { method: "GET", cache: "default", ...(signal ? { signal } : {}) },
+    response = await unlessSilent(
+      fetchImplementation(artifact.selectedRepresentation.downloadUrl, {
+        method: "GET",
+        cache: "default",
+        signal: signal
+          ? AbortSignal.any([signal, abandoned.signal])
+          : abandoned.signal,
+      }),
+      MAX_DOWNLOAD_SILENCE_MS,
+      () => abandoned.abort(),
     );
   } catch (error) {
     throw networkError(error, "sync", "artifact download failed");
@@ -228,7 +244,9 @@ export async function fetchArtifact(
     const message = `artifact download failed with HTTP ${response.status}`;
     throw response.status === 401 || response.status === 404
       ? new ArtifactCapabilityError(response.status, message)
-      : responseError(response.status, "sync", message);
+      : unavailable(response)
+        ? new UnavailableError(message, response)
+        : responseError(response.status, "sync", message);
   }
   validateArtifactResponse(response, artifact, expectedMediaType);
   return response;
@@ -342,9 +360,9 @@ export const MAX_PREPARING_WAIT_MS = 120_000;
  * The error a bootstrap refusal reports, decided by its status and the `code`
  * its body names.
  *
- * The status alone is not enough: 503 is also how an ordinary unavailable
- * server answers, and that one is reported rather than waited out or
- * retried. A 400, 413 or 422 refuses the request itself, which the same
+ * The status alone is not enough: 503 is also how a proxy answers for a
+ * server that is away, which is retried on the client's schedule rather than
+ * waited out on the server's. A 400, 413 or 422 refuses the request itself, which the same
  * request would meet again, so none of them is reported as retryable.
  */
 async function bootstrapRefusal(response: Response): Promise<SyncError> {
@@ -369,8 +387,11 @@ async function bootstrapRefusal(response: Response): Promise<SyncError> {
       "the server refused the bootstrap: the working set does not fit memoryBudgetBytes",
     );
   const message = `bootstrap failed with HTTP ${status}${code === undefined ? "" : ` ${code}`}`;
-  if (status === 503 && code === "INTERNAL_RETRYABLE")
-    return new BootstrapUnavailableError(message);
+  if (
+    unavailable(response) &&
+    (code === undefined || code === "INTERNAL_RETRYABLE")
+  )
+    return new UnavailableError(message, response);
   if (status === 400 || status === 413 || status === 422)
     return new SyncError("SERVER_ERROR", "sync", "none", message);
   if (status === 409) return new BootstrapConflictError(message);
@@ -378,15 +399,26 @@ async function bootstrapRefusal(response: Response): Promise<SyncError> {
 }
 
 /**
- * A bootstrap the server answered `503 INTERNAL_RETRYABLE`: it could not plan
- * for a moment, as while it re-establishes its replication session. The
- * bootstrap asks again on the schedule it retries a network failure on.
+ * A bootstrap or an artifact download answered by a server that is away or
+ * full for a moment: `503 INTERNAL_RETRYABLE`, as while it re-establishes its
+ * replication session, or a 429, 502, 503 or 504 that names no code, which a
+ * proxy sends while it cannot reach the server. It is asked for again on the
+ * schedule a network failure is.
  */
-export class BootstrapUnavailableError extends SyncError {
-  constructor(message: string) {
+export class UnavailableError extends SyncError {
+  /** What the answer's `Retry-After` asks for, 0 without one. */
+  readonly retryAfterMs: number;
+
+  constructor(message: string, response: Response) {
     super("SERVER_ERROR", "sync", "retry", message);
-    this.name = "BootstrapUnavailableError";
+    this.name = "UnavailableError";
+    const header = response.headers.get("retry-after");
+    this.retryAfterMs = header === null ? 0 : retryAfterMs(header);
   }
+}
+
+function unavailable({ status }: Response): boolean {
+  return status === 429 || (status >= 502 && status <= 504);
 }
 
 /**
@@ -450,8 +482,9 @@ async function responseBytes(
     while (true) {
       let next: ReadableStreamReadResult<Uint8Array>;
       try {
-        next = await reader.read();
+        next = await unlessSilent(reader.read(), MAX_DOWNLOAD_SILENCE_MS);
       } catch (error) {
+        void stopReading(reader);
         throw networkError(error, scope, "HTTP response stream failed");
       }
       if (next.done) break;
@@ -522,7 +555,10 @@ export async function* exactResponseBuffers(
       const requested = Math.min(MAX_ARTIFACT_CHUNK_BYTES, capacity - filled);
       let next: ReadableStreamReadResult<Uint8Array<ArrayBufferLike>>;
       try {
-        next = await reader.read(new Uint8Array(buffer, filled, requested));
+        next = await unlessSilent(
+          reader.read(new Uint8Array(buffer, filled, requested)),
+          MAX_DOWNLOAD_SILENCE_MS,
+        );
       } catch (error) {
         throw networkError(error, "sync", "artifact response stream failed");
       }
@@ -631,7 +667,7 @@ export function exactResponsePieces(
       for (;;) {
         let next: ReadableStreamReadResult<Uint8Array>;
         try {
-          next = await reader.read();
+          next = await unlessSilent(reader.read(), MAX_DOWNLOAD_SILENCE_MS);
         } catch (error) {
           throw networkError(error, "sync", "artifact response stream failed");
         }

@@ -254,7 +254,11 @@ describe("a bootstrap request the page starts", () => {
     const [startedUrl, startedInit] = fetcher.mock.calls[0] ?? [];
     const [ownUrl, ownInit] = own.mock.calls[0] ?? [];
     expect(String(startedUrl)).toBe(String(ownUrl));
-    expect(startedInit).toEqual(ownInit);
+    // The session can also give its own up.
+    expect(ownInit).toEqual({
+      ...startedInit,
+      signal: expect.any(AbortSignal),
+    });
     expect(started.parameters).toEqual({
       ...parameters(),
       acceptedEncodings: DECODING_ARTIFACT_ENCODINGS,

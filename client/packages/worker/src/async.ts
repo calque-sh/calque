@@ -23,6 +23,26 @@ export function delay(
 }
 
 /**
+ * Settles as `pending` does, unless that takes longer than `milliseconds`: a
+ * frozen server or a path that drops packets ends no request, so this rejects
+ * with the `TypeError` a cut one rejects with, and calls `abandon` to end what
+ * is behind `pending`.
+ */
+export function unlessSilent<T>(
+  pending: Promise<T>,
+  milliseconds: number,
+  abandon?: () => void,
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new TypeError(`no answer for ${milliseconds} ms`));
+      abandon?.();
+    }, milliseconds);
+    pending.then(resolve, reject).finally(() => clearTimeout(timer));
+  });
+}
+
+/**
  * Returns `promise`, started now and awaited later, if at all. Whoever awaits
  * it sees its rejection; until then the rejection is not reported unhandled.
  */

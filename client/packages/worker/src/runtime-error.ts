@@ -18,6 +18,12 @@ type RuntimeErrorCode =
    * to be tried again.
    */
   | "CANCELLED"
+  /**
+   * The change endpoint's address answered a request with a refusal that is
+   * not calque's, as a proxy without a route does. The live session retries a
+   * few.
+   */
+  | "CHANGE_REQUEST_REFUSED"
   /** The mount fell behind the source's durable range and must rebuild. */
   | "RESNAPSHOT_REQUIRED"
   /**

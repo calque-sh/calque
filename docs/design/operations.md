@@ -775,9 +775,22 @@ write transaction, an unreachable catalog, or a fenced generation whose
 artifact failed to publish, which a restart retries. Application `/v1/`
 requests are rejected only while the CDC runtime is stopped or re-establishing
 its session: the bootstrap is answered `503` `INTERNAL_RETRYABLE`, which the
-client asks again for on its network-retry schedule, for up to 9.75 s, and
+client asks again for on its network-retry schedule, for up to 9.75 s, as it
+does for a `429`, `502`, `503` or `504` from a proxy or from a full server, and
 every other `/v1/` route an empty `503`, except artifact objects, which are
-served. A page's change requests retry a `503` after 100 ms, doubling to 5 s.
+served. A page's change requests retry a `503` after 100 ms, doubling to 5 s,
+and do the same for 11 retries in a row, about 31 s, for a 4xx without calque's
+error frame, as a proxy sends while it has no route; the page then reports
+`SERVER_ERROR` with the status.
+A server that is frozen, or a path that drops packets, answers nothing. A page
+gives up on a change request that stays silent for 10 s past the wait it asked
+for, 30 s live and 120 s for a catch-up, on a bootstrap after 120 s and on an
+artifact download after 30 s without a byte, and asks each again as it does
+when the network cuts it.
+A page whose load outlasts those retries shows `error` and asks for a plan
+again every 4 to 6 s, or as `Retry-After` asks, with a fresh `auth()` each
+time, until the server answers. Expect that traffic from every open page after
+a long outage.
 A source that is behind still serves them from the canonical
 log at the log's own cursor: a refusal would not make the client current,
 only add its retry delay to the lag.

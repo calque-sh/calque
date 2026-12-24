@@ -7,7 +7,7 @@
     "./bootstrap-render",
     "./vite"
   ],
-  "reachableDeclarationGraphSha256": "3a49c0acd6d22ac6efda5babeb8d38f417c222821a8a1bed6269c45b1808601d",
+  "reachableDeclarationGraphSha256": "14e810dc27f6fd49e95b98484da9cd5ed16b0f634ac8d81eb998e4ad7b179f9d",
   "rootValues": [
     "MutationSubmissionError",
     "SyncError",

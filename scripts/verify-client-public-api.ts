@@ -110,7 +110,7 @@ interface ClientGeneratedRuntime {
 // The digest of the built `@calque/react` declaration graph. It covers the
 // declarations' doc comments as well as their shapes.
 const CURRENT_REACT_DECLARATION_GRAPH_SHA256 =
-  "5c2a4fab4fcab9374cf550745f27e9af352c44a15924e4a547d443847f4fc82f";
+  "cb80aa76de5942959bde4ba8d6ade0f45f0d6a391d68cc59f65f642d7083899f";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const clientRoot = join(root, "client/packages/client");
@@ -709,6 +709,9 @@ const CORE_ROOT_VALUES: readonly string[] = [
   "QueryError",
   "artifactBase",
   "canonicalQuerySpecification",
+  // The worker answers a live query whose columns have not moved without
+  // reading it again.
+  "columnsRead",
   // The worker decodes change frames outside this package with this same
   // microseconds-to-text conversion.
   "directColumnarTimestampText",
@@ -784,7 +787,7 @@ const CORE_ROOT_TYPES: readonly string[] = [
 // Every declaration reachable from `dist/index.d.ts`, digested, so a changed
 // field type or a widened union fails the gate.
 const CORE_DECLARATION_GRAPH_SHA256 =
-  "ec8a4f78429a8136b3e616fb7204f2a90efe2ac8da3698ffbc6fceea3416f314";
+  "ba322cdfe0fee724397cf71f57e232d02395edc695d98312f295ca58d1d2c331";
 // Core is the bottom of the client stack and names no package above it.
 const CORE_FORBIDDEN_UPWARD_PACKAGES: readonly string[] = [
   "@calque/client",

@@ -53,7 +53,7 @@ export {
 } from "./stored-rows.js";
 export type { StoreOutcome } from "./stored-rows-protocol.js";
 export { DECODER_INPUT_WINDOW_BYTES } from "./columnar-decoder-protocol.js";
-export { awaitedLater, delay, stopReading } from "./async.js";
+export { awaitedLater, delay, stopReading, unlessSilent } from "./async.js";
 // `ColumnarLiveSession` has its own entry point,
 // `@calque/worker/columnar-live`: it carries the protobuf runtime and the
 // change-stream schemas, which a mount that never goes live should not load.

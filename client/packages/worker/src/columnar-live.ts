@@ -28,7 +28,13 @@ import {
   change,
 } from "@calque/protocol";
 
-import { awaitedLater, BoundedQueue, delay, stopReading } from "./async.js";
+import {
+  awaitedLater,
+  BoundedQueue,
+  delay,
+  stopReading,
+  unlessSilent,
+} from "./async.js";
 import type {
   AppliedChangeBatch,
   ApplyChangeOptions,
@@ -40,6 +46,8 @@ const CHANGE_MEDIA_TYPE = "application/vnd.calque.change.v1+protobuf";
 const REGISTERS_WRITES_HEADER = "x-calque-registers-writes";
 const RETRY_INITIAL_MS = 100;
 const RETRY_MAX_MS = 5_000;
+/** The retries of refusals that are not calque's, which take 31 s. */
+const MAX_REFUSED_RETRIES = 11;
 /**
  * The most transactions a request asks for in one batch. A batch applies only
  * once all of it has arrived, so this bounds the work left after a live
@@ -51,6 +59,12 @@ const MAX_BATCH_TRANSACTIONS = 250;
 const MAX_CATCH_UP_BATCHES = 16_384;
 /** The longest `long_poll_timeout_ms` the change endpoint accepts. */
 const MAX_LONG_POLL_TIMEOUT_MS = 120_000;
+/**
+ * How long past the wait a request asked for the server may stay silent. The
+ * server ends every response by that wait, and builds a batch in between, so
+ * more silence is a frozen server or a dead path, and is asked past.
+ */
+const SILENCE_MARGIN_MS = 10_000;
 const MAX_ERROR_BODY_BYTES = 64 * 1024;
 
 const encoder = new TextEncoder();
@@ -230,6 +244,7 @@ export class ColumnarLiveSession {
    */
   #nudged = false;
   #retryDelayMs = RETRY_INITIAL_MS;
+  #refusedRetries = 0;
   #catchUpBatches = 0;
   #batches = 0;
   #transactions = 0;
@@ -356,8 +371,15 @@ export class ColumnarLiveSession {
       } catch (error) {
         if (this.#controller !== controller || controller.signal.aborted)
           return;
-        if (error instanceof RuntimeError && error.code === "CANCELLED") {
+        const refused =
+          error instanceof RuntimeError &&
+          error.code === "CHANGE_REQUEST_REFUSED";
+        if (
+          (error instanceof RuntimeError && error.code === "CANCELLED") ||
+          (refused && this.#refusedRetries < MAX_REFUSED_RETRIES)
+        ) {
           if (this.#nudged) continue;
+          if (refused) this.#refusedRetries += 1;
           await delay(this.#retryDelayMs, controller.signal);
           this.#retryDelayMs = Math.min(this.#retryDelayMs * 2, RETRY_MAX_MS);
           continue;
@@ -391,8 +413,15 @@ export class ColumnarLiveSession {
     this.#poll = poll;
     this.#nudged = false;
     const terms = this.#terms;
+    const silence = requestedWait(this.#options, fence) + SILENCE_MARGIN_MS;
+    const heard = <T>(pending: Promise<T>): Promise<T> =>
+      unlessSilent(pending, silence, forward);
     try {
-      const response = await this.#request(poll.signal, fence, terms);
+      const response = await heard(
+        this.#request(poll.signal, fence, terms),
+      ).catch((error: unknown) => {
+        throw transportError(error, poll.signal);
+      });
       if (
         fence === undefined &&
         !poll.signal.aborted &&
@@ -413,7 +442,7 @@ export class ColumnarLiveSession {
         try {
           for (;;) {
             await arrived.room();
-            const next = await reader?.read();
+            const next = reader && (await heard(reader.read()));
             if (!next || next.done) break;
             // One chunk's batches are applied as one group.
             const batches = splitter.push(next.value);
@@ -516,6 +545,7 @@ export class ColumnarLiveSession {
     this.#options.onPublished?.(applied);
     if (reachedFence) this.#live.resolve();
     this.#retryDelayMs = RETRY_INITIAL_MS;
+    this.#refusedRetries = 0;
   }
 
   async #request(
@@ -542,6 +572,20 @@ export class ColumnarLiveSession {
   }
 }
 
+/**
+ * How long a request lets its response stay open. A fenced catch-up never
+ * waits for the head, so its wait only bounds how long its response may run. A
+ * shorter one would split the catch-up into requests with a gap between each.
+ */
+function requestedWait(
+  options: ColumnarLiveRequestOptions,
+  fence: ColumnarChangeFence | undefined,
+): number {
+  return fence && options.longPollTimeoutMs > 0
+    ? MAX_LONG_POLL_TIMEOUT_MS
+    : options.longPollTimeoutMs;
+}
+
 /** The encoded `ChangeRequest` asking from `cursor`, to `fence` if any. */
 function changeRequestBody(
   options: ColumnarLiveRequestOptions,
@@ -553,13 +597,7 @@ function changeRequestBody(
   const startsByTable = new Map(
     fence?.tableStarts.map((start) => [start.tableId, start] as const),
   );
-  // A fenced catch-up never waits for the head, so its wait only bounds how
-  // long its response may run. A shorter one would split the catch-up into
-  // requests with a gap between each.
-  const wait =
-    fence && options.longPollTimeoutMs > 0
-      ? MAX_LONG_POLL_TIMEOUT_MS
-      : options.longPollTimeoutMs;
+  const wait = requestedWait(options, fence);
   const request = create(change.ChangeRequestSchema, {
     protocolVersion: 1,
     planId: terms.planId,
@@ -639,7 +677,9 @@ async function sendChangeRequest(
           ? "RESNAPSHOT_REQUIRED"
           : response.status >= 500 || response.status === 429
             ? "CANCELLED"
-            : "CHANGE_STREAM_INVALID",
+            : refusal
+              ? "CHANGE_STREAM_INVALID"
+              : "CHANGE_REQUEST_REFUSED",
       `change request failed with HTTP ${response.status}${describeRefusal(refusal)}`,
     );
   }

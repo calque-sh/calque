@@ -278,11 +278,13 @@ describe("requestBootstrapPlan", () => {
     });
   });
 
-  it("hands the caller's signal to the request", async () => {
+  it("aborts the request with the caller's signal", async () => {
     const fetcher = planFetch();
     const controller = new AbortController();
     await requestBootstrapPlan(request(fetcher, controller.signal));
-    expect(fetcher.mock.calls[0]?.[1]?.signal).toBe(controller.signal);
+    expect(fetcher.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
+    controller.abort();
+    expect(fetcher.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
   });
 
   it("posts exactly the method, headers, body and signal, with no cache mode", async () => {
@@ -303,16 +305,7 @@ describe("requestBootstrapPlan", () => {
       method: "POST",
       headers,
       body: expect.any(String),
-    });
-
-    const signalled = planFetch();
-    const controller = new AbortController();
-    await requestBootstrapPlan(request(signalled, controller.signal));
-    expect(signalled.mock.calls[0]?.[1]).toStrictEqual({
-      method: "POST",
-      headers,
-      body: expect.any(String),
-      signal: controller.signal,
+      signal: expect.any(AbortSignal),
     });
   });
 
@@ -547,8 +540,10 @@ describe("fetchArtifact", () => {
     );
     expect(fetcher).toHaveBeenCalledWith(
       selected.selectedRepresentation.downloadUrl,
-      expect.objectContaining({ method: "GET", signal: controller.signal }),
+      expect.objectContaining({ method: "GET" }),
     );
+    controller.abort();
+    expect(fetcher.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
   });
 });
 

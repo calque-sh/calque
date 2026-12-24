@@ -15,6 +15,7 @@ import {
   stubThreads,
   PACED_BYTES,
   makeAttemptedClient,
+  makeClient,
   makeRebuildableClient,
   settled,
 } from "./session.fixture.js";
@@ -180,6 +181,58 @@ describe("direct-columnar session", () => {
         workers[0]?.requests.filter(({ type }) => type === "artifact-end"),
       ).toEqual([expect.objectContaining({ chunks: 3 })]);
       await client.close();
+    });
+
+    it("resumes a download cut again minutes later, once it has got further", async () => {
+      stubThreads(8);
+      const body = patternBytes(LONG_ARTIFACT_BYTES);
+      let now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+      let responses = 0;
+      const { client, requests } = makeAttemptedClient(
+        (inner) => async (input, init) => {
+          if (!String(input).endsWith("/artifact-1")) return inner(input, init);
+          responses += 1;
+          now += 150_000;
+          // Each of the first two responses hands over one more chunk.
+          const cutAt =
+            responses < 3 ? responses * CHUNK_BYTES + PACED_BYTES : undefined;
+          let given = 0;
+          const stream = new ReadableStream({
+            type: "bytes",
+            pull(controller) {
+              if (cutAt !== undefined && given >= cutAt) {
+                controller.error(new TypeError("network error"));
+                return;
+              }
+              if (given >= body.byteLength) {
+                controller.close();
+                controller.byobRequest?.respond(0);
+                return;
+              }
+              const next = body.slice(given, given + PACED_BYTES);
+              given += next.byteLength;
+              controller.enqueue(next);
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: {
+              ...artifactHeaders,
+              "content-length": String(body.byteLength),
+            },
+          });
+        },
+        longPlan(LONG_ARTIFACT_BYTES),
+      );
+      try {
+        expect(await settled(client)).toEqual({ state: "ready" });
+        expect(requests("/v1/bootstrap")).toBe(1);
+        expect(requests("/artifact-1")).toBe(3);
+      } finally {
+        clock.mockRestore();
+        await client.close();
+      }
     });
 
     it("reports the download's own error once the schedule is spent", async () => {
@@ -914,6 +967,118 @@ describe("direct-columnar session", () => {
         { id: 2n, level: "epoch-two" },
       ]);
       await client.close();
+    });
+  });
+
+  describe("a server that goes silent", () => {
+    // A frozen server, or a path that drops packets, neither answers a request
+    // nor ends its body, so nothing rejects until the page gives up on it.
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    /** Lets the fake timers pass `ms` in steps, with real work between them. */
+    async function pass(ms: number): Promise<void> {
+      for (let step = 0; step < 20; step += 1) {
+        await vi.advanceTimersByTimeAsync(ms / 20);
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    }
+
+    /** Closes on the real clock: an aborted poll reports it on a timer. */
+    async function close(client: SyncClient<Collections>): Promise<void> {
+      vi.useRealTimers();
+      await client.close();
+    }
+
+    function neverEnding(
+      first?: Uint8Array,
+      signal?: AbortSignal | null,
+    ): ReadableStream {
+      return new ReadableStream({
+        type: "bytes",
+        start(controller) {
+          if (first) controller.enqueue(first.slice());
+          signal?.addEventListener("abort", () =>
+            controller.error(signal.reason),
+          );
+        },
+      });
+    }
+
+    for (const [name, silence] of [
+      ["no answer", () => new Promise<Response>(() => undefined)],
+      [
+        "a body that stops part way",
+        () =>
+          Promise.resolve(
+            new Response(neverEnding(new Uint8Array(1)), {
+              headers: {
+                "content-type": "application/vnd.calque.direct-columnar.v4",
+                "content-length": String(ARTIFACT_BYTES),
+              },
+            }),
+          ),
+      ],
+    ] satisfies [string, () => Promise<Response>][])
+      it(`downloads the artifact again after ${name} for 30 seconds`, async () => {
+        let silences = 0;
+        const { client, requests } = makeAttemptedClient(
+          (inner) => (input, init) =>
+            String(input).endsWith("/artifact-1") && (silences += 1) === 1
+              ? silence()
+              : inner(input, init),
+        );
+        await vi.waitFor(() => expect(requests("/artifact-1")).toBe(1));
+        await pass(25_000);
+        expect(requests("/artifact-1")).toBe(1);
+        await pass(10_000);
+        expect(client.status).toEqual({ state: "ready" });
+        expect(requests("/artifact-1")).toBe(2);
+        expect(requests("/v1/bootstrap")).toBe(1);
+        await close(client);
+      });
+
+    it("asks for the plan again after no answer for two minutes", async () => {
+      let silences = 0;
+      let abandoned = false;
+      const { client, requests } = makeAttemptedClient(
+        (inner) => (input, init) => {
+          if (!String(input).endsWith("/v1/bootstrap") || (silences += 1) > 1)
+            return inner(input, init);
+          init?.signal?.addEventListener("abort", () => (abandoned = true));
+          return new Promise<Response>(() => undefined);
+        },
+      );
+      await vi.waitFor(() => expect(requests("/v1/bootstrap")).toBe(1));
+      // A server may hold a bootstrap for a minute while it prepares a
+      // tenant, and plan it for half a minute more.
+      await pass(110_000);
+      expect(requests("/v1/bootstrap")).toBe(1);
+      await pass(15_000);
+      expect(client.status).toEqual({ state: "ready" });
+      expect(abandoned).toBe(true);
+      await close(client);
+    });
+
+    it("follows the change stream again, with its rows shown throughout", async () => {
+      let streams = 0;
+      const { client } = makeClient(plan(), (_input, init) => {
+        streams += 1;
+        return Promise.resolve(
+          new Response(neverEnding(undefined, init?.signal)),
+        );
+      });
+      await vi.waitFor(() => expect(client.status.state).toBe("ready"));
+      await vi.waitFor(() => expect(streams).toBe(1));
+      // The fixture plan's one-second wait, and the margin.
+      await pass(12_000);
+      expect(streams).toBe(2);
+      expect(client.status).toEqual({ state: "ready" });
+      await close(client);
     });
   });
 

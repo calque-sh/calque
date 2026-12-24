@@ -341,6 +341,39 @@ describe("React query resources", () => {
     expect(seen.at(-1)).toBe(closed);
   });
 
+  it("goes from an outage's error to the rows when the client loads again", async () => {
+    const resource = new ResourceStub();
+    const sync = client();
+    const error = new SyncError(
+      "NETWORK_ERROR",
+      "sync",
+      "retry",
+      "bootstrap request failed",
+    );
+    const source = countQuery(resource).source;
+    function Probe() {
+      const query = useLiveQuery(source);
+      const state = useSyncStatus((status) => status.state);
+      const count = query.status === "ready" ? query.result[0]?.count : "none";
+      return <div>{`${state}:${query.status}:${count}`}</div>;
+    }
+    render(
+      <SyncProvider client={sync}>
+        <Probe />
+      </SyncProvider>,
+    );
+    act(() => {
+      sync.setStatus({ state: "error", error });
+      resource.publish({ status: "error", error });
+    });
+    expect(await screen.findByText("error:error:none")).toBeTruthy();
+    act(() => {
+      sync.setStatus({ state: "ready" });
+      resource.publish({ status: "ready", result: [{ count: 2 }] });
+    });
+    expect(await screen.findByText("ready:ready:2")).toBeTruthy();
+  });
+
   it("throws the exact published SyncError through Suspense", async () => {
     const resource = new ResourceStub();
     const sync = client();

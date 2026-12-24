@@ -26,8 +26,9 @@ pub const LOCAL_LONG_POLL_TIMEOUT_MS: u32 = 30_000;
 /// response-body lifetime or fail immediately without queueing. A change
 /// stream holds one only until its response opens. Every browser of a
 /// restarted process bootstraps again at once and waits for a planner's turn
-/// holding its permit, and a refused bootstrap is not retried, so the default
-/// admits as many requests as browsers it keeps streams open for.
+/// holding its permit, and a refused bootstrap is retried for about ten
+/// seconds only, so the default admits as many requests as browsers it keeps
+/// streams open for.
 pub const DEFAULT_MAX_INFLIGHT_REQUESTS: usize = DEFAULT_MAX_OPEN_STREAMS;
 /// How long a route may wait for a request's body to arrive whole, counted
 /// from its first read of it. A body still arriving then is answered `408`

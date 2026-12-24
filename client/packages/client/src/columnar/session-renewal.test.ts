@@ -37,9 +37,18 @@ function json(value: unknown, status = 200): Response {
   });
 }
 
-/** The fixture plan, expiring `LIFE_MS` from now. */
-function initialPlan(): Record<string, unknown> {
+/** The fixture plan, with the longest wait a change request may ask for. */
+function longWaitPlan(): Record<string, unknown> {
   const value = plan();
+  Object.assign(value.changeStream as Record<string, unknown>, {
+    longPollTimeoutMs: 120_000,
+  });
+  return value;
+}
+
+/** That plan, expiring `LIFE_MS` from now. */
+function initialPlan(): Record<string, unknown> {
+  const value = longWaitPlan();
   value.expiresAt = new Date(Date.now() + LIFE_MS).toISOString();
   return value;
 }
@@ -54,7 +63,7 @@ function renewedPlan(
   cursor: string,
   expiresAt = Date.now() + LIFE_MS,
 ): Record<string, unknown> {
-  const value = plan();
+  const value = longWaitPlan();
   value.planId = `plan-${String(count + 1)}`;
   value.expiresAt = new Date(expiresAt).toISOString();
   (value.authorization as Record<string, unknown>).scopeToken =
@@ -155,17 +164,30 @@ function marks(name: string): number {
   return performance.getEntriesByName(`calque:${name}`).length;
 }
 
-/** The plan id and scope token of each change request, in order. */
+/**
+ * The plan id and scope token the change requests carried, in order, each
+ * named once: a poll held past its wait is asked again under the same ones.
+ */
 function polled(
   poll: ReturnType<typeof controllableLongPoll>,
 ): (readonly [string, string])[] {
-  return poll.requests.map(
-    (request) =>
-      [
-        request.planId,
-        decoder.decode(request.authorizationScopeToken),
-      ] as const,
+  const terms = new Map(
+    poll.requests.map(({ planId, authorizationScopeToken }) => [
+      planId,
+      decoder.decode(authorizationScopeToken),
+    ]),
   );
+  return [...terms];
+}
+
+/** Answers the open poll, and waits for the one that follows it. */
+async function answer(
+  poll: ReturnType<typeof controllableLongPoll>,
+): Promise<void> {
+  await until(() => poll.open === 1, "an open poll");
+  const sent = poll.requests.length;
+  poll.answer();
+  await until(() => poll.requests.length > sent, "the next poll");
 }
 
 /** The plan id each `change` request to the worker named, if any. */
@@ -233,13 +255,10 @@ describe("a session renews its plan before it expires", () => {
     // The poll in flight keeps the plan it was sent under; the next one, and
     // the batches that answer it, carry the renewed plan.
     worker.changeOutcome = { cursor: "cursor-q" };
-    poll.answer();
-    await until(() => poll.requests.length === 2, "the next poll");
-    poll.answer();
-    await until(() => poll.requests.length === 3, "a third poll");
+    await answer(poll);
+    await answer(poll);
     expect(polled(poll)).toEqual([
       ["plan-1", "scope-secret"],
-      ["plan-2", "scope-secret-2"],
       ["plan-2", "scope-secret-2"],
     ]);
     expect(appliedUnder(worker)).toEqual([undefined, "plan-2"]);
@@ -342,8 +361,7 @@ describe("a session renews its plan before it expires", () => {
     await until(() => made.renewals.length === 1, "the first renewal");
     await vi.advanceTimersByTimeAsync(1_000);
     await until(() => marks("plan:renewed") === 1, "the retried renewal");
-    made.poll.answer();
-    await until(() => made.poll.requests.length === 2, "the next poll");
+    await answer(made.poll);
     expect(polled(made.poll)[1]).toEqual(["plan-2", "scope-secret-2"]);
     await close(made);
   });
@@ -367,9 +385,8 @@ describe("a session renews its plan before it expires", () => {
       await quiet();
       expect(made.renewals).toHaveLength(1);
       expect(made.client.status).toEqual({ state: "ready" });
-      made.poll.answer();
-      await until(() => made.poll.requests.length === 2, "the next poll");
-      expect(polled(made.poll)[1]).toEqual(["plan-1", "scope-secret"]);
+      await answer(made.poll);
+      expect(polled(made.poll)).toEqual([["plan-1", "scope-secret"]]);
       await close(made);
     },
   );
@@ -403,9 +420,8 @@ describe("a session renews its plan before it expires", () => {
     await vi.advanceTimersByTimeAsync(10 * MINUTE);
     await until(() => marks("plan:renewal-refused") === 1, "the refusal");
     expect(marks("plan:renewed")).toBe(0);
-    made.poll.answer();
-    await until(() => made.poll.requests.length === 2, "the next poll");
-    expect(polled(made.poll)[1]).toEqual(["plan-1", "scope-secret"]);
+    await answer(made.poll);
+    expect(polled(made.poll)).toEqual([["plan-1", "scope-secret"]]);
     expect(made.workerFactory).toHaveBeenCalledTimes(1);
     await close(made);
   });
@@ -426,8 +442,7 @@ describe("a session renews its plan before it expires", () => {
     expect(marks("plan:renewed")).toBe(0);
     await vi.advanceTimersByTimeAsync(1_000);
     await until(() => marks("plan:renewed") === 1, "the second renewal");
-    made.poll.answer();
-    await until(() => made.poll.requests.length === 2, "the next poll");
+    await answer(made.poll);
     expect(polled(made.poll)[1]).toEqual(["plan-2", "scope-secret-2"]);
     await close(made);
   });

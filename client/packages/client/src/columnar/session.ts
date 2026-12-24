@@ -76,7 +76,6 @@ import {
 import {
   ArtifactPreparingError,
   ArtifactCapabilityError,
-  BootstrapUnavailableError,
   MAX_PREPARING_WAIT_MS,
   artifactTransportProfile,
   DIRECT_COLUMNAR_ARTIFACT_MEDIA_TYPE,
@@ -103,7 +102,7 @@ import {
   sendStoredArtifact,
   type HandedChunks,
 } from "./artifact-download.js";
-import { BOOTSTRAP_RETRY_DELAYS_MS, Replan } from "./bootstrap-retry.js";
+import { laterMs, Replan, retryDelayMs, transient } from "./bootstrap-retry.js";
 import { encodeCrudOperation } from "./mutation-encoding.js";
 import {
   MutationTracker,
@@ -873,11 +872,12 @@ export class ColumnarSession {
     epoch: AbortSignal,
     rebuilding: boolean,
     retry?: Replan,
+    reporting?: SyncError,
   ): Promise<void> {
     let activation: Activation | undefined;
     let changed: ReturnType<QueryFrames["install"]>;
     try {
-      activation = await this.#activate(epoch, retry);
+      activation = await this.#activate(epoch, retry, reporting);
       // Private batches can advance the worker while it reads. Check the
       // answer and publish on the same turn, including any returning views.
       do {
@@ -910,7 +910,7 @@ export class ColumnarSession {
           this.#setStatus({ state: "initializing" });
         }
         if (epoch.aborted) return;
-        return this.#load(epoch, rebuilding, again);
+        return this.#load(epoch, rebuilding, again, reporting);
       }
       const reported = this.#rebuildOrReport(
         activationError(
@@ -921,6 +921,7 @@ export class ColumnarSession {
       if (reported) {
         this.#retirePrevious();
         this.#settle(reported);
+        if (transient(reported)) void this.#loadLater(epoch, reported);
       }
       return;
     }
@@ -936,6 +937,17 @@ export class ColumnarSession {
         member.notify();
       }
     if (!epoch.aborted) void this.#keepRenewing(activation);
+  }
+
+  /**
+   * Loads again after an outage the load's own retries did not outlast. The
+   * status stays `error` until the load succeeds or meets another error, and
+   * `reset()`, `refresh()` and `close()` end the wait with the epoch.
+   */
+  async #loadLater(epoch: AbortSignal, reporting: SyncError): Promise<void> {
+    await delay(laterMs(reporting), epoch);
+    if (epoch.aborted) return;
+    this.#pending = this.#load(epoch, true, undefined, reporting);
   }
 
   /** Start recovery within the retry budget, or return the error to report. */
@@ -975,7 +987,11 @@ export class ColumnarSession {
   #settle(error: SyncError): void {
     const reason = this.#lockReason(error);
     if (reason) this.#lock(reason, error);
-    else this.#setStatus({ state: "error", error });
+    else if (
+      this.#status.state !== "error" ||
+      this.#status.error.message !== error.message
+    )
+      this.#setStatus({ state: "error", error });
   }
 
   #lockReason(error: SyncError): AuthorizationRecovery | undefined {
@@ -1171,14 +1187,12 @@ export class ColumnarSession {
   }
 
   /**
-   * Requests the bootstrap plan, retrying a `NETWORK_ERROR` or a
-   * `503 INTERNAL_RETRYABLE` on `BOOTSTRAP_RETRY_DELAYS_MS` and a
-   * `503 ARTIFACT_PREPARING` or
-   * `SCHEMA_SUSPENDED` on the server's
-   * `Retry-After`, up to `MAX_PREPARING_WAIT_MS` from the first such answer,
+   * Requests the bootstrap plan, retrying a network failure or a server that
+   * is away on `retryDelayMs`, and a `503 ARTIFACT_PREPARING` or
+   * `SCHEMA_SUSPENDED` on the server's `Retry-After`, up to `MAX_PREPARING_WAIT_MS` from the first such answer,
    * while the status is `preparing`. The bound is wall time, because a server
    * may hold each request open while it prepares. Any other answer is
-   * reported without a second request.
+   * reported without a second request, and so is a failure when asking `once`.
    */
   async #requestPlan(
     bearerToken: string,
@@ -1186,12 +1200,14 @@ export class ColumnarSession {
     epoch: AbortSignal,
     adopted: Promise<Response> | undefined,
     newestCut: boolean,
+    once: boolean,
   ): Promise<BootstrapPlan> {
     let preparingSince: number | undefined;
+    let failingSince: number | undefined;
     // An adopted request is the first attempt; every later one is the
     // session's own.
     let first = adopted;
-    for (let attempt = 0; ;) {
+    for (let attempt = once ? Infinity : 0; ;) {
       try {
         const response = first;
         first = undefined;
@@ -1215,6 +1231,7 @@ export class ColumnarSession {
           // The server's schedule, not an attempt of ours: waiting out an
           // artifact the server is publishing does not consume the budget for
           // a service that is not answering at all.
+          failingSince = undefined;
           preparingSince ??= Date.now();
           if (
             Date.now() - preparingSince + error.retryAfterMs >
@@ -1227,23 +1244,27 @@ export class ColumnarSession {
           epoch.throwIfAborted();
           continue;
         }
-        const delayMs = BOOTSTRAP_RETRY_DELAYS_MS[attempt];
+        failingSince ??= Date.now();
+        const delayMs = retryDelayMs(error, attempt, failingSince);
         attempt += 1;
-        if (
-          delayMs === undefined ||
-          !(
-            error instanceof BootstrapUnavailableError ||
-            (error instanceof SyncError && error.code === "NETWORK_ERROR")
-          )
-        )
-          throw error;
+        if (delayMs === undefined) throw error;
         await delay(delayMs, epoch);
         epoch.throwIfAborted();
       }
     }
   }
 
-  async #activate(epoch: AbortSignal, retry?: Replan): Promise<Activation> {
+  /**
+   * One load, from `auth()` to a mount on the plan's fence. One that starts
+   * while the session is `reporting` an outage asks for the plan once, starts
+   * its workers only for a server that answers, and takes a failing `auth()`
+   * for the same outage.
+   */
+  async #activate(
+    epoch: AbortSignal,
+    retry?: Replan,
+    reporting?: SyncError,
+  ): Promise<Activation> {
     const started = this.#started;
     this.#started = undefined;
     mark("activate");
@@ -1252,12 +1273,30 @@ export class ColumnarSession {
     let adopted: Promise<Response> | undefined;
     try {
       transport = artifactTransportProfile();
-      auth = sealAuthSnapshot(await this.#options.auth());
+      let grant: unknown;
+      try {
+        grant = await this.#options.auth();
+      } catch (error) {
+        throw reporting ?? error;
+      }
+      auth = sealAuthSnapshot(grant);
       epoch.throwIfAborted();
       adopted = this.#adopt(started, auth.bearerToken, transport);
     } finally {
       if (started && adopted === undefined) discardStartedBootstrap(started);
     }
+    const request = (): Promise<BootstrapPlan> => {
+      mark("bootstrap:request");
+      return this.#requestPlan(
+        auth.bearerToken,
+        transport,
+        epoch,
+        adopted,
+        retry?.exhaustedCut !== undefined,
+        reporting !== undefined,
+      );
+    };
+    const answered = reporting ? await request() : undefined;
     // The hashers load while the plan is requested. The epoch ending
     // terminates them at once: a load waiting for the engine worker to make
     // room for a chunk would otherwise hold them until the chunk's deadline.
@@ -1265,7 +1304,8 @@ export class ColumnarSession {
     const closeHashers = (): void => hashers.close();
     epoch.addEventListener("abort", closeHashers, { once: true });
     try {
-      return await this.#mount(epoch, auth, transport, hashers, adopted, retry);
+      const plan = answered ?? (await request());
+      return await this.#mount(epoch, plan, transport, hashers, retry);
     } finally {
       epoch.removeEventListener("abort", closeHashers);
       hashers.close();
@@ -1415,20 +1455,11 @@ export class ColumnarSession {
 
   async #mount(
     epoch: AbortSignal,
-    auth: ReturnType<typeof sealAuthSnapshot>,
+    plan: BootstrapPlan,
     transport: ReturnType<typeof artifactTransportProfile>,
     hashers: ArtifactHashers,
-    adopted: Promise<Response> | undefined,
     retry?: Replan,
   ): Promise<Activation> {
-    mark("bootstrap:request");
-    const plan = await this.#requestPlan(
-      auth.bearerToken,
-      transport,
-      epoch,
-      adopted,
-      retry?.exhaustedCut !== undefined,
-    );
     mark("bootstrap:plan");
     epoch.throwIfAborted();
     // The plan is bound to the generated collections before any byte is
@@ -1630,10 +1661,15 @@ export class ColumnarSession {
         encoding === "packed-brotli-large-window"
           ? encoding
           : undefined;
-      // A request or a body the network cut is asked for again, on the
-      // bootstrap's schedule, and the chunks it already delivered are kept.
+      // A request or a body the network cut, or that met a server that is
+      // away, is asked for again on the bootstrap's schedule, and the chunks
+      // it already delivered are kept.
+      // Each response that adds a chunk starts the schedule again, so a slow
+      // download outlasts any number of cuts while it gets further.
       // A 401 or a 404 asks for a new plan. Any other answer from the server,
       // and a refusal, stays final.
+      let failingSince: number | undefined;
+      let reached = handed.count;
       for (let attempt = 0; !read; attempt += 1) {
         // A refusal that arrives while the load waits out a delay ends the
         // wait, and the load ends here instead of asking again.
@@ -1694,14 +1730,14 @@ export class ColumnarSession {
           // goes back to `auth()` and the bootstrap, which refuses a revoked
           // grant before it names any URL.
           if (error instanceof ArtifactCapabilityError) throw new Replan(error);
-          const delayMs = BOOTSTRAP_RETRY_DELAYS_MS[attempt];
-          if (
-            refusal ||
-            delayMs === undefined ||
-            !(error instanceof SyncError) ||
-            error.code !== "NETWORK_ERROR" ||
-            error.scope !== "sync"
-          )
+          if (handed.count > reached) {
+            reached = handed.count;
+            attempt = 0;
+            failingSince = undefined;
+          }
+          failingSince ??= Date.now();
+          const delayMs = retryDelayMs(error, attempt, failingSince);
+          if (refusal || delayMs === undefined || !transient(error))
             throw error;
           // The artifact URL's capability is good for as long as the plan
           // is. A retry that would go out at or after that goes back to the

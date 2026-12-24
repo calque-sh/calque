@@ -105,6 +105,14 @@ export function activationError(error: unknown): SyncError {
       "artifact integrity verification failed",
       { cause: error },
     );
+  if (code === "CHANGE_REQUEST_REFUSED")
+    return new SyncError(
+      "SERVER_ERROR",
+      "sync",
+      "retry",
+      value?.message ?? "the change request was refused",
+      { cause: error },
+    );
   if (code === "CAPACITY_EXCEEDED")
     return new SyncError(
       "CAPACITY_EXCEEDED",

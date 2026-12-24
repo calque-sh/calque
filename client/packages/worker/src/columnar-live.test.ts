@@ -30,7 +30,7 @@ import {
   changeFrameBodySha256,
   encodeFrame,
 } from "@calque/protocol";
-import { describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import {
   compileColumnarChangeBinding,
@@ -1563,6 +1563,86 @@ describe("a live request reads its batches from one open response", () => {
     await session.stopped();
   });
 
+  describe("a server that goes silent", () => {
+    // A frozen server, or a path that drops packets, ends neither the request
+    // nor its body.
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    const WAIT_MS = 30_000;
+    const MARGIN_MS = 10_000;
+    const FIRST_RETRY_MS = 100;
+
+    test("is asked again from the last whole batch once its wait and a margin pass", async () => {
+      const base = await encodeAt(seedState(), "cursor-0");
+      const mount = liveMount(overlayOver(base.workspace), "cursor-0");
+      const [first, second] = await tail();
+      const froms: string[] = [];
+      let body: ReturnType<typeof openResponse> | undefined;
+      const session = liveSession(
+        mount,
+        (_input, init) => {
+          froms.push(requestedFrom(init));
+          if (froms.length > 1) return heldOpen(init);
+          body = openResponse(init?.signal);
+          return Promise.resolve(body.response);
+        },
+        { longPollTimeoutMs: WAIT_MS },
+      );
+      session.start();
+      await vi.waitFor(() => expect(body).toBeDefined());
+      // Each byte starts the wait again.
+      await vi.advanceTimersByTimeAsync(WAIT_MS);
+      body?.write(first);
+      body?.write(second.subarray(0, 20));
+      await vi.waitFor(() => expect(mount.applied).toEqual(["cursor-1"]));
+      await vi.advanceTimersByTimeAsync(WAIT_MS);
+      expect(froms).toEqual(["cursor-0"]);
+      await vi.advanceTimersByTimeAsync(MARGIN_MS + FIRST_RETRY_MS);
+      expect(froms).toEqual(["cursor-0", "cursor-1"]);
+      // The second request gets no answer at all.
+      await vi.advanceTimersByTimeAsync(
+        WAIT_MS + MARGIN_MS + 2 * FIRST_RETRY_MS,
+      );
+      expect(froms).toEqual(["cursor-0", "cursor-1", "cursor-1"]);
+      expect(session.status).toMatchObject({ running: true, failure: null });
+      await session.stopped();
+      expect(mount.applied).toEqual(["cursor-1"]);
+    });
+
+    test("has the longer wait a fenced catch-up asks for", async () => {
+      const base = await encodeAt(seedState(), "cursor-0");
+      let requests = 0;
+      const session = liveSession(
+        liveMount(overlayOver(base.workspace), "cursor-0"),
+        (_input, init) => {
+          requests += 1;
+          return heldOpen(init);
+        },
+        {
+          longPollTimeoutMs: WAIT_MS,
+          activationFence: {
+            cursor: text.encode("cursor-1"),
+            tableStarts: CONTRACT.tables.map((table) => ({
+              tableId: table.tableId,
+              snapshotCursor: text.encode("cursor-0"),
+            })),
+          },
+        },
+      );
+      session.start();
+      await vi.advanceTimersByTimeAsync(MAX_WAIT_MS);
+      expect(requests).toBe(1);
+      await vi.advanceTimersByTimeAsync(MARGIN_MS + FIRST_RETRY_MS);
+      expect(requests).toBe(2);
+      await session.stopped();
+    });
+  });
+
   test("an empty response stops the session", async () => {
     const source = seedState();
     const base = await encodeAt(source, "cursor-0");
@@ -2262,22 +2342,13 @@ describe("the change request", () => {
     const base = await encodeAt(source, "cursor-0");
     const mount = liveMount(overlayOver(base.workspace), "cursor-0");
     const requests: (readonly [unknown, RequestInit | undefined])[] = [];
-    const failures: unknown[] = [];
-    const session = sessionOver(
-      mount,
-      new Map(),
-      (error) => failures.push(error),
-      {
-        fetch: async (input, init) => {
-          requests.push([input, init]);
-          return new Response("refused", { status: 400 });
-        },
-      },
-    );
+    const session = liveSession(mount, (input, init) => {
+      requests.push([input, init]);
+      return heldOpen(init);
+    });
     session.start();
-    await vi.waitFor(() => expect(failures).toHaveLength(1));
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
     await session.stopped();
-    expect(requests).toHaveLength(1);
     const [input, init] = requests[0] ?? [];
     expect(input).toBe("https://change.test/v1/change");
     expect(init).toStrictEqual({
@@ -2301,19 +2372,17 @@ describe("a refused change request names the server's refusal", () => {
       },
       cancel,
     });
-    const failures: unknown[] = [];
+    let requests = 0;
     const session = liveSession(
       { applyChangeBatches: vi.fn() },
-      async () => new Response(stream, { status: 400 }),
-      { onFailed: (error) => failures.push(error) },
+      (_input, init) =>
+        (requests += 1) === 1
+          ? Promise.resolve(new Response(stream, { status: 400 }))
+          : heldOpen(init),
     );
     session.start();
     try {
-      await vi.waitFor(() => expect(failures).toHaveLength(1));
-      expect(failures[0]).toMatchObject({
-        code: "CHANGE_STREAM_INVALID",
-        message: "change request failed with HTTP 400",
-      });
+      await vi.waitFor(() => expect(requests).toBe(2));
       expect(cancel).toHaveBeenCalledOnce();
     } finally {
       await session.stopped();
@@ -2354,6 +2423,99 @@ describe("a refused change request names the server's refusal", () => {
       code: "CHANGE_STREAM_INVALID",
       message:
         "change request failed with HTTP 400: REQUEST_INVALID change request is invalid",
+    });
+  });
+
+  describe("that names none, as a proxy's own does,", () => {
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    const page = (status: number): Response =>
+      new Response("<html><body>Not here</body></html>", { status });
+
+    /** Passes `ms` of fake time, with real work between the timers. */
+    async function pass(ms: number): Promise<void> {
+      for (let step = 0; step < 40; step += 1) {
+        await vi.advanceTimersByTimeAsync(ms / 40);
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    }
+
+    for (const status of [400, 403, 404, 408])
+      test(`is retried from the same cursor after a ${status}`, async () => {
+        const base = await encodeAt(seedState(), "cursor-0");
+        const mount = liveMount(overlayOver(base.workspace), "cursor-0");
+        const batch = await encodeBatch("cursor-0", "cursor-1", [
+          { cursor: "cursor-1", operations: TAIL[0]?.operations ?? [] },
+        ]);
+        const froms: string[] = [];
+        const session = liveSession(mount, (_input, init) => {
+          froms.push(requestedFrom(init));
+          if (froms.length === 1) return Promise.resolve(page(status));
+          if (froms.length === 2)
+            return Promise.resolve(new Response(batch.slice()));
+          return heldOpen(init);
+        });
+        session.start();
+        await pass(1_000);
+        expect(froms).toEqual(["cursor-0", "cursor-0", "cursor-1"]);
+        expect(mount.applied).toEqual(["cursor-1"]);
+        expect(session.status).toMatchObject({ running: true, failure: null });
+        await session.stopped();
+      });
+
+    test("ends the session with its status when half a minute of them follow each other", async () => {
+      const failures: unknown[] = [];
+      let requests = 0;
+      const session = liveSession(
+        { applyChangeBatches: vi.fn() },
+        () => {
+          requests += 1;
+          return Promise.resolve(page(404));
+        },
+        { onFailed: (error) => failures.push(error) },
+      );
+      session.start();
+      await pass(30_000);
+      expect(failures).toEqual([]);
+      await pass(10_000);
+      expect(failures).toEqual([
+        expect.objectContaining({
+          code: "CHANGE_REQUEST_REFUSED",
+          message: "change request failed with HTTP 404",
+        }),
+      ]);
+      expect(requests).toBe(12);
+      await session.stopped();
+    });
+
+    test("counts from the last batch that arrived", async () => {
+      const base = await encodeAt(seedState(), "cursor-0");
+      const mount = liveMount(overlayOver(base.workspace), "cursor-0");
+      const batch = await encodeBatch("cursor-0", "cursor-1", [
+        { cursor: "cursor-1", operations: TAIL[0]?.operations ?? [] },
+      ]);
+      const failures: unknown[] = [];
+      let requests = 0;
+      const session = liveSession(
+        mount,
+        (_input, init) => {
+          requests += 1;
+          if (requests === 12)
+            return Promise.resolve(new Response(batch.slice()));
+          return requests < 24 ? Promise.resolve(page(404)) : heldOpen(init);
+        },
+        { onFailed: (error) => failures.push(error) },
+      );
+      session.start();
+      await pass(80_000);
+      expect(requests).toBe(24);
+      expect(failures).toEqual([]);
+      await session.stopped();
     });
   });
 

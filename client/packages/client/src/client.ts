@@ -127,9 +127,11 @@ export type SyncStatus =
    */
   | { readonly state: "ready" }
   /**
-   * A failure the client will not rebuild from on its own. Queries and
-   * mutations reject with `error`; `error.recovery` says whether `refresh()`
-   * or `reset()` can help.
+   * A failure that ended the load or the mount. Queries and mutations reject
+   * with `error`; `error.recovery` says whether `refresh()` or `reset()` can
+   * help. After an outage, which is a `NETWORK_ERROR` or a gateway's
+   * `SERVER_ERROR`, the client keeps loading again about every 5 seconds and
+   * moves to `ready` when a load succeeds.
    */
   | { readonly state: "error"; readonly error: SyncError }
   /**

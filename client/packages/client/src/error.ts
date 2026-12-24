@@ -77,7 +77,8 @@ export type SyncErrorCode =
   | "INVALID_RESPONSE"
   /**
    * A `fetch` did not complete. The bootstrap retries it on its own schedule
-   * before reporting it. Recovery `retry`.
+   * before reporting it, and the client then keeps loading again in `error`.
+   * Recovery `retry`.
    */
   | "NETWORK_ERROR"
   /**
@@ -120,10 +121,14 @@ export type SyncErrorCode =
   /**
    * The bootstrap request or the artifact download failed with an HTTP status
    * other than 401, 403, the bootstrap's preparing 503 or its 422
-   * `CAPACITY_EXCEEDED`. A bootstrap answered `503 INTERNAL_RETRYABLE` is
-   * asked again for up to 9.75 s first. Recovery `retry`; `none` when the
-   * server refused the bootstrap request itself with a 400, 413 or 422, since
-   * the same request meets the same refusal.
+   * `CAPACITY_EXCEEDED`. An answer that passes by itself, which is `503
+   * INTERNAL_RETRYABLE` or a 429, 502, 503 or 504 that names no code, is
+   * asked for again for 9.75 s, or as its `Retry-After` asks, first, and
+   * the client then keeps loading again in `error`. Recovery `retry`; `none`
+   * when the server refused the bootstrap request itself with a 400, 413 or
+   * 422, since the same request meets the same refusal. It is also what a
+   * page reports when its change requests met a 4xx that is not calque's, as
+   * from a proxy without the route, for half a minute.
    */
   | "SERVER_ERROR"
   /**

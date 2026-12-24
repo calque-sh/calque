@@ -1,7 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { eq } from "../facade/predicates.js";
-import { plan, until, makeClient, settled } from "./session.fixture.js";
+import {
+  controllableLongPoll,
+  makeAttemptedClient,
+  makeClient,
+  plan,
+  settled,
+  until,
+} from "./session.fixture.js";
 import { stubBrowserFeatures } from "../browser.fixture.js";
 
 /** The bootstrap's answer while the artifact it would plan is being published. */
@@ -38,6 +45,14 @@ function retryable(): Response {
   );
 }
 
+/** Lets `ms` of fake time pass, with real work between the timers. */
+async function pass(ms: number): Promise<void> {
+  await vi.advanceTimersByTimeAsync(ms);
+  for (let turn = 0; turn < 40; turn += 1)
+    await new Promise((resolve) => setImmediate(resolve));
+  await vi.advanceTimersByTimeAsync(0);
+}
+
 describe("direct-columnar session", () => {
   beforeEach(() => {
     stubBrowserFeatures();
@@ -50,11 +65,10 @@ describe("direct-columnar session", () => {
     vi.restoreAllMocks();
   });
 
-  it("retries a bootstrap that got no answer, and never one the server answered", async () => {
+  it("retries a bootstrap that got no answer, and never one the server answered 500", async () => {
     // A service that is not listening yet, or is between restarts behind a
     // proxy, makes `fetch` reject, which the transport reports as
-    // NETWORK_ERROR and the bootstrap retries. Anything the server actually
-    // said is final.
+    // NETWORK_ERROR and the bootstrap retries.
     let refusals = 0;
     const { client, fetcher } = makeClient(
       plan(),
@@ -97,7 +111,7 @@ describe("direct-columnar session", () => {
     await refused.client.close();
   });
 
-  it("asks again for a bootstrap answered 503 INTERNAL_RETRYABLE, and reports a bare 503 at once", async () => {
+  it("asks again for a bootstrap answered 503 INTERNAL_RETRYABLE, and reports a 503 naming another code at once", async () => {
     // calque answers 503 INTERNAL_RETRYABLE for the seconds it takes to
     // re-establish its replication session, and the bootstrap asks again on
     // the schedule it retries a network failure on.
@@ -123,15 +137,16 @@ describe("direct-columnar session", () => {
     ).toHaveLength(3);
     await client.close();
 
-    // A 503 that names no code can come from anything in front of the
-    // server, and is reported without a second request.
+    // A code this client does not know is a refusal it cannot judge.
     const refused = makeClient(
       plan(),
       undefined,
       undefined,
       (inner) => async (input, init) =>
         String(input).endsWith("/v1/bootstrap")
-          ? new Response(null, { status: 503 })
+          ? new Response(JSON.stringify({ code: "NOT_SERVED" }), {
+              status: 503,
+            })
           : inner(input, init),
     );
     expect(await settled(refused.client)).toMatchObject({
@@ -144,6 +159,279 @@ describe("direct-columnar session", () => {
       ),
     ).toHaveLength(1);
     await refused.client.close();
+  });
+
+  describe("an answer that is not calque's", () => {
+    // What a proxy answers for the seconds the server behind it is away, and
+    // calque itself, before any route, when it is full.
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    const gateway = (status: number, retryAfter?: string): Response =>
+      new Response("<h1>unavailable</h1>", {
+        status,
+        headers: retryAfter === undefined ? {} : { "retry-after": retryAfter },
+      });
+
+    /** A client whose first `count` requests to `suffix` meet `answer`. */
+    function refusing(suffix: string, count: number, answer: () => Response) {
+      const made = makeAttemptedClient(
+        (inner) => async (input, init) =>
+          String(input).endsWith(suffix) && made.requests(suffix) <= count
+            ? answer()
+            : inner(input, init),
+      );
+      return made;
+    }
+
+    for (const suffix of ["/v1/bootstrap", "/artifact-1"])
+      for (const status of [429, 502, 503, 504])
+        it(`asks ${suffix} again after a ${status}`, async () => {
+          const { client, requests, auth } = refusing(suffix, 2, () =>
+            gateway(status),
+          );
+          await vi.waitFor(() => expect(requests(suffix)).toBe(1));
+          await pass(250);
+          expect(requests(suffix)).toBe(2);
+          expect(client.status).toEqual({ state: "initializing" });
+          await pass(500);
+          await vi.waitFor(() =>
+            expect(client.status).toEqual({ state: "ready" }),
+          );
+          expect(requests(suffix)).toBe(3);
+          expect(auth).toHaveBeenCalledTimes(1);
+          vi.useRealTimers();
+          await client.close();
+        });
+
+    it("waits as long as Retry-After asks", async () => {
+      const { client, requests } = refusing("/v1/bootstrap", 1, () =>
+        gateway(503, "5"),
+      );
+      await vi.waitFor(() => expect(requests("/v1/bootstrap")).toBe(1));
+      await pass(4_900);
+      expect(requests("/v1/bootstrap")).toBe(1);
+      await pass(100);
+      expect(requests("/v1/bootstrap")).toBe(2);
+      vi.useRealTimers();
+      await client.close();
+    });
+
+    it("reports a Retry-After longer than a load waits", async () => {
+      const { client, requests } = refusing("/v1/bootstrap", 1, () =>
+        gateway(503, "300"),
+      );
+      await vi.waitFor(() =>
+        expect(client.status).toMatchObject({
+          state: "error",
+          error: {
+            code: "SERVER_ERROR",
+            recovery: "retry",
+            message: "bootstrap failed with HTTP 503",
+          },
+        }),
+      );
+      expect(requests("/v1/bootstrap")).toBe(1);
+      vi.useRealTimers();
+      await client.close();
+    });
+
+    it("reports a bootstrap refused for the whole schedule", async () => {
+      const { client, requests } = refusing("/v1/bootstrap", 7, () =>
+        gateway(502),
+      );
+      await vi.waitFor(() => expect(requests("/v1/bootstrap")).toBe(1));
+      for (const delayMs of [250, 500, 1_000, 2_000, 3_000])
+        await pass(delayMs);
+      expect(client.status).toEqual({ state: "initializing" });
+      await pass(3_000);
+      expect(client.status).toMatchObject({
+        state: "error",
+        error: { code: "SERVER_ERROR", recovery: "retry" },
+      });
+      expect(requests("/v1/bootstrap")).toBe(7);
+      vi.useRealTimers();
+      await client.close();
+    });
+  });
+
+  describe("a load whose retries are spent", () => {
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    const cut = (): never => {
+      throw new TypeError("Failed to fetch");
+    };
+
+    /** A client whose requests to `suffix` meet `answer` until it is `back`. */
+    async function failed(answer: () => Response, suffix = "/v1/bootstrap") {
+      const outage = { answer: answer as (() => Response) | undefined };
+      const made = makeAttemptedClient(
+        (inner) => async (input, init) =>
+          outage.answer && String(input).endsWith(suffix)
+            ? outage.answer()
+            : inner(input, init),
+      );
+      await vi.waitFor(() => expect(made.requests(suffix)).toBe(1));
+      for (let second = 0; second < 10; second += 1) await pass(1_000);
+      expect(made.client.status.state).toBe("error");
+      return { ...made, outage };
+    }
+
+    async function closed({ client }: Awaited<ReturnType<typeof failed>>) {
+      vi.useRealTimers();
+      await client.close();
+    }
+
+    for (const [name, answer, code, suffix] of [
+      ["a cut bootstrap", cut, "NETWORK_ERROR", "/v1/bootstrap"],
+      [
+        "a bootstrap a gateway refused",
+        () => new Response(null, { status: 502 }),
+        "SERVER_ERROR",
+        "/v1/bootstrap",
+      ],
+      [
+        "a download a gateway refused",
+        () => new Response(null, { status: 502 }),
+        "SERVER_ERROR",
+        "/artifact-1",
+      ],
+    ] as const)
+      it(`loads once the server is back, after ${name}`, async () => {
+        const made = await failed(answer, suffix);
+        const { client, outage, auth } = made;
+        expect(client.status).toMatchObject({ error: { code } });
+        const statuses: string[] = [];
+        client.subscribe(() => statuses.push(client.status.state));
+        const live = client.db.events.query().subscribe();
+        live.subscribe(() => undefined);
+        await pass(0);
+        expect(live.getSnapshot()).toMatchObject({ status: "error" });
+
+        for (let step = 0; step < 24; step += 1) await pass(5_000);
+        // The error it reports stays the one the application read.
+        expect(statuses).toEqual([]);
+        const grants = auth.mock.calls.length;
+        expect(grants).toBeGreaterThan(4);
+
+        outage.answer = undefined;
+        for (let second = 0; second < 7; second += 1) await pass(1_000);
+        expect(client.status).toEqual({ state: "ready" });
+        expect(statuses).toEqual(["ready"]);
+        expect(auth.mock.calls.length).toBe(grants + 1);
+        await vi.waitFor(() =>
+          expect(live.getSnapshot()).toMatchObject({
+            status: "ready",
+            result: [{ id: 1n, level: "error" }],
+          }),
+        );
+        await closed(made);
+      });
+
+    it("keeps asking when auth() fails too", async () => {
+      const made = await failed(cut);
+      made.auth.mockImplementation(cut);
+      for (let step = 0; step < 6; step += 1) await pass(5_000);
+      expect(made.client.status).toMatchObject({
+        state: "error",
+        error: { code: "NETWORK_ERROR" },
+      });
+      made.auth.mockImplementation(() => ({ bearerToken: "token" }));
+      made.outage.answer = undefined;
+      for (let second = 0; second < 7; second += 1) await pass(1_000);
+      expect(made.client.status).toEqual({ state: "ready" });
+      await closed(made);
+    });
+
+    for (const status of [401, 500])
+      it(`stops at a ${status}, and reports it`, async () => {
+        const made = await failed(cut);
+        made.outage.answer = () => new Response("no", { status });
+        for (let second = 0; second < 7; second += 1) await pass(1_000);
+        expect(made.client.status).toMatchObject({
+          state: "error",
+          error: { code: status === 401 ? "AUTH_FAILED" : "SERVER_ERROR" },
+        });
+        const asked = made.requests("/v1/bootstrap");
+        await pass(60_000);
+        expect(made.requests("/v1/bootstrap")).toBe(asked);
+        await closed(made);
+      });
+
+    it("stops when the client closes", async () => {
+      const made = await failed(cut);
+      const asked = made.requests("/v1/bootstrap");
+      await made.client.close();
+      expect(vi.getTimerCount()).toBe(0);
+      await pass(60_000);
+      expect(made.requests("/v1/bootstrap")).toBe(asked);
+    });
+
+    for (const call of ["reset", "refresh"] as const)
+      it(`gives way to ${call}()`, async () => {
+        const made = await failed(cut);
+        made.outage.answer = undefined;
+        await made.client[call]();
+        expect(made.client.status).toEqual({ state: "ready" });
+        const asked = made.requests("/v1/bootstrap");
+        await pass(60_000);
+        expect(made.requests("/v1/bootstrap")).toBe(asked);
+        await closed(made);
+      });
+  });
+
+  describe("a change request refused with no word from calque", () => {
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("leaves the page ready when the next one is answered", async () => {
+      const idle = controllableLongPoll();
+      let polls = 0;
+      const { client } = makeClient(plan(), (input, init) =>
+        (polls += 1) === 1
+          ? Promise.resolve(new Response(null, { status: 404 }))
+          : idle.fetcher(input, init),
+      );
+      const statuses: string[] = [];
+      client.subscribe(() => statuses.push(client.status.state));
+      await vi.waitFor(() => expect(polls).toBe(1));
+      await pass(1_000);
+      expect(polls).toBe(2);
+      expect(statuses).toEqual(["ready"]);
+      vi.useRealTimers();
+      await client.close();
+    });
+
+    it("is reported as the server's answer when every one is", async () => {
+      const { client } = makeClient(plan(), () =>
+        Promise.resolve(new Response(null, { status: 404 })),
+      );
+      await vi.waitFor(() => expect(client.status.state).toBe("ready"));
+      for (let second = 0; second < 40; second += 1) await pass(1_000);
+      expect(client.status).toMatchObject({
+        state: "error",
+        error: {
+          code: "SERVER_ERROR",
+          recovery: "retry",
+          message: "change request failed with HTTP 404",
+        },
+      });
+      vi.useRealTimers();
+      await client.close();
+    });
   });
 
   it("client_reports_preparing_and_activates_no_query_until_ready", async () => {

@@ -2407,7 +2407,7 @@ describe("direct-columnar session", () => {
       undefined,
       (inner) => async (input, init) =>
         String(input).endsWith("/artifact-1")
-          ? new Response("unavailable", { status: 503 })
+          ? new Response("broken", { status: 500 })
           : inner(input, init),
     );
     const status = await settled(client);
