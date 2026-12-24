@@ -924,6 +924,31 @@ UPDATE tasks SET title = '${AFTER_FENCE_RENAMED_TITLE}'
       async () => (await stateOf(expire)).rows.length === 0,
       20,
     );
+    const expireWrite = firstWriteOf(await stateOf(expire));
+    const expireCancelled = expireWrite.find(
+      (transition) => transition.state === "ambiguous",
+    );
+    assert.ok(expireCancelled, JSON.stringify(expireWrite));
+    assert.ok(expireCancelled.message?.includes(REBUILD_MESSAGE));
+    // The write leaves once the grant is over, so it is refused for it (401)
+    // and not for its expired plan (400), and before the 30 seconds a write
+    // request may take are up.
+    await waitFor("dave's grant to end", REBUILD_TIMEOUT_MS, () =>
+      Promise.resolve(Date.now() > expireExpiresAt),
+    );
+    await expire.evaluate(() =>
+      globalThis.__calqueRevocationReleaseMutations(),
+    );
+    await waitFor(
+      "dave's write to be answered",
+      DELIVERY_TIMEOUT_MS,
+      async () =>
+        (await stateOf(expire)).mutationRequests.some(
+          (request) => request.status !== null || request.failure !== null,
+        ),
+    );
+    const [expireWriteRequest] = (await stateOf(expire)).mutationRequests;
+    assert.equal(expireWriteRequest?.status, 401);
     await waitFor(
       "the expire page to report that it got no grant",
       REBUILD_TIMEOUT_MS,
@@ -964,32 +989,7 @@ UPDATE tasks SET title = '${AFTER_FENCE_RENAMED_TITLE}'
       expireLeftReady.atEpochMs >= expireExpiresAt - PLAN_EXPIRY_LEAD_MS,
       "the expire page left ready before its plan could have expired",
     );
-    const expireWrite = firstWriteOf(expired);
-    const expireCancelled = expireWrite.find(
-      (transition) => transition.state === "ambiguous",
-    );
-    assert.ok(expireCancelled, JSON.stringify(expireWrite));
-    assert.ok(expireCancelled.message?.includes(REBUILD_MESSAGE));
-    // The grant is over by now, so the write is refused for it (401) and not
-    // for its expired plan (400).
-    await expire.evaluate(() =>
-      globalThis.__calqueRevocationReleaseMutations(),
-    );
-    await waitFor(
-      "dave's write to be answered",
-      DELIVERY_TIMEOUT_MS,
-      async () =>
-        (await stateOf(expire)).mutationRequests.some(
-          (request) => request.status !== null || request.failure !== null,
-        ),
-    );
-    const expiredAfterRelease = await stateOf(expire);
-    assert.equal(expiredAfterRelease.mutationRequests[0]?.status, 401);
-    assert.ok(
-      firstWriteOf(expiredAfterRelease)
-        .at(-1)
-        ?.message?.includes(REBUILD_MESSAGE),
-    );
+    assert.ok(firstWriteOf(expired).at(-1)?.message?.includes(REBUILD_MESSAGE));
     assert.equal(
       committedTitle(EXPIRE_WRITE_ID),
       SEEDED_TITLES.get(EXPIRE_WRITE_ID),
@@ -1158,7 +1158,7 @@ UPDATE tasks SET title = '${RENEWED_LIVE_TITLE}'
           reason: expiredLock.reason,
           banner: expired.lockBanner.text,
           pendingWrite: expireCancelled.message,
-          lateRefusalStatus: expiredAfterRelease.mutationRequests[0]?.status,
+          lateRefusalStatus: expireWriteRequest.status,
         },
         renew: {
           renewalsBeforeExpiryMs: renewals.map(
