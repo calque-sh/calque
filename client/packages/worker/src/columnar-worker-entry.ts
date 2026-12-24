@@ -13,10 +13,11 @@ import {
   type QueryWindowResult,
 } from "@calque/core";
 
-import type {
-  CompiledColumnarChangeBinding,
+import {
+  compileColumnarChangeBinding,
   decodeColumnarChangeBatches,
   decodeOptimisticMutation,
+  type CompiledColumnarChangeBinding,
 } from "./columnar-change.js";
 import type {
   ColumnarMountState,
@@ -56,8 +57,6 @@ type LiveRequest = Exclude<WorkerRequest, QueryRequest>;
  */
 interface ChangeState {
   readonly binding: CompiledColumnarChangeBinding;
-  readonly decode: typeof decodeColumnarChangeBatches;
-  readonly decodeMutation: typeof decodeOptimisticMutation;
   cursor: Uint8Array;
 }
 
@@ -84,7 +83,7 @@ let queue = Promise.resolve();
  */
 interface Receiving {
   readonly receiver: ArtifactReceiver | undefined;
-  readonly changes: Promise<ChangeState> | undefined;
+  readonly changes: ChangeState | undefined;
   canDecodeFirst: boolean;
   /** Why the artifact cannot open, once something has refused it. */
   failure: { readonly error: unknown } | undefined;
@@ -114,6 +113,7 @@ function installedTables(
 function startReceiving(request: Extract<WorkerRequest, { type: "open" }>) {
   const settled: PromiseWithResolvers<void> = Promise.withResolvers();
   let receiver: ArtifactReceiver | undefined;
+  let changes: ChangeState | undefined;
   let failure: Receiving["failure"];
   const ports = Array.isArray(request.hashers) ? request.hashers : [];
   try {
@@ -127,27 +127,21 @@ function startReceiving(request: Extract<WorkerRequest, { type: "open" }>) {
       request.capacity,
       installedTables(request),
     );
+    if (request.changeStream)
+      changes = {
+        binding: compileColumnarChangeBinding(
+          request.trusted.schema,
+          request.changeStream,
+        ),
+        cursor: encoder.encode(request.trusted.identity.cursor),
+      };
   } catch (error) {
     failure = { error };
     settled.resolve();
   }
-  const contract = request.changeStream;
   const current: Receiving = {
     receiver,
-    changes:
-      contract && receiver
-        ? awaitedLater(
-            import("./columnar-change.js").then((module) => ({
-              binding: module.compileColumnarChangeBinding(
-                request.trusted.schema,
-                contract,
-              ),
-              decode: module.decodeColumnarChangeBatches,
-              decodeMutation: module.decodeOptimisticMutation,
-              cursor: encoder.encode(request.trusted.identity.cursor),
-            })),
-          )
-        : undefined,
+    changes,
     canDecodeFirst: true,
     failure,
     ports,
@@ -453,7 +447,7 @@ function decodeChanges(
   state: ChangeState,
   request: Extract<LiveRequest, { type: "change" }>,
 ) {
-  return state.decode(
+  return decodeColumnarChangeBatches(
     request.batches,
     request.planId === undefined
       ? state.binding
@@ -509,10 +503,7 @@ async function handle(
         request.enumLabels,
       );
     mark("open:engine");
-    if (changes) {
-      changeState = await changes;
-      mark("open:change-module");
-    }
+    changeState = changes ?? null;
     const tableRows = Object.fromEntries(
       tables.map((table) => [table.name, opened.table(table.name).rows]),
     );
@@ -566,7 +557,7 @@ async function handle(
       );
     if (request.type === "mutate") {
       overlay.applyOptimistic(
-        changeState.decodeMutation(
+        decodeOptimisticMutation(
           request.mutationId,
           request.operations,
           changeState.binding,
@@ -781,12 +772,13 @@ scope.onmessage = (event) => {
   ) {
     receiving.canDecodeFirst = false;
     if (request.fence) {
-      const early = receiving.changes.then(async (state) => {
-        mark("catch-up:decode");
-        const decoded = await decodeChanges(state, request);
-        mark("catch-up:decoded");
-        return decoded;
-      });
+      mark("catch-up:decode");
+      const early = decodeChanges(receiving.changes, request).then(
+        (decoded) => {
+          mark("catch-up:decoded");
+          return decoded;
+        },
+      );
       const applied = awaitedLater(
         inTurn(async () => handle(request, await early)),
       );

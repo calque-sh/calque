@@ -10,6 +10,8 @@ import { dirname, join, relative } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
+import { inlineDescriptors } from "./inline-descriptors.mjs";
+
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const temporaryRoot = mkdtempSync(join(packageRoot, ".generated-check-"));
 const outputDirectory = join(temporaryRoot, "gen");
@@ -53,6 +55,7 @@ plugins:
 `,
   );
   run("buf", ["generate", "--template", templatePath]);
+  inlineDescriptors(outputDirectory);
   run("prettier", ["--write", outputDirectory]);
 
   const expectedDirectory = join(packageRoot, "src", "gen");

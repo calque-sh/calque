@@ -109,7 +109,7 @@ describe("the decoder worker's entry", () => {
       expect(responses).toEqual([
         {
           type: "failed",
-          corrupt: false,
+          fault: "module",
           message:
             "the decoder module did not load: the module request answered HTTP 404",
         },

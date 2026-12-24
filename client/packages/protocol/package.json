@@ -33,7 +33,7 @@
     "compatibility:check": "buf breaking ../../../spec --against ../../../spec/compat/protocol-v1.binpb",
     "fixtures:check": "node scripts/check-protocol-fixtures.mjs",
     "format": "prettier --write .",
-    "generate": "buf generate --template buf.gen.yaml && prettier --write src/gen",
+    "generate": "buf generate --template buf.gen.yaml && node scripts/inline-descriptors.mjs && prettier --write src/gen",
     "generate:check": "node scripts/check-generated.mjs",
     "lint": "eslint . --max-warnings 0 && prettier --check .",
     "schema:lint": "buf lint ../../../spec",

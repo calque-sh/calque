@@ -4,7 +4,7 @@ import {
   type DecoderRequest,
   type DecoderResponse,
 } from "./columnar-decoder-protocol.js";
-import { workerFailure } from "./runtime-error.js";
+import { RuntimeError, workerFailure } from "./runtime-error.js";
 
 /**
  * A decoder worker as the page drives it; a DOM `Worker` fits. Its `message`
@@ -94,10 +94,13 @@ export class ArtifactDecoder {
   #receive(response: DecoderResponse): void {
     if (this.#failure || this.#closed) return;
     if (response.type === "failed") {
+      const { fault, message } = response;
       this.#fail(
-        response.corrupt
-          ? new ArtifactBodyError(response.message)
-          : new Error(response.message),
+        fault === "body"
+          ? new ArtifactBodyError(message)
+          : fault === "module"
+            ? new RuntimeError("WORKER_NOT_LOADED", message)
+            : new Error(message),
       );
       return;
     }

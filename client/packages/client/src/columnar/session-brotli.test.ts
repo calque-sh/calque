@@ -379,8 +379,29 @@ describe("a brotli-large-window artifact", () => {
     await client.close();
   });
 
-  it("ends the load with the decoder's own failure when its module does not load", async () => {
-    const { client, worker, decoders } = makeDecodingClient(
+  it("starts the load over once when its decoder's module does not load", async () => {
+    let requested = 0;
+    const { client, workers, decoders, requests } = makeDecodingClient(
+      serveBody(ENCODED),
+      brotliPlan(),
+      async () => {
+        if ((requested += 1) === 1) throw new TypeError("Failed to fetch");
+        return DECODER_MODULE;
+      },
+    );
+    expect(await settled(client)).toEqual({ state: "ready" });
+    expect(requests("/v1/bootstrap")).toBe(2);
+    expect(decoders).toHaveLength(2);
+    expect(workers.map(({ terminated }) => terminated)).toEqual([true, false]);
+    expect(Buffer.compare(joined(workers[1]?.received ?? []), DECODED)).toBe(0);
+    expect(
+      marks().filter((mark) => mark === "calque:artifact:replan"),
+    ).toHaveLength(1);
+    await client.close();
+  });
+
+  it("ends the load with the decoder's own failure when its module does not load the second time either", async () => {
+    const { client, workers, decoders } = makeDecodingClient(
       serveBody(ENCODED),
       brotliPlan(),
       async () => {
@@ -396,11 +417,13 @@ describe("a brotli-large-window artifact", () => {
           "the decoder module did not load: the module request answered HTTP 404",
       },
     });
-    expect(
-      worker.requests.some((request) => request.type === "artifact-end"),
-    ).toBe(false);
-    expect(worker.terminated).toBe(true);
-    expect(decoders.map(({ terminated }) => terminated)).toEqual([true]);
+    for (const worker of workers) {
+      expect(
+        worker.requests.some((request) => request.type === "artifact-end"),
+      ).toBe(false);
+      expect(worker.terminated).toBe(true);
+    }
+    expect(decoders.map(({ terminated }) => terminated)).toEqual([true, true]);
     await client.close();
   });
 

@@ -176,7 +176,7 @@ describe("the page's decoder", () => {
     });
     worker.send({
       type: "failed",
-      corrupt: true,
+      fault: "body",
       message: "the body ends before its brotli stream does",
     });
     const error = await artifact.failed.catch((reason: unknown) => reason);
@@ -197,36 +197,61 @@ describe("the page's decoder", () => {
   });
 
   test("ends with a plain error when the worker fails for a reason of its own", async () => {
-    for (const fail of [
-      (worker: FakeWorker) => {
-        worker.send({
-          type: "failed",
-          corrupt: false,
-          message: "the decoder module did not load: HTTP 404",
-        });
-        return "the decoder module did not load: HTTP 404";
-      },
-      (worker: FakeWorker) => {
-        worker.dispatchEvent(
-          Object.assign(new Event("error"), { message: "worker crashed" }),
-        );
-        return "worker crashed";
-      },
-      (worker: FakeWorker) => {
-        worker.dispatchEvent(new Event("error"));
-        return "the decoder worker did not load";
-      },
-      (worker: FakeWorker) => {
-        worker.dispatchEvent(new MessageEvent("messageerror"));
-        return "a decoder worker message could not be decoded";
-      },
-    ]) {
+    const notLoaded = "WORKER_NOT_LOADED";
+    for (const [code, fail] of [
+      [
+        notLoaded,
+        (worker: FakeWorker) => {
+          worker.send({
+            type: "failed",
+            fault: "module",
+            message: "the decoder module did not load: HTTP 404",
+          });
+          return "the decoder module did not load: HTTP 404";
+        },
+      ],
+      [
+        undefined,
+        (worker: FakeWorker) => {
+          worker.send({
+            type: "failed",
+            fault: "worker",
+            message: "the decoder could not start",
+          });
+          return "the decoder could not start";
+        },
+      ],
+      [
+        undefined,
+        (worker: FakeWorker) => {
+          worker.dispatchEvent(
+            Object.assign(new Event("error"), { message: "worker crashed" }),
+          );
+          return "worker crashed";
+        },
+      ],
+      [
+        notLoaded,
+        (worker: FakeWorker) => {
+          worker.dispatchEvent(new Event("error"));
+          return "the decoder worker did not load";
+        },
+      ],
+      [
+        undefined,
+        (worker: FakeWorker) => {
+          worker.dispatchEvent(new MessageEvent("messageerror"));
+          return "a decoder worker message could not be decoded";
+        },
+      ],
+    ] as const) {
       const { worker, artifact } = decoder();
       const asked = artifact.next();
       const message = fail(worker);
       const error = await asked.catch((reason: unknown) => reason);
       expect(error).not.toBeInstanceOf(ArtifactBodyError);
       expect((error as Error).message).toBe(message);
+      expect((error as { code?: string }).code).toBe(code);
       await expect(artifact.failed).rejects.toBe(error);
       expect(worker.terminated).toBe(true);
     }
@@ -245,7 +270,7 @@ describe("the page's decoder", () => {
     await expect(artifact.next()).rejects.toThrow("the decoder is closed");
     expect(await settles(artifact.failed)).toBe(false);
     // A message that crossed the close changes nothing.
-    worker.send({ type: "failed", corrupt: true, message: "late" });
+    worker.send({ type: "failed", fault: "body", message: "late" });
     expect(await settles(artifact.failed)).toBe(false);
   });
 

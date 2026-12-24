@@ -333,7 +333,7 @@ describe("the decoder worker", () => {
     ): Promise<string> {
       const served = await decodeAll(refused, decodedBytes);
       const failure = served.failure();
-      expect(failure).toMatchObject({ type: "failed", corrupt: true });
+      expect(failure).toMatchObject({ type: "failed", fault: "body" });
       // Nothing follows a refusal, and the last chunk never went.
       expect(served.responses.at(-1)).toBe(failure);
       expect(
@@ -364,7 +364,7 @@ describe("the decoder worker", () => {
       const served = await decodeFollowed(body, LENGTH, false);
       expect(served.failure()).toEqual({
         type: "failed",
-        corrupt: true,
+        fault: "body",
         message: "the body continues after its brotli stream ends",
       });
       expect([...served.chunks().keys()]).toEqual([0, 1, 2, 3]);
@@ -418,7 +418,7 @@ describe("the decoder worker", () => {
       expect(served.responses).toEqual([
         {
           type: "failed",
-          corrupt: true,
+          fault: "body",
           message:
             "the brotli stream declares a larger window than its artifact needs",
         },
@@ -441,7 +441,7 @@ describe("the decoder worker", () => {
       const failure = served.failure();
       if (failure) {
         refused += 1;
-        expect(failure.corrupt, String(bit)).toBe(true);
+        expect(failure.fault, String(bit)).toBe("body");
         expect(served.chunks().has(1), String(bit)).toBe(false);
       } else {
         // The stream still ends where the body does, on an artifact of the
@@ -469,7 +469,7 @@ describe("the decoder worker", () => {
     expect(served.responses).toEqual([
       {
         type: "failed",
-        corrupt: false,
+        fault: "module",
         message: "the decoder module did not load: HTTP 404",
       },
     ]);
@@ -680,7 +680,7 @@ describe("the decoder worker, told its body is packed", () => {
         );
         expect(served.failure()).toEqual({
           type: "failed",
-          corrupt: true,
+          fault: "body",
           message,
         });
         // Nothing follows a refusal, and the last chunk never went.
@@ -704,7 +704,7 @@ describe("the decoder worker, told its body is packed", () => {
       );
       expect(served.failure()).toEqual({
         type: "failed",
-        corrupt: true,
+        fault: "body",
         message: "the body's column 1 of table 6 has the defect PartLength",
       });
       expect(served.responses.at(-1)).toBe(served.failure());
@@ -731,7 +731,7 @@ describe("the decoder worker, told its body is packed", () => {
       );
       expect(cut.failure()).toEqual({
         type: "failed",
-        corrupt: true,
+        fault: "body",
         message: "the body ends before its brotli stream does",
       });
       expect(cut.chunks().has(CHUNKS - 1)).toBe(false);
@@ -745,7 +745,7 @@ describe("the decoder worker, told its body is packed", () => {
       );
       expect(longer.failure()).toEqual({
         type: "failed",
-        corrupt: true,
+        fault: "body",
         message: "the body continues after its brotli stream ends",
       });
       expect(longer.chunks().has(CHUNKS - 1)).toBe(false);
@@ -756,7 +756,7 @@ describe("the decoder worker, told its body is packed", () => {
     const served = await decodeFollowed(body, LENGTH, true);
     expect(served.failure()).toEqual({
       type: "failed",
-      corrupt: true,
+      fault: "body",
       message: "the body continues after its brotli stream ends",
     });
     // Two chunks of 65,536 bytes, and the first went.
@@ -780,7 +780,7 @@ describe("the decoder worker, told its body is packed", () => {
       const failure = served.failure();
       if (failure) {
         refused += 1;
-        expect(failure.corrupt, String(bit)).toBe(true);
+        expect(failure.fault, String(bit)).toBe("body");
         expect(served.chunks().has(CHUNKS - 1), String(bit)).toBe(false);
       } else {
         // The body still unpacks, to an artifact of the same length and

@@ -216,7 +216,8 @@ export function serveBody(
 
 /**
  * A client that decodes with `InThreadDecoder`s, one for each the session
- * spawns, whose module arrives when `module` resolves.
+ * spawns, whose module arrives when `module` resolves. `worker` is its first
+ * engine worker; a load that started over has a second in `workers`.
  */
 export function makeDecodingClient(
   wrapFetch: (inner: typeof fetch) => typeof fetch,
@@ -224,6 +225,7 @@ export function makeDecodingClient(
   module: () => Promise<WebAssembly.Module> = async () => DECODER_MODULE,
 ) {
   const worker = new FakeWorker();
+  const workers: FakeWorker[] = [];
   const hashers = fakeHashers();
   const decoders: InThreadDecoder[] = [];
   const decoderFactory = vi.fn(() => {
@@ -242,7 +244,11 @@ export function makeDecodingClient(
       fetch: fetcher,
       clientHeapReserveBytes: 4 * 1024 * 1024,
     },
-    () => worker as unknown as ColumnarEngineWorker,
+    () => {
+      const spawned = workers.length === 0 ? worker : new FakeWorker();
+      workers.push(spawned);
+      return spawned as unknown as ColumnarEngineWorker;
+    },
     hashers.create,
     decoderFactory,
   );
@@ -253,6 +259,7 @@ export function makeDecodingClient(
   return {
     client,
     worker,
+    workers,
     hashers: hashers.spawned,
     decoders,
     decoderFactory,

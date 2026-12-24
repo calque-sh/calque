@@ -8,7 +8,7 @@
 import { createHash } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
-import { zstdCompressSync } from "node:zlib";
+import { brotliCompressSync, constants, zstdCompressSync } from "node:zlib";
 
 /** The physical column kinds `GENERATED_KIND` maps to a generated kind. */
 type PhysicalKind =
@@ -90,7 +90,7 @@ const GENERATED_KIND: Readonly<Record<PhysicalKind, string>> = {
 const POLICY_HASH = `sha256:${"9".repeat(64)}`;
 
 /** The two representations the Chromium native-decode profile accepts. */
-export type ArtifactEncoding = "identity" | "zstd";
+export type ArtifactEncoding = "identity" | "zstd" | "brotli-large-window";
 
 export const ARTIFACT_ENCODINGS: readonly ArtifactEncoding[] = [
   "identity",
@@ -159,6 +159,12 @@ export async function buildColumnarConsumerFixture(
   const bodies: Record<ArtifactEncoding, Buffer> = {
     identity: Buffer.from(encoded.bytes),
     zstd: zstdCompressSync(Buffer.from(encoded.bytes)),
+    "brotli-large-window": brotliCompressSync(encoded.bytes, {
+      params: {
+        [constants.BROTLI_PARAM_LARGE_WINDOW]: 1,
+        [constants.BROTLI_PARAM_SIZE_HINT]: encoded.bytes.byteLength,
+      },
+    }),
   };
 
   const planFor = (encoding: ArtifactEncoding): Record<string, unknown> => ({

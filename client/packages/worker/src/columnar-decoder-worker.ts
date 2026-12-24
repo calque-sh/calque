@@ -114,12 +114,12 @@ export function serveArtifactDecoder(
   let untold = 0;
   let first = true;
 
-  const fail = (corrupt: boolean, message: string): void => {
+  const fail = (fault: "body" | "module" | "worker", message: string): void => {
     if (stopped) return;
     stopped = true;
     pieces.length = 0;
     unpacker = undefined;
-    scope.postMessage({ type: "failed", corrupt, message }, []);
+    scope.postMessage({ type: "failed", fault, message }, []);
   };
 
   /**
@@ -130,7 +130,7 @@ export function serveArtifactDecoder(
   const feed = (module: DecoderModule): boolean => {
     const piece = pieces[0];
     if (!piece) {
-      if (ended) fail(true, "the body ends before its brotli stream does");
+      if (ended) fail("body", "the body ends before its brotli stream does");
       return false;
     }
     const length = Math.min(
@@ -157,19 +157,19 @@ export function serveArtifactDecoder(
 
   const refuse = (status: number): void => {
     if (status === PULL_INPUT_AFTER_END)
-      fail(true, "the body continues after its brotli stream ends");
+      fail("body", "the body continues after its brotli stream ends");
     else if (status === PULL_OVER_LIMIT)
       fail(
-        true,
+        "body",
         "the brotli stream declares a larger window than its artifact needs",
       );
     else if (
       status >= BROTLI_ALLOCATION_FAILURES.first &&
       status <= BROTLI_ALLOCATION_FAILURES.last
     )
-      fail(false, "the decoder could not allocate its window");
+      fail("worker", "the decoder could not allocate its window");
     else
-      fail(true, `the body is not a brotli stream (decoder error ${status})`);
+      fail("body", `the body is not a brotli stream (decoder error ${status})`);
   };
 
   /** Decodes as far as the bytes and the credits it holds allow. */
@@ -179,7 +179,7 @@ export function serveArtifactDecoder(
       begun = true;
       decoder._initialize?.();
       if (decoder.dec_begin(decoderWindowBytes(plan.decodedBytes)) !== 0) {
-        fail(false, "the decoder could not start");
+        fail("worker", "the decoder could not start");
         return;
       }
     }
@@ -219,7 +219,7 @@ export function serveArtifactDecoder(
           ),
         );
         if (refusal !== undefined) {
-          fail(true, refusal);
+          fail("body", refusal);
           return;
         }
       } else if (status === PULL_NEEDS_INPUT) {
@@ -227,7 +227,7 @@ export function serveArtifactDecoder(
       } else if (status === PULL_END) {
         const refusal = unpacker.end();
         if (refusal !== undefined) {
-          fail(true, refusal);
+          fail("body", refusal);
           return;
         }
         if (!ended || pieces.length > 0) {
@@ -247,7 +247,7 @@ export function serveArtifactDecoder(
     try {
       pump();
     } catch (error) {
-      fail(false, `the decoder failed: ${messageOf(error)}`);
+      fail("worker", `the decoder failed: ${messageOf(error)}`);
     }
   };
 
@@ -286,7 +286,7 @@ export function serveArtifactDecoder(
       run();
     },
     (error: unknown) => {
-      fail(false, `the decoder module did not load: ${messageOf(error)}`);
+      fail("module", `the decoder module did not load: ${messageOf(error)}`);
     },
   );
 }

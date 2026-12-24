@@ -69,12 +69,12 @@ export type DecoderResponse =
   | {
       readonly type: "failed";
       /**
-       * True when the body is not the artifact's encoding: the stream is
+       * `body` when the body is not the artifact's encoding: the stream is
        * malformed, ends before or after the body does, holds more or fewer
        * bytes than the artifact, declares a larger window than the artifact
-       * needs, or holds a packed body the unpacker refuses. False when the
-       * worker itself failed, as when its module did not load.
+       * needs, or holds a packed body the unpacker refuses. `module` when the
+       * worker's module did not load, and `worker` when it failed otherwise.
        */
-      readonly corrupt: boolean;
+      readonly fault: "body" | "module" | "worker";
       readonly message: string;
     };

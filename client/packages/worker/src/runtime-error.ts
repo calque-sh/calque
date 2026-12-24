@@ -32,7 +32,7 @@ type RuntimeErrorCode =
    * suspend and rebuild rather than advance.
    */
   | "AUTHORIZATION_REVOKED"
-  /** The browser could not load a worker's script, so none of it ran. */
+  /** The browser could not load a script a worker needs, so it did nothing. */
   | "WORKER_NOT_LOADED";
 
 export class RuntimeError extends Error {

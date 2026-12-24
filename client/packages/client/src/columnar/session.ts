@@ -12,7 +12,6 @@ import { mutation } from "@calque/protocol";
 import {
   ArtifactDecoder,
   ArtifactHashers,
-  awaitedLater,
   delay,
   EngineWorkerClient,
   hasherCount,
@@ -21,10 +20,12 @@ import {
   type StoredArtifact,
   type StoredCopy,
 } from "@calque/worker/columnar";
-import type {
-  ColumnarLivePublication,
-  ColumnarLiveRequestOptions,
+import {
+  CatchUpLimitError,
   ColumnarLiveSession,
+  sendCatchUp,
+  type ColumnarLivePublication,
+  type ColumnarLiveRequestOptions,
 } from "@calque/worker/columnar-live";
 
 import { isAbortSignalAborted } from "../abort-signal.js";
@@ -1478,15 +1479,13 @@ export class ColumnarSession {
         plan.memory.catchUpReserveBytes +
         plan.memory.clientHeapReserveBytes,
     };
-    // The worker and the change stream's module load while the artifact
-    // downloads, so neither waits behind the last byte.
+    // The worker loads while the artifact downloads, so that it does not wait
+    // behind the last byte.
     const engine = new EngineWorkerClient(this.#workerFactory() as Worker);
     mark("worker:spawned");
-    const liveModule = awaitedLater(import("@calque/worker/columnar-live"));
     // The plan bound every table start to the artifact's snapshot cursor, and
-    // the catch-up from there to the fence asks for its first batches as soon
-    // as the change stream's module has loaded, so that its round trip
-    // overlaps the stored copy lookup as well as the open.
+    // the catch-up from there to the fence asks for its first batches now, so
+    // that its round trip overlaps the stored copy lookup as well as the open.
     const snapshotCursor = encoder.encode(artifact.snapshotCursor);
     // The change stream names every table the artifact serves, those the
     // page reads and those it ignores.
@@ -1511,13 +1510,8 @@ export class ColumnarSession {
       ...(this.#options.fetch ? { fetch: this.#options.fetch } : {}),
     };
     const catchUp = new AbortController();
-    const sent = awaitedLater(
-      liveModule.then(({ sendCatchUp }) => {
-        const request = sendCatchUp(changeRequest, catchUp.signal);
-        if (request) mark("catch-up:sent");
-        return request;
-      }),
-    );
+    const sent = sendCatchUp(changeRequest, catchUp.signal);
+    if (sent) mark("catch-up:sent");
     const { copy, writer } = await this.#storage(
       plan.storedRowsKey,
       artifact,
@@ -1556,59 +1550,48 @@ export class ColumnarSession {
     hashers.failed.catch((error: unknown) => refuse(error));
     receiving.opened.catch((error: unknown) => refuse(error));
     let activation: Activation | undefined;
-    let live: ColumnarLiveSession | undefined;
-    const connecting = awaitedLater(
-      Promise.all([liveModule, sent]).then(
-        ([{ ColumnarLiveSession, CatchUpLimitError }, pending]) => {
-          catchUp.signal.throwIfAborted();
-          const session = new ColumnarLiveSession(engine, {
-            ...changeRequest,
-            ...(pending ? { sent: pending } : {}),
-            // A new mount has no optimistic writes until it is published.
-            pendingMutationIds: () =>
-              activation?.state.pendingMutationIds ?? [],
-            onPublished: (applied) => {
-              if (!activation) throw new Error("change applied before open");
-              if (this.#activation === activation) this.published(applied);
-              else recordPublication(activation, applied);
-            },
-            onFailed: (error) => {
-              // Until then, `session.live` ends the load.
-              if (!activation) return;
-              if (this.#activation !== activation) {
-                activation.failure = error;
-                activation.engine.close();
-                return;
-              }
-              const reported = this.#rebuildOrReport(activationError(error));
-              if (reported) this.#fail(reported);
-            },
-          });
-          live = session;
-          // A signed revocation, or a catch-up past its limit, ends the load at
-          // once. Any other failure waits for the artifact's checks: a plan
-          // that names another scope's artifact fails its change request too,
-          // and the load must report the artifact.
-          session.live.catch((error: unknown) => {
-            if (catchUp.signal.aborted) return;
-            if (error instanceof CatchUpLimitError)
-              refuse(
-                new Replan(activationError(error), artifact.snapshotCursor),
-                false,
-              );
-            else if (activationError(error).code === "AUTHORIZATION_REVOKED")
-              refuse(error, false);
-          });
-          if (pending) session.start();
-          return session;
-        },
-      ),
-    );
+    const live = new ColumnarLiveSession(engine, {
+      ...changeRequest,
+      ...(sent ? { sent } : {}),
+      // A new mount has no optimistic writes until it is published.
+      pendingMutationIds: () => activation?.state.pendingMutationIds ?? [],
+      onPublished: (applied) => {
+        if (!activation) throw new Error("change applied before open");
+        if (this.#activation === activation) this.published(applied);
+        else recordPublication(activation, applied);
+      },
+      onFailed: (error) => {
+        // Until then, `session.live` ends the load.
+        if (!activation) return;
+        if (this.#activation !== activation) {
+          activation.failure = error;
+          activation.engine.close();
+          return;
+        }
+        const reported = this.#rebuildOrReport(activationError(error));
+        if (reported) this.#fail(reported);
+      },
+    });
+    // A signed revocation, or a catch-up past its limit, ends the load at
+    // once. Any other failure waits for the artifact's checks: a plan
+    // that names another scope's artifact fails its change request too,
+    // and the load must report the artifact.
+    live.live.catch((error: unknown) => {
+      if (catchUp.signal.aborted) return;
+      if (error instanceof CatchUpLimitError)
+        refuse(
+          new Replan(activationError(error), artifact.snapshotCursor),
+          false,
+        );
+      else if (activationError(error).code === "AUTHORIZATION_REVOKED")
+        refuse(error, false);
+    });
+    if (sent) live.start();
     const abandon = (): void => {
       download.abort();
       decoder?.close();
       catchUp.abort();
-      live?.stop();
+      live.stop();
     };
     epoch.addEventListener("abort", abandon, { once: true });
     try {
@@ -1783,17 +1766,15 @@ export class ColumnarSession {
         renewal: new AbortController(),
         tables,
       };
-      const session = await connecting;
-      mark("live:module");
       epoch.throwIfAborted();
-      activation.live = session;
-      if (session.status.failure === null) session.start();
-      await session.live;
+      activation.live = live;
+      if (live.status.failure === null) live.start();
+      await live.live;
       if (writer) this.#keep(writer, artifact.decodedSha256);
       return activation;
     } catch (error) {
       catchUp.abort();
-      live?.stop();
+      live.stop();
       if (writer) {
         writer.abandon();
         this.#storing.delete(writer);
