@@ -31,8 +31,8 @@ The rest of this document is the target. These parts of it are not built:
   tables once one is published: of the newest cut source-wide, of its
   tenant's cut under a partitioned scope.
 - Parameterized collections, and scopes narrower than the source other than
-  one tenant: a scope is source-wide or partitioned by one grant attribute,
-  and a partitioned grant names exactly one tenant (`scope` in
+  a set of tenants: a scope is source-wide or partitioned by one grant
+  attribute, and a partitioned grant names 1 to 64 tenants (`scope` in
   `client/packages/config/src/compiler.ts`, `partition_scope` in
   `server/crates/authz/src/lib.rs`).
 - Selected columns per grant: a collection carries every column its
@@ -136,7 +136,7 @@ Artifact identity includes source epoch, manifest version, collection set, schem
 
 - **INV-AUTH-001 — Application authority:** the application backend authenticates principals, evaluates business permissions and issues short-lived signed, versioned dataset grants. Calque verifies grants; browsers cannot widen them.
 - **INV-AUTH-002 — Read and write separation:** a read grant never implies mutation permission. Commands have explicit authorization and validation.
-- **INV-AUTH-003 — Sync-ready scopes:** simple immutable tenant/organization keys have a native path. Complex authorization requires an application-owned PostgreSQL projection containing the scope key and projected business row. Calque does not run arbitrary application code or generic live joins in CDC. A partitioned scope is that native path: the tenant column leads every partitioned table's primary key, a grant names one tenant, and a row that changes tenant is delivered to neither tenant as a patch: both are rebuilt from a fresh cut.
+- **INV-AUTH-003 — Sync-ready scopes:** simple immutable tenant/organization keys have a native path. Complex authorization requires an application-owned PostgreSQL projection containing the scope key and projected business row. Calque does not run arbitrary application code or generic live joins in CDC. A partitioned scope is that native path: the tenant column leads every partitioned table's primary key, a grant names 1 to 64 tenants served as one scope at one cursor, and a row that moves into or out of a scope is not delivered to it as a patch: the scope is rebuilt from a fresh cut.
 - **INV-AUTH-004 — Revocation:** the server authorizes no new forbidden work after
   the durable authorization-generation fence. A connected honest client suspends
   affected queries upon receipt of the ordered authenticated revocation barrier,

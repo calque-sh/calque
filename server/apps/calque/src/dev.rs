@@ -15,8 +15,8 @@ use std::{
 
 use artifact_catalog::SqliteArtifactCatalog;
 use authz::{
-    AuthorizationPolicy, PartitionDefinition, PolicyDefinition, Principal, PrincipalValue,
-    TablePermitDefinition,
+    is_text_attribute, AuthorizationPolicy, PartitionDefinition, PolicyDefinition, Principal,
+    PrincipalValue, TablePermitDefinition, MAX_PARTITIONS,
 };
 use blob_store::LocalFilesystemBlobStore;
 use calque_engine::{
@@ -26,10 +26,10 @@ use calque_engine::{
     DatabaseUrl, GenerationArtifactPublisher, GenerationRoutes, HttpBinding, LocalArtifactResolver,
     LocalBackend, LocalBackendConfig, LocalCredentialPolicy, LocalMemoryPolicy,
     LocalMutationBackend, LocalMutationSupport, LocalNames, LocalSecrets, LocalSourceHealth,
-    LocalSourceRuntimeConfig, LocalState, MovingBackend, MutationCommandPolicy, OperationsMetrics,
-    PreparedLocalSource, RecutConfig, ReencodeConfig, SelectedColumns, StateStore, TenantSettings,
-    Tenants, TenantsConfig, LOCAL_ACTIVE_ARTIFACT_CAPACITY_BYTES, LOCAL_DEVELOPMENT_SUBJECT,
-    MAX_LOCAL_ARTIFACT_BYTES,
+    LocalSourceRuntimeConfig, LocalState, MountedWrites, MovingBackend, MutationCommandPolicy,
+    OperationsMetrics, PreparedLocalSource, RecutConfig, ReencodeConfig, SelectedColumns,
+    StateStore, TenantSettings, Tenants, TenantsConfig, LOCAL_ACTIVE_ARTIFACT_CAPACITY_BYTES,
+    LOCAL_DEVELOPMENT_SUBJECT, MAX_LOCAL_ARTIFACT_BYTES,
 };
 use source_control::{PostgresTypeCodec, QualifiedTable, SourceIdentity};
 use sync_types::SourceEpoch;
@@ -50,6 +50,7 @@ use crate::log_sink::print_line;
 use crate::open_files::{fit_open_file_limit, ConnectionBounds};
 use crate::recovery::{self, RecoveryCliError};
 use crate::remedy::{after_stopped_runtime, reconnect_or_forget, restore_publication, Destroy};
+use crate::tenant_columns::TenantColumns;
 
 const MAX_DEV_TABLES: usize = 256;
 /// The manifest dev reads, in the directory it runs in, when `--config`
@@ -60,7 +61,12 @@ const DEV_READY_CATCH_UP_TIMEOUT: Duration = Duration::from_secs(30);
 const DEV_READY_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 impl DevCommand {
+    fn tenant_columns(&self) -> Result<Option<TenantColumns>, DevError> {
+        TenantColumns::new(self.tenant_column.clone()).map_err(DevError::TenantColumns)
+    }
+
     pub fn validate(&self) -> Result<(), DevError> {
+        self.tenant_columns()?;
         if !self.acknowledge_disposable_source {
             return Err(DevError::DisposableSourceNotAcknowledged);
         }
@@ -107,29 +113,43 @@ impl DevCommand {
     }
 }
 
-/// The scope partitioned by `column`: each table whose key leads with it
-/// holds tenants' rows, and every other table is shared.
+/// The scope partitioned by `tenants`: each table with a tenant column holds
+/// tenants' rows, and every other table is shared.
 fn partitioned_by(
     prepared: PreparedLocalSource,
-    column: &str,
+    tenants: &TenantColumns,
 ) -> Result<PreparedLocalSource, DevError> {
+    tenants
+        .check_tables(
+            prepared
+                .registry
+                .tables()
+                .iter()
+                .map(|table| &table.inspection.table),
+        )
+        .map_err(DevError::TenantColumns)?;
     let mut partitioned = BTreeMap::new();
     for table in prepared.registry.tables() {
+        let columns = &table.inspection.columns;
+        let unlisted = &table.inspection.unlisted_columns;
+        let Some(column) = tenants
+            .of(&table.inspection.table, |name| {
+                columns.iter().any(|column| column.name == name)
+                    || unlisted.iter().any(|column| column.name == name)
+            })
+            .map_err(DevError::TenantColumns)?
+        else {
+            continue;
+        };
         // A column the manifest leaves out is not served, so it cannot tell
         // a tenant's rows apart: the table would be served whole to every
         // tenant.
-        if table
-            .inspection
-            .unlisted_columns
-            .iter()
-            .any(|candidate| candidate.name == column)
-        {
+        if unlisted.iter().any(|candidate| candidate.name == column) {
             return Err(DevError::TenantColumnNotServed {
                 table: table.inspection.table.display_name(),
                 column: column.to_owned(),
             });
         }
-        let columns = &table.inspection.columns;
         let Some(index) = columns
             .iter()
             .position(|candidate| candidate.name == column)
@@ -165,7 +185,7 @@ fn partitioned_by(
     }
     if partitioned.is_empty() {
         return Err(DevError::NoTenantTable {
-            column: column.to_owned(),
+            column: tenants.describe(),
         });
     }
     let definition = PolicyDefinition {
@@ -183,7 +203,7 @@ fn partitioned_by(
     let policy = AuthorizationPolicy::compile_partitioned_for_registry(
         definition,
         PartitionDefinition {
-            attribute: column.to_owned(),
+            attribute: tenants.common_name().unwrap_or("tenant").to_owned(),
             tables: partitioned,
         },
         &prepared.registry,
@@ -241,26 +261,40 @@ fn served(command: &DevCommand, default_config: &Path) -> Result<Served, DevErro
 }
 
 /// The one principal the shared bearer stands for. Under a partitioned scope
-/// it carries `tenant` in the partition's attribute, typed as the column is.
+/// it carries `tenants` in the partition's attribute, typed as the column is.
 fn shared_principal(
     prepared: &PreparedLocalSource,
-    tenant: Option<&str>,
+    tenants: &[String],
 ) -> Result<Principal, DevError> {
     let mut attributes = BTreeMap::new();
-    if let (Some((attribute, codec)), Some(tenant)) = (prepared.policy.partition(), tenant) {
-        let value = match codec {
-            PostgresTypeCodec::Int2 => tenant.parse().ok().map(PrincipalValue::Int2),
-            PostgresTypeCodec::Int4 => tenant.parse().ok().map(PrincipalValue::Int4),
-            PostgresTypeCodec::Int8 => tenant.parse().ok().map(PrincipalValue::Int8),
-            PostgresTypeCodec::Uuid => Uuid::parse_str(tenant)
-                .ok()
-                .map(|uuid| PrincipalValue::Uuid(*uuid.as_bytes())),
-            _ => None,
+    if let Some((attribute, codec)) = prepared.policy.partition() {
+        let value = |tenant: &String| {
+            match codec {
+                PostgresTypeCodec::Int2 => tenant.parse().ok().map(PrincipalValue::Int2),
+                PostgresTypeCodec::Int4 => tenant.parse().ok().map(PrincipalValue::Int4),
+                PostgresTypeCodec::Int8 => tenant.parse().ok().map(PrincipalValue::Int8),
+                PostgresTypeCodec::Uuid => Uuid::parse_str(tenant)
+                    .ok()
+                    .map(|uuid| PrincipalValue::Uuid(*uuid.as_bytes())),
+                PostgresTypeCodec::Text | PostgresTypeCodec::Varchar => {
+                    is_text_attribute(tenant).then(|| PrincipalValue::Text(tenant.to_owned()))
+                }
+                _ => None,
+            }
+            .ok_or_else(|| DevError::InvalidTenant {
+                tenant: tenant.to_owned(),
+                column: attribute.to_owned(),
+            })
+        };
+        if tenants.len() > MAX_PARTITIONS {
+            return Err(DevError::TooManyTenants(tenants.len()));
         }
-        .ok_or_else(|| DevError::InvalidTenant {
-            tenant: tenant.to_owned(),
-            column: attribute.to_owned(),
-        })?;
+        let value = match tenants {
+            [tenant] => value(tenant)?,
+            tenants => {
+                PrincipalValue::Several(tenants.iter().map(value).collect::<Result<_, _>>()?)
+            }
+        };
         attributes.insert(attribute.to_owned(), value);
     }
     Ok(Principal::new(LOCAL_DEVELOPMENT_SUBJECT, attributes)?)
@@ -336,11 +370,11 @@ impl GenerationSource for DevSource {
             state_store.write_registry(&prepared.registry)?;
         }
         let command = &self.command;
-        let prepared = match &command.tenant_column {
-            Some(column) => partitioned_by(prepared, column)?,
+        let prepared = match command.tenant_columns()? {
+            Some(tenants) => partitioned_by(prepared, &tenants)?,
             None => prepared,
         };
-        let principal = shared_principal(&prepared, command.tenant.as_deref())?;
+        let principal = shared_principal(&prepared, &command.tenant)?;
         let partitioned = prepared.policy.partition().is_some();
         let tenant_settings = TenantSettings {
             refresh: command.recut.policy(),
@@ -540,7 +574,8 @@ impl GenerationSource for DevSource {
         };
         let routes = generation_routes(
             backend.clone(),
-            Some(mutations),
+            &mutations,
+            MountedWrites::Commands,
             backend.artifact_service(),
             runtime.health(),
             metrics,
@@ -709,7 +744,7 @@ async fn prepare_and_serve(command: DevCommand) -> Result<(), DevError> {
         state
     };
     let secrets = state_store.load_or_create_secrets()?;
-    let partitioned = command.tenant_column.is_some();
+    let partitioned = !command.tenant_column.is_empty();
     check_postgres_capacity(
         &database_url,
         if partitioned {
@@ -775,9 +810,11 @@ async fn prepare_and_serve(command: DevCommand) -> Result<(), DevError> {
             metrics.expected_host()
         )),
     }
-    if let (Some(column), Some(tenant)) = (&command.tenant_column, &command.tenant) {
+    if let Some(tenants) = command.tenant_columns()? {
         print_line(format_args!(
-            "Scope: partitioned by {column}; the bearer reads tenant {tenant}"
+            "Scope: partitioned by {}; the bearer reads tenant {}",
+            tenants.describe(),
+            command.tenant.join(", ")
         ));
     }
     match &source.manifest {
@@ -1102,10 +1139,14 @@ pub enum DevError {
     },
     #[error("table {table} has a {column} column, but the manifest leaves it out, so it cannot tell a tenant's rows apart; add {column} to the collection's columns, or rename the column if every tenant shares the table")]
     TenantColumnNotServed { table: String, column: String },
+    #[error("{0}")]
+    TenantColumns(String),
     #[error("no table dev serves has a {column} column, so every table would be shared and none would hold a tenant's rows")]
     NoTenantTable { column: String },
-    #[error("--tenant {tenant} is not a value of {column}: pass an integer, or a UUID when {column} is a uuid")]
+    #[error("--tenant {tenant} is not a value of {column}: pass an integer, a UUID when {column} is a uuid, or 1 to 256 bytes with no control character when it is a text")]
     InvalidTenant { tenant: String, column: String },
+    #[error("--tenant was given {0} times; a bearer reads at most {MAX_PARTITIONS} tenants")]
+    TooManyTenants(usize),
     #[error(transparent)]
     Policy(#[from] authz::PolicyError),
     #[error(transparent)]
@@ -1346,8 +1387,8 @@ mod tests {
             no_stored_rows: false,
             no_compacted_catch_up: false,
             recut: crate::cli::RecutOptions::default(),
-            tenant_column: None,
-            tenant: None,
+            tenant_column: Vec::new(),
+            tenant: Vec::new(),
             acknowledge_disposable_source: true,
             database: DatabaseEnvironment {
                 database_url_env: "CALQUE_DATABASE_URL".to_owned(),
@@ -1514,8 +1555,22 @@ mod tests {
         else {
             panic!("expected dev command");
         };
-        assert_eq!(command.tenant_column.as_deref(), Some("tenant_id"));
-        assert_eq!(command.tenant.as_deref(), Some("42"));
+        assert_eq!(command.tenant_column, ["tenant_id".parse().unwrap()]);
+        assert_eq!(command.tenant, ["42"]);
+        let Command::Dev(command) = parse(&[
+            "--tenant-column",
+            "tenant_id",
+            "--tenant",
+            "42",
+            "--tenant",
+            "43",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected the dev command");
+        };
+        assert_eq!(command.tenant, ["42", "43"]);
         assert!(parse(&["--tenant-column", "tenant_id"]).is_err());
         assert!(parse(&["--tenant", "42"]).is_err());
     }

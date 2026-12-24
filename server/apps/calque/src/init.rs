@@ -11,7 +11,10 @@ use mutation_crud::{admitted_operations, CrudColumnRole, CrudOperations};
 use serde::Serialize;
 use source_control::{PostgresTypeCodec, QualifiedTable, MAX_POSTGRES_IDENTIFIER_BYTES};
 
-use crate::inspect::{InspectionOutput, INSPECTION_SCHEMA_VERSION};
+use crate::{
+    inspect::{InspectionOutput, INSPECTION_SCHEMA_VERSION},
+    tenant_columns::TenantColumns,
+};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -115,44 +118,73 @@ pub struct InitOptions {
     pub tenants: Option<Tenants>,
 }
 
-/// A partitioned scope: each grant reads the rows whose `column` holds its
-/// `attribute`, and a table without `column` is shared by every tenant.
+/// A partitioned scope: each grant reads the rows whose tenant column holds
+/// its `attribute`, and a table without one is shared by every tenant.
 #[derive(Debug, Clone)]
 pub struct Tenants {
-    pub column: String,
+    pub columns: TenantColumns,
     pub attribute: String,
 }
 
-const PARTITION_TYPES: [&str; 4] = ["int2", "int4", "int8", "uuid"];
+const PARTITION_TYPES: [&str; 6] = ["int2", "int4", "int8", "uuid", "text", "varchar"];
 
 /// The grant verifier's rule for an attribute name.
 const MAX_GRANT_ATTRIBUTE_BYTES: usize = 512;
 
-/// The tenant column's type when `relation` holds tenants' rows, or `None`
-/// when every tenant shares it.
+fn tenant_column<'a>(
+    relation: &crate::inspect::RelationOutput,
+    tenants: &'a Tenants,
+) -> Result<Option<&'a str>, String> {
+    tenants.columns.of(&qualified(relation), |name| {
+        relation.columns.iter().any(|column| column.name == name)
+    })
+}
+
+fn qualified(relation: &crate::inspect::RelationOutput) -> QualifiedTable {
+    QualifiedTable {
+        schema: relation.schema.clone(),
+        table: relation.table.clone(),
+    }
+}
+
+/// The inspected tables every tenant reads whole under `tenants`.
+pub fn shared_tables(
+    inspection: &InspectionOutput,
+    tenants: &Tenants,
+) -> Result<Vec<String>, String> {
+    let mut shared = Vec::new();
+    for relation in &inspection.relations {
+        if tenant_column(relation, tenants)?.is_none() {
+            shared.push(qualified(relation).display_name());
+        }
+    }
+    Ok(shared)
+}
+
+/// The tenant column and its type when `relation` holds tenants' rows, or
+/// `None` when every tenant shares it.
 fn partitioning(
     relation: &crate::inspect::RelationOutput,
     primary_key: &[String],
     tenants: &Tenants,
-) -> Result<Option<String>, Box<dyn Error>> {
-    let Some(column) = relation
-        .columns
-        .iter()
-        .find(|column| column.name == tenants.column)
-    else {
+) -> Result<Option<(String, String)>, Box<dyn Error>> {
+    let Some(tenant) = tenant_column(relation, tenants)? else {
         return Ok(None);
     };
-    if primary_key.first() != Some(&tenants.column) {
+    let Some(column) = relation.columns.iter().find(|column| column.name == tenant) else {
+        return Ok(None);
+    };
+    if primary_key.first().map(String::as_str) != Some(tenant) {
         return Err(format!(
             "table {}.{} has a {} column, but its key is {}; a tenant's table leads its key with the tenant column. Key it by an index that does: {} Or rename the column if every tenant shares the table",
             relation.schema,
             relation.table,
-            tenants.column,
+            tenant,
             primary_key.join(", "),
             tenant_key_statements(
                 &relation.schema,
                 &relation.table,
-                &tenants.column,
+                tenant,
                 primary_key,
                 column.nullable
             ),
@@ -161,12 +193,12 @@ fn partitioning(
     }
     if column.type_schema != "pg_catalog" || !PARTITION_TYPES.contains(&column.type_name.as_str()) {
         return Err(format!(
-            "table {}.{} holds its tenant in {}, of type {}; a tenant column is int2, int4, int8 or uuid",
-            relation.schema, relation.table, tenants.column, column.type_name
+            "table {}.{} holds its tenant in {}, of type {}; a tenant column is int2, int4, int8, uuid, text or varchar",
+            relation.schema, relation.table, tenant, column.type_name
         )
         .into());
     }
-    Ok(Some(column.type_name.clone()))
+    Ok(Some((tenant.to_owned(), column.type_name.clone())))
 }
 
 /// The statements that key `schema.table` by `column` and the rest of `key`:
@@ -364,7 +396,12 @@ pub fn build(
     }
 
     if let Some(tenants) = &options.tenants {
-        postgres_identifier("--tenant-column", &tenants.column)?;
+        let tables = inspection
+            .relations
+            .iter()
+            .map(qualified)
+            .collect::<Vec<_>>();
+        tenants.columns.check_tables(&tables)?;
         if tenants.attribute.is_empty()
             || tenants.attribute.len() > MAX_GRANT_ATTRIBUTE_BYTES
             || tenants.attribute.chars().any(char::is_control)
@@ -412,9 +449,9 @@ pub fn build(
 
         let (partition_column, shared) = match &options.tenants {
             Some(tenants) => match partitioning(relation, &primary_key, tenants)? {
-                Some(type_name) => {
+                Some((column, type_name)) => {
                     tenant_types.insert(type_name);
-                    (Some(tenants.column.clone()), None)
+                    (Some(column), None)
                 }
                 None => (None, Some(true)),
             },
@@ -514,14 +551,14 @@ pub fn build(
         if tenant_types.is_empty() {
             return Err(format!(
                 "no inspected table has a {} column, so every table would be shared and none would hold a tenant's rows",
-                tenants.column
+                tenants.columns.describe()
             )
             .into());
         }
         if tenant_types.len() > 1 {
             return Err(format!(
                 "the {} columns have types {}; every tenant column has one type, the type of the grant attribute {}",
-                tenants.column,
+                tenants.columns.describe(),
                 tenant_types.into_iter().collect::<Vec<_>>().join(", "),
                 tenants.attribute
             )
@@ -816,10 +853,62 @@ mod tests {
         );
     }
 
+    fn tenant_columns(values: &[&str]) -> TenantColumns {
+        TenantColumns::new(values.iter().map(|value| value.parse().unwrap()).collect())
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn each_table_may_name_its_own_tenant_column() {
+        let mut inspection = tenant_inspection("text");
+        inspection.relations[0].columns[0].type_name = "text".to_owned();
+        inspection.relations[0].columns[0].name = "code".to_owned();
+        let table = inspection.relations[0].table.clone();
+        let named = format!("public.{table}=code");
+        let tenants = Tenants {
+            columns: tenant_columns(&["tenant_id", &named]),
+            attribute: "org".to_owned(),
+        };
+        assert_eq!(
+            shared_tables(&inspection, &tenants),
+            Ok(Vec::<String>::new())
+        );
+        assert_eq!(
+            shared_tables(&inspection, tenant_options().tenants.as_ref().unwrap()),
+            Ok(vec![format!("public.{table}")])
+        );
+        let build = |tenants: Tenants| {
+            build(
+                &inspection,
+                &InitOptions {
+                    tenants: Some(tenants),
+                    ..options()
+                },
+            )
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&build(tenants).unwrap()).unwrap();
+        assert_eq!(parsed["collections"][0]["partitionColumn"], "code");
+        assert_eq!(parsed["collections"][1]["partitionColumn"], "tenant_id");
+
+        for (value, refusal) in [
+            ("public.missing=id", "which is not one of the tables served"),
+            ("public.tasks=org_id", "which has no such column"),
+        ] {
+            let error = build(Tenants {
+                columns: tenant_columns(&["tenant_id", value]),
+                attribute: "org".to_owned(),
+            })
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(refusal), "{error}");
+        }
+    }
+
     fn tenant_options() -> InitOptions {
         InitOptions {
             tenants: Some(Tenants {
-                column: "tenant_id".to_owned(),
+                columns: tenant_columns(&["tenant_id"]),
                 attribute: "org".to_owned(),
             }),
             ..options()
@@ -858,11 +947,13 @@ mod tests {
 
     #[test]
     fn a_tenant_column_that_cannot_partition_is_refused() {
-        let error = build(&tenant_inspection("text"), &tenant_options())
+        let error = build(&tenant_inspection("bytea"), &tenant_options())
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains("of type text; a tenant column is int2, int4, int8 or uuid"),
+            error.contains(
+                "of type bytea; a tenant column is int2, int4, int8, uuid, text or varchar"
+            ),
             "{error}"
         );
 
@@ -919,7 +1010,7 @@ mod tests {
         for attribute in ["", "a\nb"] {
             let options = InitOptions {
                 tenants: Some(Tenants {
-                    column: "tenant_id".to_owned(),
+                    columns: tenant_columns(&["tenant_id"]),
                     attribute: attribute.to_owned(),
                 }),
                 ..options()

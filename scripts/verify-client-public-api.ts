@@ -110,7 +110,7 @@ interface ClientGeneratedRuntime {
 // The digest of the built `@calque/react` declaration graph. It covers the
 // declarations' doc comments as well as their shapes.
 const CURRENT_REACT_DECLARATION_GRAPH_SHA256 =
-  "f856191c9957416af88a4ac299820f4d20f3fa30dcd74d49c52ae1d3d659c8b7";
+  "0b2c47849617b860e1a218d709bb59c8608246712a381dc37ded34c1cff78bdf";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const clientRoot = join(root, "client/packages/client");
@@ -787,7 +787,7 @@ const CORE_ROOT_TYPES: readonly string[] = [
 // Every declaration reachable from `dist/index.d.ts`, digested, so a changed
 // field type or a widened union fails the gate.
 const CORE_DECLARATION_GRAPH_SHA256 =
-  "ba322cdfe0fee724397cf71f57e232d02395edc695d98312f295ca58d1d2c331";
+  "043a968b58da7a0560247cedda5600ce4baf27ffc5bf8d5b22643e2cb07a4ac2";
 // Core is the bottom of the client stack and names no package above it.
 const CORE_FORBIDDEN_UPWARD_PACKAGES: readonly string[] = [
   "@calque/client",

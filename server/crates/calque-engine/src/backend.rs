@@ -13,7 +13,7 @@ use std::{
 
 use artifact_catalog::{PublishedArtifactQuery, SqliteArtifactCatalog};
 use artifact_contract::ValidatedArtifactManifest;
-use authz::{AuthorizationPolicy, AuthorizedScope, PartitionValue, Principal};
+use authz::{AuthorizationPolicy, AuthorizedScope, Partitions, Principal};
 use axum::body::Bytes;
 use blob_store::{ManagedBlobStore, ObjectMetadata};
 use bootstrap_api::{
@@ -100,6 +100,7 @@ use self::{
 };
 pub use credentials::LocalCredentialPolicy;
 pub use moving::{BetweenGenerations, MovingBackend};
+pub(crate) use writes::MutationSurface;
 pub use writes::{MountedCommands, MutationCommandPolicy};
 
 /// Plans whose verified scope one process keeps, unless the deployment sets

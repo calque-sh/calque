@@ -102,9 +102,10 @@ whole by every tenant:
 The collections above are cut to the fields that matter here.
 `calque init --tenant-column tenant_id` writes the whole file from an
 inspected database: a table whose key leads with `tenant_id` is partitioned,
-and a table without that column is shared. Every tenant column has one type,
-`int2`, `int4`, `int8` or `uuid`, and the grant's attribute must have the same
-type. The bindings do not change: `TasksKey`
+and a table without that column is shared. A table whose tenant column has
+another name takes `--tenant-column schema.table=column` as well. Every tenant column has one type,
+`int2`, `int4`, `int8`, `uuid`, `text` or `varchar`, and the grant's attribute
+must have the same type, `text` for a `varchar` column. The bindings do not change: `TasksKey`
 still includes `tenant_id`, and a page sees only its own tenant's rows, so
 it writes its own tenant's value there. The backend mints each grant with the
 user's tenant, for instance `calque-grant mint --attribute tenant_id=int8:42` from
@@ -124,6 +125,12 @@ user's tenant, for instance `calque-grant mint --attribute tenant_id=int8:42` fr
 | `bytea`                                    | `Uint8Array`                |
 | `json`, `jsonb`                            | `unknown`, the parsed value |
 | `date`, `time`, `timestamp`, `timestamptz` | `string`, ISO 8601          |
+
+A `timestamp` or `timestamptz` is a UTC instant that ends in `Z`, with three
+decimals, or six when it holds microseconds: `2026-12-24T07:23:26.474Z`,
+`2026-12-24T07:23:26.474471Z`. A `timestamp` has no zone in PostgreSQL, and
+Calque reads it as UTC, so `new Date(value)` gives the right instant only when
+the application stored UTC.
 
 `sum` over an `int2`, `int4` or `int8` column is a `bigint`, as PostgreSQL's
 `sum` over `int2` and `int4` is, and over a `float4` or `float8` column a

@@ -7,7 +7,7 @@
     "./bootstrap-render",
     "./vite"
   ],
-  "reachableDeclarationGraphSha256": "2429d716b3a253aa70c4ea3d8ae0c7166a60af7a1e00ca4c90c2f9e29ba78810",
+  "reachableDeclarationGraphSha256": "1f9cf23036ff5d846af801dab8921604ed0da71e52be0725bd34661824c095b1",
   "rootValues": [
     "MutationSubmissionError",
     "SyncError",
@@ -84,6 +84,7 @@
     "WithDatabaseDefaults"
   ],
   "syncClientMembers": [
+    "catchUp",
     "clearStoredRows",
     "close",
     "db",
@@ -100,6 +101,7 @@
   ],
   "syncClientReadonlyDataMembers": ["db", "status"],
   "syncClientReadonlyFunctionMembers": [
+    "catchUp",
     "clearStoredRows",
     "close",
     "execute",

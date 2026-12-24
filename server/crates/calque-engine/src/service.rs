@@ -253,7 +253,14 @@ pub fn local_router(
     max_inflight_requests: usize,
 ) -> Router {
     protect_local_router(
-        generation_routes(backend, Some(mutations), artifacts, health, metrics),
+        generation_routes(
+            backend,
+            &mutations,
+            MountedWrites::Commands,
+            artifacts,
+            health,
+            metrics,
+        ),
         binding,
         origins,
         max_inflight_requests,
@@ -291,21 +298,31 @@ impl GenerationRoutes {
     }
 }
 
+/// Whether a deployment mounts the mutation route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountedWrites {
+    /// It advertises no `crud` command.
+    None,
+    Commands,
+}
+
 /// One generation's application routes, with the mutation route when the
-/// deployment mounts a command. While
+/// deployment mounts a command, and the catch-up route always. While
 /// the runtime's replication session is not connected, the bootstrap answers
 /// `503 INTERNAL_RETRYABLE`, which the client asks again for, artifact objects
 /// are served, and every other `/v1/` route answers an empty `503`.
 pub fn generation_routes(
     backend: LocalBackend,
-    mutations: Option<LocalMutationBackend>,
+    mutations: &LocalMutationBackend,
+    writes: MountedWrites,
     artifacts: ArtifactService,
     health: LocalSourceHealth,
     metrics: OperationsMetrics,
 ) -> Router {
     let mut routes = application_router(backend, artifacts, health.clone(), metrics);
-    if let Some(mutations) = mutations {
-        routes = routes.merge(mutation_http::router(mutations));
+    routes = routes.merge(mutation_http::catch_up_router(mutations.catch_up()));
+    if writes == MountedWrites::Commands {
+        routes = routes.merge(mutation_http::router(mutations.clone()));
     }
     routes.layer(middleware::from_fn_with_state(health, refuse_unconnected))
 }
@@ -343,7 +360,7 @@ async fn refuse_unconnected(
 }
 
 /// The routes served while no schema generation is: the bootstrap, change and
-/// mutation routes answer as [`MovingBackend`] says, every other `/v1/` route
+/// mutation routes, the catch-up one included, answer as [`MovingBackend`] says, every other `/v1/` route
 /// `503`, `/readyz` `503` and `/healthz` `204`.
 pub fn moving_routes(backend: MovingBackend) -> Router {
     Router::new()
@@ -357,7 +374,8 @@ pub fn moving_routes(backend: MovingBackend) -> Router {
         )
         .merge(bootstrap_http::router(backend.clone()))
         .merge(change_http::router(backend.clone()))
-        .merge(mutation_http::router(backend))
+        .merge(mutation_http::router(backend.clone()))
+        .merge(mutation_http::catch_up_router(backend))
         .fallback(|request: Request| async move {
             if request.uri().path().starts_with("/v1/") {
                 empty_response(StatusCode::SERVICE_UNAVAILABLE)

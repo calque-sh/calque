@@ -563,18 +563,18 @@
       ]
     },
     {
-      "name": "a partition column of type text",
+      "name": "a partition column of type bytea",
       "base": "tenants",
       "patch": [
         {
           "op": "replace",
           "path": "/collections/1/columns/0/postgresType",
-          "value": "text"
+          "value": "bytea"
         },
         {
           "op": "replace",
           "path": "/collections/2/columns/0/postgresType",
-          "value": "text"
+          "value": "bytea"
         }
       ]
     },
@@ -980,6 +980,22 @@
             ],
             "writableColumns": []
           }
+        }
+      ]
+    },
+    {
+      "name": "a partition column of type text",
+      "base": "tenants",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/collections/1/columns/0/postgresType",
+          "value": "text"
+        },
+        {
+          "op": "replace",
+          "path": "/collections/2/columns/0/postgresType",
+          "value": "text"
         }
       ]
     }

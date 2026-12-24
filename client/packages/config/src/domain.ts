@@ -68,7 +68,8 @@ export interface PartitionedScopeDefinition extends ScopeDefinitionBase {
   readonly kind: "partitioned";
   /**
    * The grant attribute that carries the tenant. Its type must be the
-   * partition columns' type: `int2`, `int4`, `int8` or `uuid`.
+   * partition columns' type: `int2`, `int4`, `int8` or `uuid`, or `text` for
+   * a `text` or `varchar` column.
    */
   readonly attribute: string;
 }

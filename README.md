@@ -140,8 +140,9 @@ Before you point it at your own schema:
 
 - Every column a collection lists reaches the browser. Leave secrets, like a
   password hash, out of its `columns`.
-- Visibility is per tenant, not per user. Finer rules need a projection table
-  your application maintains.
+- Visibility is by tenant: each grant names one, or a list of up to 64 your
+  backend computes, such as the projects a member may open. Finer rules need a
+  projection table your application maintains.
 - A page's own writes are inserts, updates and deletes checked against the
   grant. Any other write is a [backend command](docs/backend-commands.md), which
   runs in your backend.

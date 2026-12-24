@@ -19,6 +19,9 @@ const MAX_NAME_BYTES = 512;
 const MAX_ATTRIBUTES = 64;
 const MAX_COMMAND_CAPABILITIES = 64;
 const MAX_COLLECTION_BYTES = 128;
+const MAX_TEXT_ATTRIBUTE_BYTES = 256;
+const MAX_LISTED_VALUES = 64;
+const LIST_TYPES = new Set(["int2", "int4", "int8", "uuid", "text"]);
 const OPERATIONS = ["insert", "update", "delete"] as const;
 const CLAIMS = new Set([
   "keyId",
@@ -35,16 +38,19 @@ const CLAIMS = new Set([
  * One principal attribute in its wire form. `int8`, `bytes` and `uuid` travel
  * as strings, because a JavaScript number cannot hold every 64-bit integer,
  * and a tenant key that lost its low bits would authorize the wrong rows.
- * `int8` is a decimal integer, `bytes` is hex, and `uuid` is exactly 32 hex
- * digits with no hyphens.
+ * `int8` is a decimal integer, `bytes` is hex, `uuid` is exactly 32 hex
+ * digits with no hyphens, and `text` is 1 to 256 bytes of UTF-8 with no control
+ * character. An integer, `uuid` or `text` attribute may be a list of 1 to 64
+ * values, which names several tenants.
  */
 export type GrantAttributeValue =
   | { readonly bool: boolean }
-  | { readonly int2: number }
-  | { readonly int4: number }
-  | { readonly int8: string }
+  | { readonly int2: number | readonly number[] }
+  | { readonly int4: number | readonly number[] }
+  | { readonly int8: string | readonly string[] }
   | { readonly bytes: string }
-  | { readonly uuid: string };
+  | { readonly uuid: string | readonly string[] }
+  | { readonly text: string | readonly string[] };
 
 export type GrantCommandOperation = (typeof OPERATIONS)[number];
 
@@ -147,24 +153,16 @@ function integer(
   return value;
 }
 
-/** The attribute value's JSON, exactly as the Rust issuer writes it. */
-export function attributeValue(attribute: string, value: unknown): string {
-  const field = `attribute ${attribute}`;
-  if (typeof value !== "object" || value === null || Array.isArray(value))
-    refuse(`${field} must be an object naming one type`);
-  const entries = Object.entries(value);
-  const [entry] = entries;
-  if (entry === undefined || entries.length !== 1)
-    refuse(`${field} must name exactly one type`);
-  const [type, raw] = entry;
+/** One value's JSON in `type`, or undefined for a type grants do not have. */
+function scalar(field: string, type: string, raw: unknown): string | undefined {
   switch (type) {
     case "bool":
       if (typeof raw !== "boolean") refuse(`${field} must be true or false`);
-      return `{"bool":${String(raw)}}`;
+      return String(raw);
     case "int2":
-      return `{"int2":${String(integer(field, raw, -32_768, 32_767))}}`;
+      return String(integer(field, raw, -32_768, 32_767));
     case "int4":
-      return `{"int4":${String(integer(field, raw, -2_147_483_648, 2_147_483_647))}}`;
+      return String(integer(field, raw, -2_147_483_648, 2_147_483_647));
     case "int8":
       if (
         typeof raw !== "string" ||
@@ -175,20 +173,56 @@ export function attributeValue(attribute: string, value: unknown): string {
         refuse(
           `${field} must be a decimal string within a signed 64-bit integer`,
         );
-      return `{"int8":${JSON.stringify(raw)}}`;
+      return JSON.stringify(raw);
     case "bytes":
       if (typeof raw !== "string" || !/^(?:[0-9a-fA-F]{2})*$/.test(raw))
         refuse(`${field} must be hex with an even number of digits`);
-      return `{"bytes":${JSON.stringify(raw)}}`;
+      return JSON.stringify(raw);
     case "uuid":
       if (typeof raw !== "string" || !/^[0-9a-fA-F]{32}$/.test(raw))
         refuse(`${field} must be 32 hex digits with no hyphens`);
-      return `{"uuid":${JSON.stringify(raw)}}`;
+      return JSON.stringify(raw);
+    case "text": {
+      const text = wellFormed(field, raw);
+      if (
+        text === "" ||
+        utf8Bytes(text) > MAX_TEXT_ATTRIBUTE_BYTES ||
+        CONTROL.test(text)
+      )
+        refuse(
+          `${field} must be 1 to ${String(MAX_TEXT_ATTRIBUTE_BYTES)} bytes of UTF-8 with no control character`,
+        );
+      return JSON.stringify(text);
+    }
     default:
-      return refuse(
-        `${field} has unknown type ${type}; the types are bool, int2, int4, int8, bytes and uuid`,
-      );
+      return undefined;
   }
+}
+
+/** The attribute value's JSON, exactly as the Rust issuer writes it. */
+export function attributeValue(attribute: string, value: unknown): string {
+  const field = `attribute ${attribute}`;
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    refuse(`${field} must be an object naming one type`);
+  const entries = Object.entries(value);
+  const [entry] = entries;
+  if (entry === undefined || entries.length !== 1)
+    refuse(`${field} must name exactly one type`);
+  const [type, raw] = entry as [string, unknown];
+  if (Array.isArray(raw) && LIST_TYPES.has(type)) {
+    if (raw.length === 0 || raw.length > MAX_LISTED_VALUES)
+      refuse(
+        `${field} must list 1 to ${String(MAX_LISTED_VALUES)} values, not ${String(raw.length)}`,
+      );
+    const values = raw.map((one: unknown) => scalar(field, type, one));
+    return `{"${type}":[${values.join(",")}]}`;
+  }
+  const json =
+    scalar(field, type, raw) ??
+    refuse(
+      `${field} has unknown type ${type}; the types are bool, int2, int4, int8, bytes, uuid and text`,
+    );
+  return `{"${type}":${json}}`;
 }
 
 /**

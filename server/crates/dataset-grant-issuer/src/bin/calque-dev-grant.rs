@@ -28,7 +28,9 @@ use std::{
 };
 
 use clap::Parser;
-use dataset_grant::{GrantAttributeValue, GrantCommandCapability, GrantCommandOperation};
+use dataset_grant::{
+    GrantAttributeValue, GrantAttributeValues, GrantCommandCapability, GrantCommandOperation,
+};
 use dataset_grant_issuer::GrantIssuer;
 
 /// Mint a development dataset grant and print it, with the verification-key
@@ -56,7 +58,9 @@ struct Cli {
     #[arg(long, value_name = "SECONDS")]
     lifetime_seconds: u64,
     /// Grant attribute, as `<name>=<type>:<value>`, where the type is uuid,
-    /// bytes, int8, int4, int2 or bool. Repeat for more than one.
+    /// text, bytes, int8, int4, int2 or bool. `<name>=int8[]:1,2` names a
+    /// list, as uuid[], text[], int4[] and int2[] do. Repeat for more than one
+    /// attribute.
     #[arg(long = "attribute", value_name = "NAME=TYPE:VALUE", value_parser = parse_attribute)]
     attributes: Vec<(String, GrantAttributeValue)>,
     /// Write capability, as `<collection>=<operation>[+<operation>...]` with
@@ -258,20 +262,33 @@ fn parse_attribute(argument: &str) -> Result<(String, GrantAttributeValue), Stri
     let (kind, value) = typed
         .split_once(':')
         .ok_or_else(|| format!("--attribute {argument} is not <name>=<type>:<value>"))?;
+    let whole = |value: &str| {
+        value
+            .parse::<i32>()
+            .map_err(|_| format!("--attribute {name} is not an int4"))
+    };
+    let small = |value: &str| {
+        value
+            .parse::<i16>()
+            .map_err(|_| format!("--attribute {name} is not an int2"))
+    };
+    let texts = || value.split(',').map(str::to_owned).collect();
     let attribute = match kind {
+        "uuid[]" => GrantAttributeValue::Several(GrantAttributeValues::Uuid(texts())),
+        "text[]" => GrantAttributeValue::Several(GrantAttributeValues::Text(texts())),
+        "int8[]" => GrantAttributeValue::Several(GrantAttributeValues::Int8(texts())),
+        "int4[]" => GrantAttributeValue::Several(GrantAttributeValues::Int4(
+            value.split(',').map(whole).collect::<Result<_, _>>()?,
+        )),
+        "int2[]" => GrantAttributeValue::Several(GrantAttributeValues::Int2(
+            value.split(',').map(small).collect::<Result<_, _>>()?,
+        )),
         "uuid" => GrantAttributeValue::Uuid(value.to_owned()),
+        "text" => GrantAttributeValue::Text(value.to_owned()),
         "bytes" => GrantAttributeValue::Bytes(value.to_owned()),
         "int8" => GrantAttributeValue::Int8(value.to_owned()),
-        "int4" => GrantAttributeValue::Int4(
-            value
-                .parse()
-                .map_err(|_| format!("--attribute {name} is not an int4"))?,
-        ),
-        "int2" => GrantAttributeValue::Int2(
-            value
-                .parse()
-                .map_err(|_| format!("--attribute {name} is not an int2"))?,
-        ),
+        "int4" => GrantAttributeValue::Int4(whole(value)?),
+        "int2" => GrantAttributeValue::Int2(small(value)?),
         "bool" => GrantAttributeValue::Bool(
             value
                 .parse()
@@ -475,6 +492,18 @@ mod tests {
         assert_eq!(parsed.lifetime_seconds, 900);
     }
 
+    #[test]
+    fn a_list_is_spelled_by_its_type() {
+        let parsed = parse(
+            arguments(&["--attribute", "a=text[]:x,y", "--attribute", "b=int4[]:1,2"]).into_iter(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_string(&parsed.attributes).unwrap(),
+            r#"{"a":{"text":["x","y"]},"b":{"int4":[1,2]}}"#
+        );
+    }
+
     /// A misspelled type or a repeated attribute is refused rather than minted
     /// into a token that authorizes something the caller did not ask for.
     #[test]
@@ -484,6 +513,8 @@ mod tests {
             "organization_id=0a00",
             "organization_id=guid:0a00",
             "=uuid:0a00",
+            "a=int4[]:1,x",
+            "a=bool[]:true",
         ] {
             assert!(
                 parse(arguments(&["--attribute", bad]).into_iter()).is_err(),

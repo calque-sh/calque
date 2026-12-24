@@ -13,8 +13,8 @@
 use std::{future::Future, sync::Arc};
 
 use mutation_api::{
-    execute_batch, install_backend_commands, install_metadata, CommandCapability, CommandOperation,
-    CommandRegistry, MutationBatchError,
+    execute_batch, install_backend_commands, install_metadata, CatchUp, CommandCapability,
+    CommandOperation, CommandRegistry, MutationBatchError,
 };
 use mutation_crud::{
     crud_command_summaries_per_table, register_crud_commands_per_table, CrudCatalog,
@@ -28,8 +28,8 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 
 use crate::{
-    guard::PostgresConnectionFamily, source::connect_owned, DatabaseUrl, LocalBackend,
-    LocalSourceError, PreparedLocalSource,
+    backend::MutationSurface, guard::PostgresConnectionFamily, source::connect_owned, DatabaseUrl,
+    LocalBackend, LocalSourceError, PreparedLocalSource,
 };
 
 #[derive(Debug, Error)]
@@ -98,6 +98,7 @@ impl LocalMutationSupport {
             operations,
             &catalog,
         )?;
+        registry.register(CatchUp)?;
         let capability = CommandCapability::new(
             crud_command_summaries_per_table(prepared.registry.tables(), operations)
                 .into_iter()
@@ -144,9 +145,10 @@ impl LocalMutationSupport {
     }
 }
 
-/// `mutation-http`'s backend for the local harness.
+/// `mutation-http`'s backend for one of the two routes.
 #[derive(Clone)]
 pub struct LocalMutationBackend {
+    surface: MutationSurface,
     backend: LocalBackend,
     support: Arc<LocalMutationSupport>,
 }
@@ -160,7 +162,19 @@ impl LocalMutationBackend {
     ) -> Result<Self, LocalMutationError> {
         let support = Arc::new(support);
         backend.enable_mutations(Arc::clone(&support))?;
-        Ok(Self { backend, support })
+        Ok(Self {
+            surface: MutationSurface::Writes,
+            backend,
+            support,
+        })
+    }
+
+    /// The backend of the catch-up route, on the same writer connection.
+    pub fn catch_up(&self) -> Self {
+        Self {
+            surface: MutationSurface::CatchUp,
+            ..self.clone()
+        }
     }
 }
 
@@ -174,7 +188,8 @@ impl MutationHttpBackend for LocalMutationBackend {
         // unmounted route gives and learns nothing else about this deployment.
         let backend = self.backend.clone();
         let bearer = bearer.expose().to_owned();
-        async move { backend.admits_mutations(&bearer) }
+        let surface = self.surface;
+        async move { backend.admits_mutations(surface, &bearer) }
     }
 
     fn execute(
@@ -184,6 +199,7 @@ impl MutationHttpBackend for LocalMutationBackend {
     ) -> impl Future<Output = Result<MutationBatchResponse, MutationHttpError>> + Send {
         let backend = self.backend.clone();
         let support = Arc::clone(&self.support);
+        let surface = self.surface;
         async move {
             // Shared across authorization and execution, so the fence cannot
             // read its head between the two. The blocking task holds it: a
@@ -191,7 +207,8 @@ impl MutationHttpBackend for LocalMutationBackend {
             // or for PostgreSQL leaves the write running, and the fence must
             // wait for its commit.
             let fence = backend.fence_shared().await;
-            let (authorization, writer) = backend.authorize_mutation(bearer.expose(), &request)?;
+            let (authorization, writer) =
+                backend.authorize_mutation(surface, bearer.expose(), &request)?;
             let server_time_unix_micros = backend.server_time_unix_micros()?;
             let registered = backend.register_writes(writer, &request)?;
             let executed = tokio::task::spawn_blocking(move || {

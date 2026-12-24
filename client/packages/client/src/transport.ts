@@ -808,10 +808,14 @@ const MUTATION_MEDIA_TYPE = "application/vnd.calque.mutation.v1+protobuf";
 const MAX_MUTATION_RESPONSE_BYTES = 1024 * 1024;
 const MUTATION_REQUEST_TIMEOUT_MS = 30_000;
 
+/** Under the sync root. */
+export type MutationPath = "v1/mutations" | "v1/catch-up";
+
 interface MutationSubmission {
   readonly fetch: typeof fetch;
-  /** The sync root; the mutation endpoint is `v1/mutations` under it. */
+  /** The sync root. */
   readonly endpoint: URL;
+  readonly path: MutationPath;
   readonly bearerToken: string;
   /** Exactly one envelope: the outcome is matched to its mutation id. */
   readonly request: mutation.MutationBatchRequest;
@@ -839,7 +843,7 @@ export async function submitMutationBatch(
   const timeout = timeoutSignal(MUTATION_REQUEST_TIMEOUT_MS);
   try {
     response = await submission.fetch(
-      new URL("v1/mutations", submission.endpoint),
+      new URL(submission.path, submission.endpoint),
       {
         method: "POST",
         headers: {
@@ -880,7 +884,9 @@ export async function submitMutationBatch(
       authorization
         ? "mutation authorization failed; reset is required"
         : response.status === 404
-          ? "this deployment serves no mutation route for these credentials"
+          ? submission.path === "v1/catch-up"
+            ? "this server has no catch-up route; it is older than the client"
+            : "this deployment serves no mutation route for these credentials"
           : definitive
             ? "mutation request was rejected"
             : "mutation submission failed; retryMutation resends it",

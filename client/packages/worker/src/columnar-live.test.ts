@@ -752,6 +752,67 @@ describe("the direct-columnar live tail", () => {
     expect(problems.join("\n")).toBe("");
   });
 
+  test("a row that takes another key is found there and leaves its old key free", async () => {
+    const operations: readonly Op[] = [
+      {
+        kind: "update",
+        collection: "users",
+        key: { id: "user-3" },
+        changed: { id: "user-30", display_name: "Moved" },
+      },
+      {
+        kind: "update",
+        collection: "users",
+        key: { id: "user-30" },
+        changed: { id: "user-30", active: true },
+      },
+      // The freed key goes to another row, and an update of it is that row's.
+      {
+        kind: "update",
+        collection: "users",
+        key: { id: "user-2" },
+        changed: { id: "user-3" },
+      },
+      {
+        kind: "update",
+        collection: "users",
+        key: { id: "user-3" },
+        changed: { display_name: "Second holder" },
+      },
+      {
+        kind: "update",
+        collection: "events",
+        key: { id: 3n },
+        changed: { id: 300n },
+      },
+      { kind: "delete", collection: "events", key: { id: 300n } },
+      {
+        kind: "update",
+        collection: "issue_tags",
+        key: { issue_id: "issue-1", tag: "triage" },
+        changed: { issue_id: "issue-1", tag: "moved" },
+      },
+    ];
+    const tail = operations.map((operation, index) => ({
+      cursor: `cursor-${String(index + 1)}`,
+      operations: [operation],
+    }));
+    const { source, engine, binding, bytes } = await applyTail(tail);
+    const decoded = await decodeColumnarChangeBatch(
+      bytes,
+      binding,
+      text.encode("cursor-0"),
+    );
+    engine.applyCanonical(decoded.batch);
+
+    const reference = cloneState(source);
+    for (const operation of operations) applyToSource(reference, operation);
+    const fresh = await encodeAt(reference, tail.at(-1)?.cursor ?? "");
+    expect(
+      diff(renderOverlay(engine), renderWorkspace(fresh.workspace)),
+    ).toEqual([]);
+  });
+
   test("the reference build is a real check, not a restatement of the tail", async () => {
     // One value is changed in the tail and not in the reference; the
     // comparison must find that row.

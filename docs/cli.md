@@ -62,18 +62,24 @@ role owns.` otherwise.
 `--tenant-column tenant_id` writes a partitioned scope instead, which gives each
 grant one tenant's rows. A table whose key leads with `tenant_id` holds
 tenants' rows, and a table without that column is shared whole by every tenant.
+Repeat the flag as `--tenant-column public.project=workspace_id` for a table
+whose tenant column has another name; with several names, `--tenant-attribute`
+is required. `init` prints the tables it left shared: every tenant reads them
+whole, so check that none holds one tenant's rows.
 `init` refuses a table that has the column anywhere but first in its key, and
 prints the statements that key it by a unique index leading with the column
 instead (see [Keying a table by an index](postgresql.md#keying-a-table-by-an-index)).
-It also refuses a tenant column that is not `int2`, `int4`, `int8` or `uuid`,
-and tenant columns of different types. The grant attribute that carries a grant's tenant is the
-column's name unless `--tenant-attribute` names another.
+It also refuses a tenant column that is not `int2`, `int4`, `int8`, `uuid`,
+`text` or `varchar`, and tenant columns of different types. The grant attribute
+that carries a grant's tenant is the column's name unless `--tenant-attribute`
+names another. A grant may list several tenants in it.
 
 `calque dev --tenant-column tenant_id --tenant 42` serves the same kind of
 scope from a disposable source, partitioned by the same rule and refusing the
-same tables. Its shared bearer reads tenant 42's rows and every shared table,
+same tables; it takes `--tenant-column` more than once too. Its shared bearer reads tenant 42's rows and every shared table,
 and each tenant is built on its first request, as under `calque serve`.
-`--tenant` is an integer, or a UUID when the column is a `uuid`.
+`--tenant` is an integer, a UUID or a text, as the column is. Repeat it for a
+bearer that reads several tenants.
 
 ## Running a server
 

@@ -23,7 +23,8 @@ use std::{
 };
 
 use dataset_grant::{
-    GrantAttributeValue, GrantCommandCapability, GrantCommandOperation, TenantAction,
+    GrantAttributeValue, GrantAttributeValues, GrantCommandCapability, GrantCommandOperation,
+    TenantAction,
 };
 use dataset_grant_issuer::GrantIssuer;
 use postgres::{Client, NoTls};
@@ -123,6 +124,8 @@ enum Keys {
 struct Fixture {
     suffix: String,
     keys: Keys,
+    /// Whether the manifest names the shared `priorities` table.
+    shared: bool,
     directory: tempfile::TempDir,
     issuer: GrantIssuer,
 }
@@ -136,6 +139,7 @@ impl Fixture {
         Self {
             suffix: format!("{name}_{}", uuid::Uuid::new_v4().simple()),
             keys,
+            shared: true,
             directory: tempfile::tempdir().unwrap(),
             issuer: GrantIssuer::generate("live-tenants-key", GRANT_AUDIENCE)
                 .unwrap()
@@ -154,6 +158,7 @@ impl Fixture {
     fn relations(&self) -> Vec<String> {
         ["priorities", "projects", "tasks"]
             .into_iter()
+            .filter(|name| self.shared || *name != "priorities")
             .map(|name| self.relation(name))
             .collect()
     }
@@ -361,7 +366,7 @@ impl Fixture {
             }
             document
         };
-        let document = serde_json::json!({
+        let mut document = serde_json::json!({
             "application": { "id": "tenants-live", "version": "1.0.0" },
             "protocol": { "manifest": 1, "artifact": 1, "changeStream": 1, "mutation": 1 },
             "sources": [{
@@ -437,6 +442,15 @@ impl Fixture {
                 },
             ],
         });
+        if !self.shared {
+            let priorities = Value::from(self.table("priorities"));
+            for (list, name) in [("collections", "id"), ("commands", "collection")] {
+                document[list]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|entry| entry[name] != priorities);
+            }
+        }
         let path = self.directory.path().join("calque.config.json");
         std::fs::write(&path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
         path
@@ -1575,6 +1589,164 @@ fn isolation(keys: Keys) {
         .any(|(size, warm)| *warm && size.is_some_and(|size| size > 0)));
     assert!(opens.iter().any(|(_, warm)| !warm));
 
+    serving.shutdown();
+}
+
+/// A grant naming two tenants reads both at one cursor, and nothing of a
+/// third.
+#[test]
+#[ignore = "requires TEST_DATABASE_URL"]
+fn a_scope_whose_every_table_holds_tenants_rows_is_served() {
+    let _exclusive = exclusive();
+    let mut fixture = Fixture::new("unshared");
+    fixture.shared = false;
+    fixture.seed();
+    fixture.execute(&format!(
+        "ALTER PUBLICATION {} DROP TABLE {}",
+        fixture.publication(),
+        fixture.table("priorities")
+    ));
+    let grant = fixture.tenant_grant(SMALL_TENANT, 1);
+    let artifact = {
+        let serving = serve(&fixture);
+        let (plan, _) = bootstrap(&fixture, serving.port, &grant);
+        let bytes = artifact_bytes(serving.port, &plan);
+        assert!(holds(&bytes, &marker(SMALL_TENANT)));
+        assert!(!holds(&bytes, &marker(OTHER_TENANT)));
+        commit(
+            &fixture,
+            &format!(
+                "UPDATE {} SET title = 'renamed' WHERE tenant_id = {SMALL_TENANT} AND id = 1",
+                fixture.table("tasks")
+            ),
+        );
+        wait_for(serving.port, &plan, &plan.catch_up_from, "renamed");
+        plan.artifact_id
+    };
+    let serving = serve(&fixture);
+    let (plan, _) = bootstrap(&fixture, serving.port, &grant);
+    assert_eq!(
+        plan.artifact_id, artifact,
+        "a restart finds the tenant's copy"
+    );
+}
+
+#[test]
+#[ignore = "requires TEST_DATABASE_URL"]
+fn a_grant_naming_two_tenants_holds_and_receives_the_rows_of_both() {
+    let _exclusive = exclusive();
+    let fixture = Fixture::new("several");
+    fixture.seed();
+    let serving = serve(&fixture);
+    let port = serving.port;
+    let projects = fixture.relation("projects");
+    let tasks = fixture.relation("tasks");
+    let several = |tenants: &[i64]| {
+        fixture.grant(
+            Some(GrantAttributeValue::Several(GrantAttributeValues::Int8(
+                tenants.iter().map(i64::to_string).collect(),
+            ))),
+            1,
+        )
+    };
+
+    let grant = several(&[OTHER_TENANT, SMALL_TENANT]);
+    let (both, _) = bootstrap(&fixture, port, &grant);
+    assert_eq!(both.rows(&projects), 5);
+    assert_eq!(both.rows(&tasks), 9);
+    let bytes = artifact_bytes(port, &both);
+    for (tenant, held) in [
+        (SMALL_TENANT, true),
+        (OTHER_TENANT, true),
+        (WARMED_TENANT, false),
+        (LARGE_TENANT, false),
+    ] {
+        assert_eq!(holds(&bytes, &marker(tenant)), held, "tenant {tenant}");
+    }
+    // The same two in another order are the same copy; one of them alone is
+    // another.
+    let (again, waits) = bootstrap(&fixture, port, &several(&[SMALL_TENANT, OTHER_TENANT]));
+    assert_eq!(waits, 0);
+    assert_eq!(again.artifact_id, both.artifact_id);
+    let small_grant = fixture.tenant_grant(SMALL_TENANT, 1);
+    let (small, _) = bootstrap(&fixture, port, &small_grant);
+    assert_ne!(small.scope_hash, both.scope_hash);
+    assert_only_tenant(port, &small, Some(SMALL_TENANT));
+
+    // Rows of either tenant arrive in one stream, and a third tenant's do not.
+    let (_, small_head) = drain(port, &small, &small.activation_cursor);
+    let (_, head) = drain(port, &both, &both.activation_cursor);
+    fixture.execute(&format!(
+        "INSERT INTO {tasks} VALUES (4, 200, 1, 'tenant-4-only live', false);
+         INSERT INTO {tasks} VALUES (1, 200, 1, 'tenant-1-only live', false);
+         INSERT INTO {tasks} VALUES (2, 200, 1, 'tenant-2-only live', false);",
+        tasks = fixture.table("tasks"),
+    ));
+    let live = follow(port, &both, &head, Some("tenant-2-only live")).unwrap();
+    assert_eq!(live.texts, ["tenant-1-only live", "tenant-2-only live"]);
+
+    // A write reaches either tenant's rows and no other's.
+    for (tenant, title) in [
+        (SMALL_TENANT, "tenant-1-only by both"),
+        (OTHER_TENANT, "tenant-2-only by both"),
+    ] {
+        let own = rename(&fixture, port, &both, &grant, tenant, 1, title);
+        assert!(accepted(&own), "{}", own.text());
+    }
+    let foreign = rename(&fixture, port, &both, &grant, WARMED_TENANT, 1, "foreign");
+    assert!(!accepted(&foreign), "a third tenant's row was written");
+    // A grant of one of the two cannot write through the plan of both.
+    let borrowed = rename(&fixture, port, &both, &small_grant, SMALL_TENANT, 1, "x");
+    assert_eq!(borrowed.status, 403, "{}", borrowed.text());
+
+    // A row that moves between the two stays in the page that holds both, and
+    // is a rebuild boundary for the page that holds one.
+    let head = wait_for(port, &both, &live.through, "tenant-2-only by both");
+    fixture.execute(&format!(
+        "UPDATE {} SET tenant_id = 2, id = 300, title = 'tenant-2-only moved'
+             WHERE tenant_id = 1 AND id = 5",
+        fixture.table("tasks"),
+    ));
+    let head = wait_for(port, &both, &head, "tenant-2-only moved");
+    let (status, code) = wait_for_refusal(port, &small, &small_head);
+    assert_eq!(status, 409);
+    assert_eq!(code, StreamErrorCode::PartitionMoved as i32);
+    let (kept, _) = bootstrap(&fixture, port, &grant);
+    assert_eq!(kept.artifact_id, both.artifact_id);
+
+    // One that leaves for a third tenant is a boundary for both pages.
+    fixture.execute(&format!(
+        "UPDATE {} SET tenant_id = 4, id = 301, title = 'tenant-4-only moved'
+             WHERE tenant_id = 2 AND id = 300",
+        fixture.table("tasks"),
+    ));
+    let (status, code) = wait_for_refusal(port, &both, &head);
+    assert_eq!(status, 409);
+    assert_eq!(code, StreamErrorCode::PartitionMoved as i32);
+    let (rebuilt, _) = bootstrap(&fixture, port, &grant);
+    assert_ne!(rebuilt.artifact_id, both.artifact_id);
+    assert_eq!(rebuilt.rows(&tasks), 10);
+    assert!(!holds(
+        &artifact_bytes(port, &rebuilt),
+        &marker(WARMED_TENANT)
+    ));
+
+    // Evicting one tenant drops every copy that holds its rows.
+    let evicted = tenant_order(port, &fixture.order(TenantAction::Evict, OTHER_TENANT));
+    assert_eq!(evicted.status, 200, "{}", evicted.text());
+    let (after, _) = bootstrap(&fixture, port, &grant);
+    assert_ne!(
+        after.artifact_id, rebuilt.artifact_id,
+        "the copy of both outlived the eviction of one"
+    );
+    assert_eq!(after.rows(&tasks), 10);
+
+    // The copy of a set survives a restart as one tenant's does.
+    serving.shutdown();
+    let serving = serve(&fixture);
+    let (restarted, waits) = bootstrap(&fixture, serving.port, &grant);
+    assert_eq!(waits, 0, "the set was rebuilt after a restart");
+    assert_eq!(restarted.artifact_id, after.artifact_id);
     serving.shutdown();
 }
 

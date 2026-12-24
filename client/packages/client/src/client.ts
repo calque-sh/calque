@@ -269,6 +269,17 @@ export interface SyncClient<
     options?: ExecuteOptions<Collections>,
   ) => Promise<MutationAccepted>;
   /**
+   * Resolves once the client holds every transaction PostgreSQL committed
+   * before the call, whoever wrote it. Await it after your own route changed
+   * rows, before you read them again: the route's answer can arrive before
+   * the change does. Calls in flight at once share requests. Rejects with
+   * `CANCELLED` once `signal` has aborted, and with the status's error if the
+   * client fails.
+   */
+  readonly catchUp: (options?: {
+    readonly signal?: AbortSignal;
+  }) => Promise<void>;
+  /**
    * The latest status of the mutation with this id, or `undefined` for an id
    * the client has not issued or has dropped. Past 512 statuses it drops the
    * oldest settled one that has no listener.

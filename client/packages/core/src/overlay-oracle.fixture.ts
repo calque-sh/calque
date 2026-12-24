@@ -518,6 +518,31 @@ export function generateStream(
           continue;
         }
         if (guardPresent.has(id) || touched.has(id)) continue;
+        if (choice < 0.82) {
+          // The row takes another key, one a deleted row may have held.
+          const key = freshKey(random, collection);
+          const moved = keyOf(key);
+          if (rows.has(moved) || guardAbsent.has(moved)) continue;
+          const image = fullRow(random, collection, key);
+          const changed = image.flatMap((value, column) =>
+            collection.primaryKey.includes(column) || random() < 0.4
+              ? [{ column, value }]
+              : [],
+          );
+          operations.push({
+            kind: "update",
+            collection: collection.name,
+            primaryKey: keyBytesOf(target.key),
+            key: target.key,
+            changed,
+            moved: { primaryKey: keyBytesOf(key), key },
+          });
+          const values = [...target.values];
+          for (const change of changed) values[change.column] = change.value;
+          rows.delete(id);
+          rows.set(moved, { key, values });
+          continue;
+        }
         operations.push({
           kind: "delete",
           collection: collection.name,
@@ -814,6 +839,7 @@ export type CoverageKey =
   | "canonicalInsert"
   | "canonicalUpdate"
   | "canonicalFullTuple"
+  | "canonicalMove"
   | "canonicalDelete"
   | "canonicalTruncate"
   | "acknowledgements"
@@ -832,6 +858,7 @@ export const emptyCoverage = (): Coverage => ({
   canonicalInsert: 0,
   canonicalUpdate: 0,
   canonicalFullTuple: 0,
+  canonicalMove: 0,
   canonicalDelete: 0,
   canonicalTruncate: 0,
   acknowledgements: 0,
@@ -862,6 +889,7 @@ export function tallyCoverage(
           if (operation.kind === "insert") into.canonicalInsert++;
           else if (operation.kind === "update") {
             into.canonicalUpdate++;
+            if (operation.moved) into.canonicalMove++;
             const width = ORACLE_COLLECTIONS.find(
               ({ name }) => name === operation.collection,
             )?.columns.length;

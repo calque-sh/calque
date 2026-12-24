@@ -67,7 +67,7 @@ pub use revocation::{
 };
 pub use service::{
     generation_routes, local_router, metrics_router, moving_routes, switched_local_router,
-    GenerationRoutes,
+    GenerationRoutes, MountedWrites,
 };
 pub use snapshot::{ArtifactBuilder, LocalSnapshotError, LocalSnapshotOutcome};
 /// Re-exported so the `calque` binary takes no dependency edge on

@@ -177,6 +177,25 @@ It settles, resends and is confirmed as a write is, and a command the backend
 refuses rejects with `MUTATION_REJECTED`, its code in `error.rejectionCode`.
 [Backend commands](../../../docs/backend-commands.md) has both sides.
 
+## Reading after your own route wrote
+
+A route of your own backend can write a table Calque serves without a command.
+Its answer and the change reach the page separately, so a read made right after
+the answer can miss the write. Await `client.catchUp()` between the two:
+
+```ts
+await fetch("/api/issues/42/close", { method: "POST" });
+await client.catchUp({ signal: AbortSignal.timeout(3_000) });
+const issues = await client.db.issues.query().where(eq("id", 42)).run();
+```
+
+It resolves once the page holds every transaction PostgreSQL committed before
+the call, whoever wrote it, and needs no write capability in the grant. Without
+a `signal` it waits for as long as the client is starting or reconnecting. Each
+request leaves one small row in `calque_internal`, and calls in flight at once
+share requests, so put it after writes rather than before every read. A live
+query needs none of this: it shows the change when it arrives.
+
 ## The grant verification key
 
 In production, create the client with `grantVerificationKey`: the
@@ -501,8 +520,8 @@ at or above Vite's root. It refuses an endpoint that is not
 `http://127.0.0.1:<port>`, a malformed bearer, and one of the two variables
 without the other. With one found, it proxies `/_calque/` to it and renders a
 `calque-connection` naming `/_calque/` and a placeholder bearer into each
-page. On `/v1/bootstrap`, `/v1/changes` and `/v1/mutations`, the proxy swaps
-the placeholder for `calque dev`'s bearer and drops any other, so the page
+page. On `/v1/bootstrap`, `/v1/changes`, `/v1/mutations` and `/v1/catch-up`,
+the proxy swaps the placeholder for `calque dev`'s bearer and drops any other, so the page
 never holds the service's bearer. Without one, Vite logs a warning when it
 starts.
 

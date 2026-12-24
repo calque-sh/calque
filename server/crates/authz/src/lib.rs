@@ -7,7 +7,7 @@
 
 mod partition;
 
-pub use partition::{PartitionTouch, PartitionValue};
+pub use partition::{PartitionTouch, PartitionValue, Partitions, MAX_PARTITIONS};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -115,18 +115,45 @@ pub enum PrincipalValue {
     Int8(i64),
     Bytes(Vec<u8>),
     Uuid([u8; 16]),
+    Text(String),
+    /// Values of one type, such as each tenant the caller may read.
+    Several(Vec<PrincipalValue>),
+}
+
+/// The longest text an attribute carries. It names a tenant, and travels in
+/// every plan and grant of that tenant.
+pub const MAX_TEXT_ATTRIBUTE_BYTES: usize = 256;
+
+/// Whether a text may be an attribute's value: 1 to
+/// [`MAX_TEXT_ATTRIBUTE_BYTES`] bytes with no control character. PostgreSQL
+/// stores no NUL in a text, and the value is printed in logs and reports.
+pub fn is_text_attribute(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_TEXT_ATTRIBUTE_BYTES
+        && !value.chars().any(char::is_control)
 }
 
 impl PrincipalValue {
-    pub const fn codec(&self) -> PostgresTypeCodec {
+    fn type_name(&self) -> &'static str {
         match self {
+            Self::Several(_) => "several",
+            value => value
+                .codec()
+                .map_or("none", PostgresTypeCodec::catalog_name),
+        }
+    }
+
+    const fn codec(&self) -> Option<PostgresTypeCodec> {
+        Some(match self {
             Self::Bool(_) => PostgresTypeCodec::Bool,
             Self::Int2(_) => PostgresTypeCodec::Int2,
             Self::Int4(_) => PostgresTypeCodec::Int4,
             Self::Int8(_) => PostgresTypeCodec::Int8,
             Self::Bytes(_) => PostgresTypeCodec::Bytea,
             Self::Uuid(_) => PostgresTypeCodec::Uuid,
-        }
+            Self::Text(_) => PostgresTypeCodec::Text,
+            Self::Several(_) => return None,
+        })
     }
 
     fn encoded_len(&self) -> usize {
@@ -137,13 +164,15 @@ impl PrincipalValue {
             Self::Int8(_) => 8,
             Self::Bytes(value) => value.len(),
             Self::Uuid(_) => 16,
+            Self::Text(value) => value.len(),
+            Self::Several(values) => values.iter().map(Self::encoded_len).sum(),
         }
     }
 }
 
 impl fmt::Debug for PrincipalValue {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "<redacted:{}>", self.codec().catalog_name())
+        write!(formatter, "<redacted:{}>", self.type_name())
     }
 }
 
@@ -346,7 +375,7 @@ impl AuthorizationPolicy {
     }
 
     /// The scope one verified principal receives. Under a partitioned policy
-    /// it is the partition the principal's attribute names; a principal
+    /// it is the partitions the principal's attribute names; a principal
     /// without the attribute, or with one of another type, has none.
     pub fn scope_for(&self, principal: &Principal) -> Result<AuthorizedScope, ScopeError> {
         let Some(partition) = &self.partition else {
@@ -355,14 +384,17 @@ impl AuthorizationPolicy {
         let attribute = principal
             .attribute(&partition.attribute)
             .ok_or(ScopeError::MissingPartitionAttribute)?;
-        let value = PartitionValue::from_principal(attribute, partition.codec)
+        let partitions = Partitions::from_principal(attribute, partition.codec)
             .ok_or(ScopeError::PartitionAttributeType)?;
-        self.partition_scope(value)
+        self.partition_scope(partitions)
     }
 
-    /// The scope of one partition, for the server's own work on it: its
-    /// build, and the application's requests to warm it.
-    pub fn partition_scope(&self, value: PartitionValue) -> Result<AuthorizedScope, ScopeError> {
+    /// The scope of `partitions`, for the server's own work on it: its build,
+    /// and the application's requests to warm it.
+    pub fn partition_scope(
+        &self,
+        partitions: impl Into<Partitions>,
+    ) -> Result<AuthorizedScope, ScopeError> {
         if self.partition.is_none() {
             return Err(ScopeError::NotPartitioned);
         }
@@ -371,21 +403,21 @@ impl AuthorizationPolicy {
             .iter()
             .map(|permit| (permit.table_id.clone(), permit.clone()))
             .collect::<BTreeMap<_, _>>();
-        Ok(self.scope_of(permits, Some(value)))
+        Ok(self.scope_of(permits, Some(partitions.into())))
     }
 
     fn scope_of(
         &self,
         permits: BTreeMap<TableId, TablePermit>,
-        partition: Option<PartitionValue>,
+        partitions: Option<Partitions>,
     ) -> AuthorizedScope {
-        let scope_hash = hash_scope(&self.hash, permits.values(), partition.as_ref());
+        let scope_hash = hash_scope(&self.hash, permits.values(), partitions.as_ref());
         AuthorizedScope {
             generation: self.generation,
             policy_hash: self.hash,
             scope_hash,
             permits: Arc::new(permits),
-            partition,
+            partitions,
             registry_binding: self.registry_binding.clone(),
         }
     }
@@ -473,7 +505,7 @@ pub enum PolicyError {
     PartitionedTableNotPermitted,
     #[error("a partition column must lead its table's key")]
     PartitionColumnNotLeadingKey,
-    #[error("a partition column must be int2, int4, int8 or uuid")]
+    #[error("a partition column must be int2, int4, int8, uuid, text or varchar")]
     UnsupportedPartitionType,
     #[error("every partition column must be of one type")]
     PartitionTypesDiffer,
@@ -558,9 +590,9 @@ pub struct AuthorizedScope {
     scope_hash: AuthorizationScopeHash,
     // Shared because every change build clones its plan's scope.
     permits: Arc<BTreeMap<TableId, TablePermit>>,
-    /// The partition value of a partitioned scope. Its partitioned tables
-    /// are the permits that name a partition column.
-    partition: Option<PartitionValue>,
+    /// The partitions of a partitioned scope. Its partitioned tables are the
+    /// permits that name a partition column.
+    partitions: Option<Partitions>,
     registry_binding: Option<SchemaRegistryBinding>,
 }
 
@@ -609,22 +641,22 @@ impl AuthorizedScope {
         self.permits.get(table_id)
     }
 
-    /// The partition value this scope is bound to, when it is partitioned.
-    pub fn partition_value(&self) -> Option<&PartitionValue> {
-        self.partition.as_ref()
+    /// The partitions this scope is bound to, when it is partitioned.
+    pub fn partitions(&self) -> Option<&Partitions> {
+        self.partitions.as_ref()
     }
 
-    /// The column and value a snapshot of `table_id` is filtered by: present
+    /// The column and values a snapshot of `table_id` is filtered by: present
     /// for a partitioned table of a partitioned scope, absent for a shared
     /// one.
-    pub fn partition_filter(&self, table_id: &TableId) -> Option<(ColumnId, &PartitionValue)> {
+    pub fn partition_filter(&self, table_id: &TableId) -> Option<(ColumnId, &Partitions)> {
         let column = self.permits.get(table_id)?.partition_column?;
-        Some((column, self.partition.as_ref()?))
+        Some((column, self.partitions.as_ref()?))
     }
 
     /// Whether a row of `table_id` with this canonical key may be written
     /// under this scope: the table is permitted, and a partitioned table's
-    /// key leads with this scope's partition value.
+    /// key leads with one of this scope's partitions.
     pub fn admits_row_key(
         &self,
         table_id: &TableId,
@@ -633,9 +665,11 @@ impl AuthorizedScope {
         let Some(permit) = self.permits.get(table_id) else {
             return Ok(false);
         };
-        match (permit.partition_column, &self.partition) {
+        match (permit.partition_column, &self.partitions) {
             (None, _) => Ok(true),
-            (Some(column), Some(value)) => partition::key_in_partition(primary_key, column, value),
+            (Some(column), Some(partitions)) => {
+                partition::key_in_partition(primary_key, column, partitions)
+            }
             (Some(_), None) => Ok(false),
         }
     }
@@ -691,7 +725,7 @@ impl AuthorizedScope {
     /// Projects one operation onto this scope, or returns `None` when its table
     /// is outside the scope, its row belongs to another partition, or an
     /// update changes only withheld columns. A row moving into or out of this
-    /// scope's partition is [`CanonicalAuthorizationError::PartitionMoved`].
+    /// scope's partitions is [`CanonicalAuthorizationError::PartitionMoved`].
     /// Snapshot roll-forward and change delivery share this implementation.
     pub fn route_operation(
         &self,
@@ -712,11 +746,11 @@ impl AuthorizedScope {
             return Ok(None);
         };
         if let Some(column) = permit.partition_column {
-            let value = self
-                .partition
+            let partitions = self
+                .partitions
                 .as_ref()
                 .ok_or(CanonicalAuthorizationError::InvalidPartitionKey)?;
-            if !partition::routes_to(&operation, column, value)? {
+            if !partition::routes_to(&operation, column, partitions)? {
                 return Ok(None);
             }
         }
@@ -732,7 +766,7 @@ impl fmt::Debug for AuthorizedScope {
             .field("policy_hash", &self.policy_hash)
             .field("scope_hash", &self.scope_hash)
             .field("permitted_tables", &self.permits.keys())
-            .field("partition", &self.partition)
+            .field("partitions", &self.partitions)
             .finish()
     }
 }
@@ -977,19 +1011,19 @@ fn hash_policy(
 }
 
 /// The policy hash and, per table, its id and a frame: empty for a table
-/// delivered whole, the partition value for a partitioned table.
+/// delivered whole, the partitions for a partitioned table.
 fn hash_scope<'a>(
     policy_hash: &PolicyHash,
     tables: impl Iterator<Item = &'a TablePermit>,
-    partition: Option<&PartitionValue>,
+    partitions: Option<&Partitions>,
 ) -> AuthorizationScopeHash {
     let mut hasher = Sha256::new();
     hasher.update(SCOPE_HASH_DOMAIN);
     hasher.update(policy_hash.0);
     for table in tables {
         update_bytes(&mut hasher, table.table_id.as_str().as_bytes());
-        match (table.partition_column, partition) {
-            (Some(_), Some(value)) => update_bytes(&mut hasher, &value.hash_frame()),
+        match (table.partition_column, partitions) {
+            (Some(_), Some(partitions)) => update_bytes(&mut hasher, &partitions.hash_frame()),
             _ => hasher.update(EMPTY_FRAME),
         }
     }

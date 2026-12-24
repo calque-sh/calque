@@ -6,11 +6,13 @@
 //! lets canonical CDC acknowledge an optimistic mutation.
 
 mod backend_commands;
+mod catch_up;
 
 pub use backend_commands::{
     install_backend_commands, MAX_BACKEND_COMMAND_REQUEST_BYTES, MUTATION_MISMATCH_SQLSTATE,
     SECOND_MUTATION_SQLSTATE, SOURCE_MOVED_SQLSTATE,
 };
+pub use catch_up::{CatchUp, CATCH_UP_COMMAND};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -71,6 +73,8 @@ pub enum CommandOperation {
     Insert,
     Update,
     Delete,
+    /// Writes no row. No grant names it.
+    CatchUp,
 }
 
 impl CommandOperation {
@@ -79,6 +83,7 @@ impl CommandOperation {
             Self::Insert => "insert",
             Self::Update => "update",
             Self::Delete => "delete",
+            Self::CatchUp => "catch-up",
         }
     }
 }

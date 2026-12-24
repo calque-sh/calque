@@ -82,7 +82,7 @@ impl CanonicalLogPlanRetention for PlannerLog {
 /// artifacts were built for, or its tenant's.
 pub(super) fn plan_scope(
     serving: &ServingAuthorization,
-    tenant: Option<PartitionValue>,
+    tenant: Option<Partitions>,
 ) -> Option<AuthorizedScope> {
     match tenant {
         None => Some(serving.built_scope.clone()),
@@ -495,9 +495,7 @@ impl LocalBackend {
             &self.inner.complete_tables,
         )?;
         if let Some(tenants) = &self.inner.tenants {
-            let tenant = scope
-                .partition_value()
-                .ok_or(BootstrapHttpError::Forbidden)?;
+            let tenant = scope.partitions().ok_or(BootstrapHttpError::Forbidden)?;
             // A page that holds every table it asks for renews its plan,
             // which installs no artifact and so waits on no build.
             if !request.resident_tables.is_empty()
@@ -546,7 +544,7 @@ impl LocalBackend {
         let memory = self.inner.memory.request_budget(&request)?;
         let unchanged = self.inner.tenants.as_ref().and_then(|tenants| {
             scope
-                .partition_value()
+                .partitions()
                 .and_then(|tenant| tenants.unchanged(tenant))
         });
         let mut request = BootstrapRequest {
@@ -670,7 +668,7 @@ impl LocalBackend {
                 )
                 .map_err(|_| BootstrapHttpError::Unavailable)?;
         }
-        self.note_planned_tables(&plan, scope.partition_value());
+        self.note_planned_tables(&plan, scope.partitions());
         Ok(plan)
     }
 }

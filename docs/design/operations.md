@@ -322,6 +322,12 @@ consults the body only after admission, so an unadmitted caller gets the same
 answer whatever it sent and whatever its size. A read-only deployment does not
 have to do anything to stay read-only.
 
+`/v1/catch-up` is a second route, open to every grant that reads, where a page
+learns that it holds everything already committed (`client.catchUp()`). It runs
+one command, which writes no row of a served table, and refuses every other.
+Each use leaves one row in `calque_internal.mutation_receipts`, as a write
+does.
+
 What a grant reaches is the **intersection** of what it signed and what this
 deployment's manifest advertises. A manifest that advertises `["update"]` for a
 collection mounts a ceiling no grant can raise to a delete, and a collection the
@@ -334,7 +340,7 @@ mutation_commands=projects:update,tasks:insert+update+delete
 ```
 
 A manifest with no `crud` command prints `mutations=none`: `serve` mounts no
-mutation route and opens no connection to write through.
+mutation route.
 
 A manifest with backend commands needs `--command-role`, the PostgreSQL role the
 application's backend connects as, and refuses to start without it

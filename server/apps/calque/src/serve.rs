@@ -23,9 +23,9 @@ use calque_engine::{
     LocalArtifactResolver, LocalBackend, LocalBackendConfig, LocalCredentialPolicy,
     LocalMemoryPolicy, LocalMutationBackend, LocalMutationError, LocalMutationSupport, LocalNames,
     LocalRevocationConfig, LocalSecrets, LocalSnapshotOutcome, LocalSourceRuntimeConfig,
-    LocalState, MountedCommands, MovingBackend, MutationCommandPolicy, OperationsMetrics,
-    PreparedLocalSource, RecompileAuthorization, RecutConfig, RecutPolicy, ReencodeConfig,
-    SelectedColumns, StateStore, TenantSettings, Tenants, TenantsConfig,
+    LocalState, MountedCommands, MountedWrites, MovingBackend, MutationCommandPolicy,
+    OperationsMetrics, PreparedLocalSource, RecompileAuthorization, RecutConfig, RecutPolicy,
+    ReencodeConfig, SelectedColumns, StateStore, TenantSettings, Tenants, TenantsConfig,
     LOCAL_ACTIVE_ARTIFACT_CAPACITY_BYTES, MAX_LOCAL_ARTIFACT_BYTES,
 };
 use dataset_grant::{GrantVerificationKey, GrantVerifier};
@@ -751,12 +751,9 @@ impl GenerationSource for ServeSource {
         // A fence order publishes its generation's artifact in the background,
         // through the same snapshot path startup just ran.
         let publisher = Arc::new(GenerationArtifactPublisher::new(builder));
-        // The command registry registers only the advertised operations, and a
-        // manifest with no command needs no writer connection. A backend
-        // command needs one to read its receipts.
-        let mutation_support = if commands.is_empty() && self.command_role.is_none() {
-            None
-        } else {
+        // The command registry registers only the advertised operations, and
+        // the catch-up command, which every deployment answers.
+        let mutation_support = {
             let mutation_database_url = self.database_url.clone();
             let mutation_prepared = prepared.clone();
             let mutation_source = self.state.names.source_id.clone();
@@ -775,7 +772,7 @@ impl GenerationSource for ServeSource {
             })
             .await
             {
-                Ok(support) => Some(support),
+                Ok(support) => support,
                 Err(error) => return Err(shutdown_after(runtime, error).await),
             }
         };
@@ -844,16 +841,18 @@ impl GenerationSource for ServeSource {
         // read authorization never implies write authority. A grant with no
         // write capability gets a 404 before its body is read, so it cannot
         // tell that a write surface exists.
-        let mutations = match mutation_support
-            .map(|support| LocalMutationBackend::new(backend.clone(), support))
-            .transpose()
-        {
+        let mutations = match LocalMutationBackend::new(backend.clone(), mutation_support) {
             Ok(mutations) => mutations,
             Err(error) => return Err(shutdown_after(runtime, error.into()).await),
         };
         let routes = generation_routes(
             backend.clone(),
-            mutations.filter(|_| !commands.is_empty()),
+            &mutations,
+            if commands.is_empty() {
+                MountedWrites::None
+            } else {
+                MountedWrites::Commands
+            },
             backend.artifact_service(),
             runtime.health(),
             metrics,
@@ -1472,9 +1471,9 @@ fn validate_partitions(
                     .find(|configured| &configured.name == column)
                     .map(|configured| configured.postgres_type.as_str())
                     .unwrap_or_default();
-                if !matches!(postgres_type, "int2" | "int4" | "int8" | "uuid") {
+                if !matches!(postgres_type, "int2" | "int4" | "int8" | "uuid" | "text" | "varchar") {
                     return Err(refuse(format!(
-                        "it is partitioned by {column}, of type {postgres_type}; a partition column is int2, int4, int8 or uuid"
+                        "it is partitioned by {column}, of type {postgres_type}; a partition column is int2, int4, int8, uuid, text or varchar"
                     )));
                 }
                 types.insert(postgres_type);
@@ -2869,7 +2868,11 @@ mod tests {
             slot: None,
             scope_id: "tenant".to_owned(),
             tenants: Some(crate::init::Tenants {
-                column: "tenant_id".to_owned(),
+                columns: crate::tenant_columns::TenantColumns::new(vec!["tenant_id"
+                    .parse()
+                    .unwrap()])
+                .unwrap()
+                .unwrap(),
                 attribute: "org".to_owned(),
             }),
         };
@@ -2895,10 +2898,10 @@ mod tests {
         );
         assert_eq!(
             tenant_refusal(|manifest| {
-                manifest["collections"][2]["columns"][0]["postgresType"] = "text".into();
+                manifest["collections"][2]["columns"][0]["postgresType"] = "bytea".into();
             }),
             format!(
-                "{}it is partitioned by tenant_id, of type text; a partition column is int2, int4, int8 or uuid",
+                "{}it is partitioned by tenant_id, of type bytea; a partition column is int2, int4, int8, uuid, text or varchar",
                 partitioned("tasks")
             )
         );

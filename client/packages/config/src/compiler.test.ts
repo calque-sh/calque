@@ -231,12 +231,12 @@ describe("compileConfig", () => {
     expect(
       await refusal(({ issues }) => {
         issues.columns = [
-          { name: "tenant_id", postgresType: "text", nullable: false },
+          { name: "tenant_id", postgresType: "bytea", nullable: false },
           ...(issues.columns as unknown[]).slice(1),
         ];
       }),
     ).toBe(
-      "$.collections: collection issues is partitioned by tenant_id, of type text; a partition column is int2, int4, int8 or uuid",
+      "$.collections: collection issues is partitioned by tenant_id, of type bytea; a partition column is int2, int4, int8, uuid, text or varchar",
     );
     expect(
       await refusal(({ plans }) => {

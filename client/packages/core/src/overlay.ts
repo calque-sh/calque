@@ -102,6 +102,8 @@ export interface CanonicalInsert extends CanonicalKeyedOperation {
 export interface CanonicalUpdate extends CanonicalKeyedOperation {
   readonly kind: "update";
   readonly changed: readonly ColumnChange[];
+  /** The key the row has after the update, when `changed` names another. */
+  readonly moved?: Pick<CanonicalKeyedOperation, "primaryKey" | "key">;
 }
 
 export interface CanonicalDelete extends CanonicalKeyedOperation {
@@ -1413,6 +1415,14 @@ export class OverlayEngine {
       const value = target.pending.store.cellAt(pending, column);
       if (value !== UNSET) return value;
     }
+    return this.#readCanonical(target, address, column);
+  }
+
+  #readCanonical(
+    target: Collection,
+    address: number,
+    column: number,
+  ): SqlValue {
     const canonical = this.#canonicalSlot(target, address);
     if (canonical >= 0) {
       const value = target.canonical.store.cellAt(canonical, column);
@@ -1483,45 +1493,16 @@ export class OverlayEngine {
     }
     const width = target.schema.columns.length;
     const store = target.canonical.store;
-    const address = this.#resolveCanonical(target, operation);
-
     if (operation.kind === "insert") {
-      if (address >= 0 && this.#liveCanonical(target, address))
-        throw new OverlayError(
-          "RESNAPSHOT_REQUIRED",
-          `canonical insert for ${operation.collection} matched a live row`,
-        );
       if (operation.values.length !== width)
         throw new OverlayError(
           "CHANGE_STREAM_INVALID",
           "insert must carry a complete row image",
         );
-      this.#wrote = true;
-      if (address >= 0) {
-        const existing = this.#canonicalSlot(target, address);
-        if (existing >= 0) {
-          store.setTombstone(existing, false);
-          store.setRowImage(existing, operation.values);
-        } else {
-          // A base address whose base row is suppressed by a truncate.
-          const slot = store.allocateSlot();
-          store.setRowImage(slot, operation.values);
-          target.canonical.patched.set(address, slot);
-        }
-      } else {
-        const slot = store.allocateSlot();
-        store.setRowImage(slot, operation.values);
-        target.canonical.insertedByKey.set(
-          keyHex(operation.primaryKey),
-          target.canonical.inserted.length,
-        );
-        target.canonical.inserted.push(slot);
-      }
-      target.orderDirty = true;
-      target.rowsTouched = true;
-      target.dirty = true;
+      this.#insertCanonical(target, operation, operation.values);
       return;
     }
+    const address = this.#resolveCanonical(target, operation);
 
     // Anything but one live address means the base and the server disagree
     // about which rows exist.
@@ -1537,18 +1518,37 @@ export class OverlayEngine {
         if (change.column < 0 || change.column >= width)
           throw new OverlayError("CHANGE_STREAM_INVALID", "unknown column");
 
+    if (operation.kind === "delete") {
+      this.#deleteCanonical(target, address);
+      return;
+    }
+    if (operation.moved) {
+      // Rows are found by key, so one that takes another key is a row there
+      // and no row where it stood. The insert goes first: it refuses a key a
+      // live row holds before anything is written.
+      const values = target.schema.columns.map((_, column) =>
+        this.#readCanonical(target, address, column),
+      );
+      for (const change of operation.changed)
+        values[change.column] = change.value;
+      this.#insertCanonical(
+        target,
+        { collection: operation.collection, ...operation.moved },
+        values,
+      );
+      this.#deleteCanonical(target, address);
+      return;
+    }
+
     let slot = this.#canonicalSlot(target, address);
     // pgoutput sends an update's whole new tuple, so most cells it names hold
     // the value already beneath them. Writing one would mark the cell dirty
     // and move every query over its column from the encoded base to per-row
     // reads for as long as the overlay lives.
-    const changes =
-      operation.kind === "update"
-        ? operation.changed.filter(
-            (change) => !this.#holds(target, address, slot, change),
-          )
-        : [];
-    if (operation.kind === "update" && changes.length === 0) return;
+    const changes = operation.changed.filter(
+      (change) => !this.#holds(target, address, slot, change),
+    );
+    if (changes.length === 0) return;
 
     this.#wrote = true;
     if (slot < 0) {
@@ -1556,18 +1556,65 @@ export class OverlayEngine {
       target.canonical.patched.set(address, slot);
     }
 
-    if (operation.kind === "delete") {
-      store.setTombstone(slot, true);
-      store.clearCells(slot);
-      target.orderDirty = true;
-      target.rowsTouched = true;
-      target.dirty = true;
-      return;
-    }
     for (const change of changes) {
       store.setCell(slot, change.column, change.value);
       target.touched[change.column] = 1;
     }
+    target.dirty = true;
+  }
+
+  /** Writes a complete row at a key no live row holds. */
+  #insertCanonical(
+    target: Collection,
+    operation: CanonicalKeyedOperation,
+    values: readonly SqlValue[],
+  ): void {
+    const store = target.canonical.store;
+    const address = this.#resolveCanonical(target, operation);
+    if (address >= 0 && this.#liveCanonical(target, address))
+      throw new OverlayError(
+        "RESNAPSHOT_REQUIRED",
+        `canonical insert for ${operation.collection} matched a live row`,
+      );
+    this.#wrote = true;
+    if (address >= 0) {
+      const existing = this.#canonicalSlot(target, address);
+      if (existing >= 0) {
+        store.setTombstone(existing, false);
+        store.setRowImage(existing, values);
+      } else {
+        // A base address whose base row is suppressed by a truncate.
+        const slot = store.allocateSlot();
+        store.setRowImage(slot, values);
+        target.canonical.patched.set(address, slot);
+      }
+    } else {
+      const slot = store.allocateSlot();
+      store.setRowImage(slot, values);
+      target.canonical.insertedByKey.set(
+        keyHex(operation.primaryKey),
+        target.canonical.inserted.length,
+      );
+      target.canonical.inserted.push(slot);
+    }
+    target.orderDirty = true;
+    target.rowsTouched = true;
+    target.dirty = true;
+  }
+
+  /** Buries the live row at `address`. */
+  #deleteCanonical(target: Collection, address: number): void {
+    const store = target.canonical.store;
+    this.#wrote = true;
+    let slot = this.#canonicalSlot(target, address);
+    if (slot < 0) {
+      slot = store.allocateSlot();
+      target.canonical.patched.set(address, slot);
+    }
+    store.setTombstone(slot, true);
+    store.clearCells(slot);
+    target.orderDirty = true;
+    target.rowsTouched = true;
     target.dirty = true;
   }
 

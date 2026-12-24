@@ -145,11 +145,7 @@ impl LocalBackend {
     /// derived in the background for the next page: at the newest cut of a
     /// source-wide scope, or at the cut of `tenant`, whose plan it was, under
     /// a partitioned one.
-    pub(super) fn note_planned_tables(
-        &self,
-        plan: &BootstrapPlan,
-        tenant: Option<&PartitionValue>,
-    ) {
+    pub(super) fn note_planned_tables(&self, plan: &BootstrapPlan, tenant: Option<&Partitions>) {
         let [artifact] = plan.artifacts.as_slice() else {
             return;
         };

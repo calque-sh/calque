@@ -21,6 +21,7 @@ use sync_protocol::mutation::{MutationBatchRequest, MutationBatchResponse};
 use tracing::{info_span, Instrument};
 
 const MUTATION_PATH: &str = "/v1/mutations";
+const CATCH_UP_PATH: &str = "/v1/catch-up";
 const MUTATION_CONTENT_TYPE: &str = "application/vnd.calque.mutation.v1+protobuf";
 pub const MAX_REQUEST_BYTES: usize = 5 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -64,9 +65,25 @@ pub fn router<B>(backend: B) -> Router
 where
     B: MutationHttpBackend,
 {
+    routed_at(MUTATION_PATH, backend)
+}
+
+/// The route a page sends its catch-up command to. It is not
+/// [`MUTATION_PATH`], which answers 404 to a grant that may write nothing.
+pub fn catch_up_router<B>(backend: B) -> Router
+where
+    B: MutationHttpBackend,
+{
+    routed_at(CATCH_UP_PATH, backend)
+}
+
+fn routed_at<B>(path: &str, backend: B) -> Router
+where
+    B: MutationHttpBackend,
+{
     Router::new()
         .route(
-            MUTATION_PATH,
+            path,
             // Any other method answers 404 rather than axum's 405, which would
             // tell an anonymous caller that the path exists.
             post(post_mutations::<B>)

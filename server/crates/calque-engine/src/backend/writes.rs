@@ -2,7 +2,7 @@
 
 use super::registry::{RegistryFull, Writer};
 use super::*;
-use mutation_api::MutationBatchError;
+use mutation_api::{CatchUp, MutationBatchError};
 use sync_protocol::mutation::{MutationBatchResponse, MutationOutcomeCode};
 use sync_protocol::MAX_MUTATION_BATCH_SIZE;
 use sync_types::MutationId;
@@ -62,7 +62,10 @@ impl MountedCommands {
                 let operations = mounted
                     .iter()
                     .copied()
-                    .filter(|operation| granted.permits(collection, grant_operation(*operation)))
+                    .filter(|operation| {
+                        grant_operation(*operation)
+                            .is_some_and(|operation| granted.permits(collection, operation))
+                    })
                     .collect::<BTreeSet<_>>();
                 (command_name.clone(), operations)
             },
@@ -72,12 +75,23 @@ impl MountedCommands {
 
 /// The grant vocabulary's spelling of one execution operation. The enums stay
 /// separate so a signed wire claim cannot be used as an execution verdict.
-pub(super) const fn grant_operation(operation: CommandOperation) -> GrantCommandOperation {
+pub(super) const fn grant_operation(operation: CommandOperation) -> Option<GrantCommandOperation> {
     match operation {
-        CommandOperation::Insert => GrantCommandOperation::Insert,
-        CommandOperation::Update => GrantCommandOperation::Update,
-        CommandOperation::Delete => GrantCommandOperation::Delete,
+        CommandOperation::Insert => Some(GrantCommandOperation::Insert),
+        CommandOperation::Update => Some(GrantCommandOperation::Update),
+        CommandOperation::Delete => Some(GrantCommandOperation::Delete),
+        CommandOperation::CatchUp => None,
     }
+}
+
+/// Which of the two routes a request came in on, and so what it may run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MutationSurface {
+    /// The commands the credential may execute here.
+    Writes,
+    /// The catch-up command alone, which writes no row, for any credential
+    /// that reads.
+    CatchUp,
 }
 
 /// How this process turns a presented credential into command capability.
@@ -149,8 +163,12 @@ impl LocalBackend {
     /// It resolves the credential and the capability and discards both: the
     /// answer is whether the route exists for this caller, and nothing about
     /// the request it was going to make has been read yet.
-    pub(crate) fn admits_mutations(&self, bearer: &str) -> Result<(), MutationHttpError> {
-        self.resolve_command_capability(bearer).map(|_| ())
+    pub(crate) fn admits_mutations(
+        &self,
+        surface: MutationSurface,
+        bearer: &str,
+    ) -> Result<(), MutationHttpError> {
+        self.resolve_command_capability(surface, bearer).map(|_| ())
     }
 
     /// The credential's capability here, or the refusal, without touching a
@@ -158,6 +176,7 @@ impl LocalBackend {
     /// the execution gate cannot disagree about who holds what.
     pub(super) fn resolve_command_capability(
         &self,
+        surface: MutationSurface,
         bearer: &str,
     ) -> Result<(ResolvedCredential, CommandCapability), MutationHttpError> {
         let credential = self
@@ -168,7 +187,10 @@ impl LocalBackend {
                 BootstrapHttpError::Unavailable => MutationHttpError::Unavailable,
                 _ => MutationHttpError::Unauthorized,
             })?;
-        let capability = self.inner.command_policy.capability_for(&credential)?;
+        let capability = match surface {
+            MutationSurface::Writes => self.inner.command_policy.capability_for(&credential)?,
+            MutationSurface::CatchUp => CatchUp::capability(),
+        };
         Ok((credential, capability))
     }
 
@@ -182,6 +204,7 @@ impl LocalBackend {
     /// any fence of that generation reads its head.
     pub(crate) fn authorize_mutation(
         &self,
+        surface: MutationSurface,
         bearer: &str,
         request: &MutationBatchRequest,
     ) -> Result<(MutationAuthorization, RegisteringWriter), MutationHttpError> {
@@ -189,7 +212,7 @@ impl LocalBackend {
         if serving.artifact() == ARTIFACT_RETIRED {
             return Err(MutationHttpError::Unavailable);
         }
-        let (credential, capability) = self.resolve_command_capability(bearer)?;
+        let (credential, capability) = self.resolve_command_capability(surface, bearer)?;
         let scope = match &self.inner.tenants {
             Some(_) => serving
                 .policy

@@ -22,7 +22,7 @@ use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use authz::{Principal, PrincipalResolver, PrincipalValue};
+use authz::{is_text_attribute, Principal, PrincipalResolver, PrincipalValue, MAX_PARTITIONS};
 
 mod fence;
 mod tenant_order;
@@ -524,7 +524,8 @@ impl GrantCommandCapabilities {
 /// `int8`, `bytes` and `uuid` travel as strings because a 64-bit integer does
 /// not survive a JSON number in a JavaScript issuer. Attributes are verified
 /// and carried on the [`Principal`]; under a partitioned scope the one its
-/// policy names selects the tenant whose rows the grant reads.
+/// policy names selects the tenants whose rows the grant reads: one value, or
+/// a list of them under the same type, as `{"int8": ["1", "2"]}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub enum GrantAttributeValue {
@@ -534,6 +535,45 @@ pub enum GrantAttributeValue {
     Int8(String),
     Bytes(String),
     Uuid(String),
+    Text(String),
+    #[serde(untagged)]
+    Several(GrantAttributeValues),
+}
+
+/// 1 to [`MAX_PARTITIONS`] values of one type a tenant column may have.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub enum GrantAttributeValues {
+    Int2(Vec<i16>),
+    Int4(Vec<i32>),
+    Int8(Vec<String>),
+    Uuid(Vec<String>),
+    Text(Vec<String>),
+}
+
+impl GrantAttributeValues {
+    fn into_principal_value(self) -> Result<PrincipalValue, GrantError> {
+        fn all<T>(
+            values: Vec<T>,
+            one: fn(T) -> GrantAttributeValue,
+        ) -> Result<PrincipalValue, GrantError> {
+            if values.is_empty() || values.len() > MAX_PARTITIONS {
+                return Err(GrantError::MalformedAttribute);
+            }
+            values
+                .into_iter()
+                .map(|value| one(value).into_principal_value())
+                .collect::<Result<_, _>>()
+                .map(PrincipalValue::Several)
+        }
+        match self {
+            Self::Int2(values) => all(values, GrantAttributeValue::Int2),
+            Self::Int4(values) => all(values, GrantAttributeValue::Int4),
+            Self::Int8(values) => all(values, GrantAttributeValue::Int8),
+            Self::Uuid(values) => all(values, GrantAttributeValue::Uuid),
+            Self::Text(values) => all(values, GrantAttributeValue::Text),
+        }
+    }
 }
 
 impl GrantAttributeValue {
@@ -550,6 +590,13 @@ impl GrantAttributeValue {
             Self::Bytes(value) => PrincipalValue::Bytes(
                 hex::decode(&value).map_err(|_| GrantError::MalformedAttribute)?,
             ),
+            Self::Text(value) => {
+                if !is_text_attribute(&value) {
+                    return Err(GrantError::MalformedAttribute);
+                }
+                PrincipalValue::Text(value)
+            }
+            Self::Several(values) => values.into_principal_value()?,
             Self::Uuid(value) => {
                 let bytes = hex::decode(&value).map_err(|_| GrantError::MalformedAttribute)?;
                 PrincipalValue::Uuid(

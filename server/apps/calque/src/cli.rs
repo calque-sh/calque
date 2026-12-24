@@ -13,7 +13,10 @@ use calque_engine::AllowedOrigin;
 use clap::{Args, Parser, Subcommand};
 use source_control::QualifiedTable;
 
-use crate::{dev, init, inspect, recovery, serve};
+use crate::{
+    dev, init, inspect, recovery, serve,
+    tenant_columns::{TenantColumn, TenantColumns},
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -335,14 +338,16 @@ pub struct DevCommand {
     pub recut: RecutOptions,
     /// Partitions the scope by this column, as `calque init --tenant-column`
     /// does: each table whose key leads with it holds tenants' rows, and
-    /// every other table is shared. The shared bearer reads the tenant
-    /// `--tenant` names.
-    #[arg(long, value_name = "COLUMN", requires = "tenant")]
-    pub tenant_column: Option<String>,
-    /// The tenant the shared bearer reads under `--tenant-column`: an
-    /// integer, or a UUID when the column is a uuid.
+    /// every other table is shared. Repeat it with `SCHEMA.TABLE=COLUMN` for
+    /// a table whose tenant column has another name. The shared bearer reads
+    /// the tenant `--tenant` names.
+    #[arg(long, value_name = "[SCHEMA.TABLE=]COLUMN", requires = "tenant")]
+    pub tenant_column: Vec<TenantColumn>,
+    /// The tenant the shared bearer reads under `--tenant-column`: an integer,
+    /// a UUID or a text, as the column is. Repeat it for a bearer that reads
+    /// several.
     #[arg(long, value_name = "VALUE", requires = "tenant_column")]
-    pub tenant: Option<String>,
+    pub tenant: Vec<String>,
     /// Required acknowledgement that the PostgreSQL source is disposable.
     #[arg(long)]
     pub acknowledge_disposable_source: bool,
@@ -506,11 +511,12 @@ pub struct InitCommand {
     pub scope_id: String,
     /// Give each grant one tenant's rows: a table whose key leads with this
     /// column holds tenants' rows, and a table without it is shared by every
-    /// tenant.
-    #[arg(long, value_name = "COLUMN")]
-    pub tenant_column: Option<String>,
+    /// tenant. Repeat it with `SCHEMA.TABLE=COLUMN` for a table whose tenant
+    /// column has another name.
+    #[arg(long, value_name = "[SCHEMA.TABLE=]COLUMN")]
+    pub tenant_column: Vec<TenantColumn>,
     /// The grant attribute that holds a grant's tenant. Defaults to the
-    /// tenant column's name.
+    /// tenant columns' name, and is required when they have several.
     #[arg(long, value_name = "NAME", requires = "tenant_column")]
     pub tenant_attribute: Option<String>,
     /// Where to write the manifest.
@@ -555,16 +561,28 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     };
                     format!("{input} is not a calque inspect document: {error}")
                 })?;
+            let tenants = match TenantColumns::new(command.tenant_column)? {
+                Some(columns) => Some(init::Tenants {
+                    attribute: match (command.tenant_attribute, columns.common_name()) {
+                        (Some(attribute), _) => attribute,
+                        (None, Some(name)) => name.to_owned(),
+                        (None, None) => return Err(format!(
+                            "the tenant columns have several names ({}); pass --tenant-attribute with the grant attribute that holds a grant's tenant",
+                            columns.describe()
+                        )
+                        .into()),
+                    },
+                    columns,
+                }),
+                None => None,
+            };
             let options = init::InitOptions {
                 application_id: command.application_id,
                 application_version: command.application_version,
                 database_url_env: command.database_url_env,
                 slot: command.slot,
                 scope_id: command.scope_id,
-                tenants: command.tenant_column.map(|column| init::Tenants {
-                    attribute: command.tenant_attribute.unwrap_or_else(|| column.clone()),
-                    column,
-                }),
+                tenants,
             };
             let rendered = init::build(&inspection, &options)?;
             init::write(&command.output, &rendered, command.force)?;
@@ -580,6 +598,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     "collections"
                 }
             );
+            if let Some(tenants) = &options.tenants {
+                let shared = init::shared_tables(&inspection, tenants)?;
+                if !shared.is_empty() {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "calque: every tenant reads these tables whole: {}. If one holds tenants' rows, name its tenant column with --tenant-column SCHEMA.TABLE=COLUMN",
+                        shared.join(", ")
+                    );
+                }
+            }
             Ok(())
         }
         Command::Serve(command) => {

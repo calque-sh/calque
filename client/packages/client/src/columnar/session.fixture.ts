@@ -1014,7 +1014,7 @@ export function validatedFetch(inner: typeof fetch): typeof fetch {
     try {
       if (url.endsWith("/change"))
         validateChangeRequest(fromBinary(change.ChangeRequestSchema, body()));
-      else if (url.endsWith("/v1/mutations"))
+      else if (/\/v1\/(?:mutations|catch-up)$/u.test(url))
         validateMutationBatchRequest(
           fromBinary(mutation.MutationBatchRequestSchema, body()),
         );
@@ -1034,7 +1034,8 @@ export function fakeFetch(
   return vi.fn<typeof fetch>(async (input, init) => {
     const url = String(input instanceof Request ? input.url : input);
     if (url.endsWith("/change")) return changeFetch(input, init);
-    if (url.endsWith("/v1/mutations")) return mutationFetch(input, init);
+    if (/\/v1\/(?:mutations|catch-up)$/u.test(url))
+      return mutationFetch(input, init);
     if (url.endsWith("/v1/bootstrap"))
       return new Response(JSON.stringify(planValue), {
         status: 200,

@@ -3,6 +3,9 @@ import type { MutationRow, MutationStatus } from "../mutation.js";
 
 export const CRUD_COMMAND_VERSION = 1;
 export const CRUD_COMMAND_PREFIX = "crud:";
+/** Writes no row: its echo says the page holds all that committed before it. */
+export const CATCH_UP_COMMAND = "calque:catch-up";
+export const CATCH_UP_COMMAND_VERSION = 1;
 /** Terminal statuses beyond this many are forgotten oldest first. */
 export const MAX_RETAINED_MUTATION_STATUSES = 512;
 /** How many lost-response envelopes one session keeps for `retryMutation`. */

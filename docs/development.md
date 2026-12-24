@@ -87,7 +87,7 @@ loopback. It runs the same engine as `calque serve` — snapshot,
 direct-columnar artifacts, the streamed change route and the CRUD mutation
 route — behind one shared development bearer instead of signed grants. With
 `--tenant-column` and `--tenant` it serves a partitioned scope, and the bearer
-reads that one tenant. It provides no authorization between tenants and no
+reads the tenants `--tenant` names. It provides no authorization between tenants and no
 production operations.
 
 `pnpm demo` starts that database from `docker-compose.yml`, which carries a

@@ -28,7 +28,10 @@ import {
   type ColumnarLiveRequestOptions,
 } from "@calque/worker/columnar-live";
 
-import { isAbortSignalAborted } from "../abort-signal.js";
+import {
+  isAbortSignalAborted,
+  sealOptionalAbortSignal,
+} from "../abort-signal.js";
 import type { SealedSyncClientOptions } from "../client-options.js";
 import type { SyncAuth, SyncPublication, SyncStatus } from "../client.js";
 import { SyncError } from "../error.js";
@@ -87,6 +90,7 @@ import {
   requestBootstrapPlan,
   requestGrant,
   submitMutationBatch,
+  type MutationPath,
 } from "../transport.js";
 import type { BootstrapPlan, PlanArtifact } from "../plan.js";
 import {
@@ -117,6 +121,8 @@ import {
   type ResubmittableMutation,
 } from "./mutation-tracker.js";
 import {
+  CATCH_UP_COMMAND,
+  CATCH_UP_COMMAND_VERSION,
   CRUD_COMMAND_PREFIX,
   CRUD_COMMAND_VERSION,
   rowKey,
@@ -230,6 +236,8 @@ export class ColumnarSession {
   #closed = false;
   /** Explicit snapshot rebuilds started inside the current window. */
   #rebuilds = 0;
+  #runningCatchUp: Promise<void> | undefined;
+  #nextCatchUp: Promise<void> | undefined;
   /** When the window those rebuilds are counted against closes. */
   #rebuildWindowEndsAt: number | undefined;
   /**
@@ -624,32 +632,6 @@ export class ColumnarSession {
         "the mount has no cursor to base a mutation on",
       );
     const mutationId = crypto.randomUUID();
-    const createdAtUnixMicros = BigInt(Date.now()) * 1_000n;
-    const request = create(mutation.MutationBatchRequestSchema, {
-      protocolVersion: 1,
-      clientInstanceId: this.#clientInstanceId,
-      deviceId: this.#deviceId,
-      mutations: [
-        create(mutation.MutationEnvelopeSchema, {
-          mutationId,
-          commandName,
-          commandVersion: CRUD_COMMAND_VERSION,
-          canonicalInput: encoded.bytes,
-          baseCursor: create(mutation.CursorSchema, { token: baseCursor }),
-          createdAtUnixMicros,
-          expectedVersions: [],
-          declaredFootprint: create(mutation.MutationFootprintSchema, {
-            rows: [
-              create(mutation.AffectedRowSchema, {
-                tableId: encoded.tableId,
-                primaryKey: encoded.primaryKey,
-              }),
-            ],
-            tableIds: [encoded.tableId],
-          }),
-        }),
-      ],
-    });
     return this.#mutate(
       {
         activation,
@@ -657,28 +639,147 @@ export class ColumnarSession {
           mutationId,
           rows: [{ collection, key: rowKey(table.descriptor, key) }],
         },
-        // Fresh credentials, and the scope token of the plan in force, which
-        // a renewal may have replaced since the attempt before.
-        prepare: async () => {
-          const { bearerToken } = await requestGrant(this.#options.auth);
-          return async () =>
-            mutationOutcomeResult(
-              await submitMutationBatch({
-                fetch: this.#options.fetch,
-                endpoint: this.#options.endpointUrl,
-                bearerToken,
-                request: {
-                  ...request,
-                  authorizationScopeToken: encoder.encode(
-                    activation.grant.scopeToken,
-                  ),
-                },
-              }),
-            );
-        },
+        prepare: this.#submission(activation, "v1/mutations", {
+          mutationId,
+          commandName,
+          commandVersion: CRUD_COMMAND_VERSION,
+          canonicalInput: encoded.bytes,
+          baseCursor,
+          tableId: encoded.tableId,
+          primaryKeys: [encoded.primaryKey],
+        }),
       },
       [encoded.optimisticBytes],
     );
+  }
+
+  /**
+   * One request for a command of Calque's own. Each attempt takes fresh
+   * credentials, and the scope token of the plan in force, which a renewal may
+   * have replaced since the attempt before.
+   */
+  #submission(
+    activation: Activation,
+    path: MutationPath,
+    command: {
+      readonly mutationId: string;
+      readonly commandName: string;
+      readonly commandVersion: number;
+      readonly canonicalInput: Uint8Array;
+      readonly baseCursor: Uint8Array;
+      readonly tableId: string;
+      readonly primaryKeys: readonly Uint8Array[];
+    },
+  ): ResubmittableMutation<Activation>["prepare"] {
+    const { baseCursor, tableId, primaryKeys, ...envelope } = command;
+    const request = create(mutation.MutationBatchRequestSchema, {
+      protocolVersion: 1,
+      clientInstanceId: this.#clientInstanceId,
+      deviceId: this.#deviceId,
+      mutations: [
+        create(mutation.MutationEnvelopeSchema, {
+          ...envelope,
+          baseCursor: create(mutation.CursorSchema, { token: baseCursor }),
+          createdAtUnixMicros: BigInt(Date.now()) * 1_000n,
+          expectedVersions: [],
+          declaredFootprint: create(mutation.MutationFootprintSchema, {
+            rows: primaryKeys.map((primaryKey) =>
+              create(mutation.AffectedRowSchema, { tableId, primaryKey }),
+            ),
+            tableIds: [tableId],
+          }),
+        }),
+      ],
+    });
+    return async () => {
+      const { bearerToken } = await requestGrant(this.#options.auth);
+      return async () =>
+        mutationOutcomeResult(
+          await submitMutationBatch({
+            fetch: this.#options.fetch,
+            endpoint: this.#options.endpointUrl,
+            path,
+            bearerToken,
+            request: {
+              ...request,
+              authorizationScopeToken: encoder.encode(
+                activation.grant.scopeToken,
+              ),
+            },
+          }),
+        );
+    };
+  }
+
+  /**
+   * Resolves once the page holds every transaction committed before the call.
+   * A call made while a mark is out waits for the next one, which it shares
+   * with every other such call: the one out may have committed too early.
+   */
+  catchUp(options?: { readonly signal?: AbortSignal }): Promise<void> {
+    const signal = sealOptionalAbortSignal(options?.signal);
+    const caughtUp = this.#sharedCatchUp();
+    return signal ? untilAborted(caughtUp, signal) : caughtUp;
+  }
+
+  #sharedCatchUp(): Promise<void> {
+    if (this.#nextCatchUp) return this.#nextCatchUp;
+    const start = (): Promise<void> => {
+      this.#nextCatchUp = undefined;
+      const running = this.#mark().finally(() => {
+        if (this.#runningCatchUp === running) this.#runningCatchUp = undefined;
+      });
+      this.#runningCatchUp = running;
+      return running;
+    };
+    if (!this.#runningCatchUp) return start();
+    this.#nextCatchUp = this.#runningCatchUp.then(start, start);
+    return this.#nextCatchUp;
+  }
+
+  /** Sends the catch-up command, again after a rebuild, until its echo. */
+  async #mark(): Promise<void> {
+    for (;;) {
+      const activation = await this.#ready(undefined);
+      const [table] = activation.tables.values();
+      const baseCursor = activation.state.cursor;
+      if (!table || !baseCursor)
+        throw new SyncError(
+          "INTERNAL_ERROR",
+          "mutation",
+          "none",
+          "the mount has no table or no cursor to catch up from",
+        );
+      const { tableId } = table.binding;
+      const mutationId = crypto.randomUUID();
+      try {
+        await this.#mutate(
+          {
+            activation,
+            target: { mutationId, command: CATCH_UP_COMMAND, rows: [] },
+            prepare: this.#submission(activation, "v1/catch-up", {
+              mutationId,
+              commandName: CATCH_UP_COMMAND,
+              commandVersion: CATCH_UP_COMMAND_VERSION,
+              canonicalInput: encoder.encode(tableId),
+              baseCursor,
+              tableId,
+              primaryKeys: [],
+            }),
+          },
+          [],
+        );
+        return await this.mutations.echoed(mutationId);
+      } catch (error) {
+        // A mark writes nothing, so one lost to a rebuild is sent again.
+        if (this.#activation !== activation) continue;
+        // Nothing waits for its echo any more. The engine refuses the drop when
+        // a refusal or an echo dropped it already, which is as good.
+        this.mutations.forget(mutationId);
+        await activation.engine.drop(mutationId).catch(() => undefined);
+        throw error;
+      }
+    }
   }
 
   /** Has the application's backend execute one command. */
@@ -778,7 +879,9 @@ export class ColumnarSession {
     if (operations.length > 0) this.#unshown.add(mutationId);
     this.mutations.submitting(target);
     this.#queries.rerun(activation);
-    if (target.command === undefined) activation.live?.nudgeForWrite();
+    // The server tells the open stream of a write it took itself.
+    if (target.command === undefined || target.command === CATCH_UP_COMMAND)
+      activation.live?.nudgeForWrite();
     else activation.live?.nudge();
     return this.mutations.submit(written);
   }
@@ -1951,4 +2054,18 @@ export class ColumnarSession {
       copy?.release();
     }
   }
+}
+
+function untilAborted(work: Promise<void>, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const abort = (): void =>
+      reject(
+        new SyncError("CANCELLED", "mutation", "none", "catchUp cancelled"),
+      );
+    signal.addEventListener("abort", abort, { once: true });
+    if (isAbortSignalAborted(signal)) abort();
+    work
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener("abort", abort));
+  });
 }

@@ -52,9 +52,10 @@ keygen  Creates an Ed25519 signing key at --key-file, as PKCS#8 PEM readable
 mint    Signs one dataset grant with the key at --key-file and prints it as one
         JSON document, with when it expires and the verification-key value.
         --lifetime-seconds is at most 900. An attribute type is uuid (32 hex
-        digits), bytes (hex), int8, int4, int2 or bool. A command names a
-        collection and insert, update or delete; without one the grant is
-        read-only.
+        digits), text, bytes (hex), int8, int4, int2 or bool. uuid[], text[],
+        int8[], int4[] and int2[] take a comma-separated list, which names
+        several tenants. A command names a collection and insert, update or
+        delete; without one the grant is read-only.
 
 fence   Signs the order that retires the authorization generation in force and
         prints it as the body POST /v1/authorization/fence takes. Posting it
@@ -97,21 +98,36 @@ function parseAttribute(argument: string): [string, GrantAttributeValue] {
   const name = argument.slice(0, equals);
   const type = argument.slice(equals + 1, colon);
   const value = argument.slice(colon + 1);
+  const whole = (one: string): number => {
+    if (!SIGNED_NUMBER.test(one))
+      throw new UsageError(
+        `--attribute ${name} is not an ${type.replace("[]", "")}`,
+      );
+    return Number(one);
+  };
   switch (type) {
+    case "uuid[]":
+      return [name, { uuid: value.split(",") }];
+    case "text[]":
+      return [name, { text: value.split(",") }];
+    case "int8[]":
+      return [name, { int8: value.split(",") }];
+    case "int4[]":
+      return [name, { int4: value.split(",").map(whole) }];
+    case "int2[]":
+      return [name, { int2: value.split(",").map(whole) }];
     case "uuid":
       return [name, { uuid: value }];
+    case "text":
+      return [name, { text: value }];
     case "bytes":
       return [name, { bytes: value }];
     case "int8":
       return [name, { int8: value }];
     case "int4":
+      return [name, { int4: whole(value) }];
     case "int2":
-      if (!SIGNED_NUMBER.test(value))
-        throw new UsageError(`--attribute ${name} is not an ${type}`);
-      return [
-        name,
-        type === "int4" ? { int4: Number(value) } : { int2: Number(value) },
-      ];
+      return [name, { int2: whole(value) }];
     case "bool":
       if (value !== "true" && value !== "false")
         throw new UsageError(`--attribute ${name} is not a bool`);

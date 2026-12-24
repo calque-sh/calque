@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 canonical-log = { path = "../canonical-log" }
 hex = "0.4.3"
+# Quotes a text tenant in the snapshot's COPY, which takes no parameter.
+postgres-protocol = "0.6.12"
 sha2 = "0.10.9"
 source-control = { path = "../source-control" }
 # The partition router reads the leading part of a canonical primary key.

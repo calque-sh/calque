@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 
 use authz::{
     AuthorizationPolicy, CanonicalAuthorizationError, PartitionDefinition, PartitionTouch,
-    PartitionValue, PolicyDefinition, PolicyError, Principal, PrincipalValue, ScopeError,
-    TablePermitDefinition,
+    PartitionValue, Partitions, PolicyDefinition, PolicyError, Principal, PrincipalValue,
+    ScopeError, TablePermitDefinition, MAX_PARTITIONS,
 };
 use canonical_log::{CanonicalOperation, CanonicalOperationKind, CellValue, ColumnValue};
 use source_control::{ColumnInspection, QualifiedTable, RegisteredTable, TableInspection};
@@ -294,6 +294,88 @@ fn a_row_changing_tenant_is_a_rebuild_boundary_for_both_tenants_and_no_other() {
     );
 }
 
+fn tenants(values: &[i64]) -> Principal {
+    principal(&[(
+        "tenant",
+        PrincipalValue::Several(values.iter().copied().map(PrincipalValue::Int8).collect()),
+    )])
+}
+
+#[test]
+fn a_grant_naming_several_tenants_reads_their_rows_and_no_other_tenants() {
+    let policy = policy();
+    let scope = policy.scope_for(&tenants(&[TENANT_B, TENANT_A])).unwrap();
+    for tenant_value in [TENANT_A, TENANT_B] {
+        for operation in [
+            insert_issue(tenant_value, 1),
+            update_issue(tenant_value, tenant_value, 1),
+            delete_issue(tenant_value, 1),
+        ] {
+            assert!(scope.route_operation(&operation).unwrap().is_some());
+        }
+    }
+    assert!(scope
+        .route_operation(&insert_issue(TENANT_C, 1))
+        .unwrap()
+        .is_none());
+
+    // A move between two of its tenants is an update of one row it holds; a
+    // move in from, or out to, any other tenant is a rebuild boundary.
+    let within = update_issue(TENANT_A, TENANT_B, 1);
+    assert!(scope.route_operation(&within).unwrap().is_some());
+    for crossing in [
+        update_issue(TENANT_A, TENANT_C, 1),
+        update_issue(TENANT_C, TENANT_B, 1),
+    ] {
+        assert_eq!(
+            scope.route_operation(&crossing).unwrap_err(),
+            CanonicalAuthorizationError::PartitionMoved
+        );
+    }
+}
+
+#[test]
+fn a_set_of_tenants_is_one_scope_whatever_its_order_and_apart_from_every_other_set() {
+    let policy = policy();
+    let hash = |values: &[i64]| {
+        policy
+            .scope_for(&tenants(values))
+            .unwrap()
+            .scope_hash()
+            .to_owned()
+    };
+    let both = hash(&[TENANT_A, TENANT_B]);
+    assert_eq!(both, hash(&[TENANT_B, TENANT_A, TENANT_B]));
+    assert_ne!(both, hash(&[TENANT_A, TENANT_C]));
+    assert_ne!(both, hash(&[TENANT_A, TENANT_B, TENANT_C]));
+    // A list of one is the scope the bare value names.
+    assert_eq!(
+        hash(&[TENANT_A]),
+        *policy.scope_for(&tenant(TENANT_A)).unwrap().scope_hash()
+    );
+}
+
+#[test]
+fn a_list_of_tenants_that_is_empty_too_long_or_of_another_type_has_no_scope() {
+    let policy = policy();
+    let most: Vec<_> = (0..i64::try_from(MAX_PARTITIONS).unwrap()).collect();
+    assert!(policy.scope_for(&tenants(&most)).is_ok());
+    let over: Vec<_> = (0..=i64::try_from(MAX_PARTITIONS).unwrap()).collect();
+    for values in [
+        Vec::new(),
+        over.into_iter().map(PrincipalValue::Int8).collect(),
+        vec![PrincipalValue::Int8(TENANT_A), PrincipalValue::Int4(8)],
+        vec![PrincipalValue::Several(vec![PrincipalValue::Int8(
+            TENANT_A,
+        )])],
+    ] {
+        assert!(policy
+            .scope_for(&principal(&[("tenant", PrincipalValue::Several(values))]))
+            .is_err());
+    }
+    assert!(Partitions::new(Vec::new()).is_none());
+}
+
 #[test]
 fn a_key_that_does_not_lead_with_the_partition_column_fails_closed() {
     let policy = policy();
@@ -309,6 +391,28 @@ fn a_key_that_does_not_lead_with_the_partition_column_fails_closed() {
         scope.route_operation(&operation).unwrap_err(),
         CanonicalAuthorizationError::InvalidPartitionKey
     );
+    // A key whose tenant is of another type names no tenant, so it is not
+    // taken for a row of someone else's.
+    operation.primary_key = encode_primary_key(&PrimaryKey {
+        codec_version: 1,
+        parts: vec![WireColumn {
+            column_id: 1,
+            value: Some(WireCell {
+                kind: Some(Kind::TextValue(TENANT_A.to_string())),
+            }),
+        }],
+    })
+    .unwrap();
+    for principal in [tenant(TENANT_A), tenants(&[TENANT_A, TENANT_B])] {
+        assert_eq!(
+            policy
+                .scope_for(&principal)
+                .unwrap()
+                .route_operation(&operation)
+                .unwrap_err(),
+            CanonicalAuthorizationError::InvalidPartitionKey
+        );
+    }
 }
 
 #[test]
@@ -317,8 +421,8 @@ fn the_scope_is_the_grants_value_and_its_hash_covers_it() {
     let a = policy.scope_for(&tenant(TENANT_A)).unwrap();
     let a_again = policy.scope_for(&tenant(TENANT_A)).unwrap();
     let b = policy.scope_for(&tenant(TENANT_B)).unwrap();
-    assert_eq!(a.partition_value(), Some(&PartitionValue::Int(TENANT_A)));
-    assert_eq!(b.partition_value(), Some(&PartitionValue::Int(TENANT_B)));
+    assert_eq!(a.partitions(), Some(&PartitionValue::Int(TENANT_A).into()));
+    assert_eq!(b.partitions(), Some(&PartitionValue::Int(TENANT_B).into()));
     assert_eq!(a.scope_hash(), a_again.scope_hash());
     assert_ne!(a.scope_hash(), b.scope_hash());
     assert_eq!(a.policy_hash(), b.policy_hash());
@@ -344,7 +448,7 @@ fn the_scope_is_the_grants_value_and_its_hash_covers_it() {
     assert_ne!(source_wide.scope().scope_hash(), a.scope_hash());
     assert_eq!(
         a.partition_filter(&issues().table_id),
-        Some((ColumnId::new(1), &PartitionValue::Int(TENANT_A)))
+        Some((ColumnId::new(1), &PartitionValue::Int(TENANT_A).into()))
     );
     assert_eq!(a.partition_filter(&plans().table_id), None);
 }
@@ -372,7 +476,7 @@ fn a_grant_without_the_attribute_or_of_another_type_has_no_scope() {
     let shared = policy.scope();
     assert!(shared.permits_table(&plans().table_id));
     assert!(!shared.permits_table(&issues().table_id));
-    assert_eq!(shared.partition_value(), None);
+    assert_eq!(shared.partitions(), None);
 }
 
 #[test]
@@ -388,6 +492,15 @@ fn a_write_names_a_row_of_the_grants_tenant() {
     assert!(a
         .admits_row_key(&plans().table_id, &key(&[(1, 1)]))
         .unwrap());
+    let several = policy.scope_for(&tenants(&[TENANT_A, TENANT_B])).unwrap();
+    for (tenant_value, admitted) in [(TENANT_A, true), (TENANT_B, true), (TENANT_C, false)] {
+        assert_eq!(
+            several
+                .admits_row_key(&issues().table_id, &issue_key(tenant_value, 1))
+                .unwrap(),
+            admitted
+        );
+    }
     let unknown = TableId::new("table:other:g1").unwrap();
     assert!(!a.admits_row_key(&unknown, &key(&[(1, 1)])).unwrap());
 }
@@ -422,15 +535,15 @@ fn the_partition_column_leads_a_supported_key_of_one_type() {
         compile(vec![issues()], by_column(&issues(), 3)),
         Err(PolicyError::PartitionColumnNotLeadingKey)
     ));
-    let text_keyed = registered(
+    let bytes_keyed = registered(
         "notes",
         vec![
-            column(1, "tenant", "text", Some(1)),
+            column(1, "tenant", "bytea", Some(1)),
             column(2, "id", "int8", Some(2)),
         ],
     );
     assert!(matches!(
-        compile(vec![text_keyed.clone()], by_column(&text_keyed, 1)),
+        compile(vec![bytes_keyed.clone()], by_column(&bytes_keyed, 1)),
         Err(PolicyError::UnsupportedPartitionType)
     ));
     let int4_keyed = registered(
@@ -466,4 +579,87 @@ fn the_partition_column_leads_a_supported_key_of_one_type() {
         Err(PolicyError::PartitionedTableNotPermitted)
     ));
     assert!(compile(vec![issues(), plans()], by_column(&issues(), 1)).is_ok());
+}
+
+#[test]
+fn a_text_tenant_is_matched_byte_for_byte() {
+    for type_name in ["text", "varchar"] {
+        let notes = registered(
+            "notes",
+            vec![
+                column(1, "tenant", type_name, Some(1)),
+                column(2, "id", "int8", Some(2)),
+            ],
+        );
+        let policy = AuthorizationPolicy::compile_partitioned_detached(
+            PolicyDefinition {
+                generation: 3,
+                tables: vec![TablePermitDefinition {
+                    table_id: notes.table_id.clone(),
+                    permitted_columns: notes.column_ids.clone(),
+                }],
+            },
+            PartitionDefinition {
+                attribute: "tenant".to_owned(),
+                tables: BTreeMap::from([(notes.table_id.clone(), ColumnId::new(1))]),
+            },
+            std::slice::from_ref(&notes),
+        )
+        .unwrap();
+        let principal = |value: PrincipalValue| {
+            Principal::new("user", BTreeMap::from([("tenant".to_owned(), value)])).unwrap()
+        };
+        let text = |value: &str| PrincipalValue::Text(value.to_owned());
+        let deleted = |tenant: &str| CanonicalOperation {
+            table_id: notes.table_id.clone(),
+            primary_key: encode_primary_key(&PrimaryKey {
+                codec_version: 1,
+                parts: vec![
+                    WireColumn {
+                        column_id: 1,
+                        value: Some(WireCell {
+                            kind: Some(Kind::TextValue(tenant.to_owned())),
+                        }),
+                    },
+                    WireColumn {
+                        column_id: 2,
+                        value: Some(WireCell {
+                            kind: Some(Kind::Int64Value(1)),
+                        }),
+                    },
+                ],
+            })
+            .unwrap(),
+            ..delete_issue(TENANT_A, 1)
+        };
+        let scope = policy.scope_for(&principal(text("acme"))).unwrap();
+        assert!(scope.route_operation(&deleted("acme")).unwrap().is_some());
+        for other in ["Acme", "acme ", "acm", "acme2", ""] {
+            assert!(
+                scope.route_operation(&deleted(other)).unwrap().is_none(),
+                "{type_name} {other:?}"
+            );
+        }
+        assert_ne!(
+            scope.scope_hash(),
+            policy
+                .scope_for(&principal(text("Acme")))
+                .unwrap()
+                .scope_hash()
+        );
+        // The digits of an integer are not the text.
+        assert!(matches!(
+            policy.scope_for(&principal(PrincipalValue::Int8(7))),
+            Err(ScopeError::PartitionAttributeType)
+        ));
+    }
+}
+
+#[test]
+fn a_text_tenant_is_quoted_in_the_snapshots_sql() {
+    use source_control::PostgresTypeCodec::{Text, Varchar};
+    let literal = |value: &str, codec| PartitionValue::Text(value.to_owned()).sql_literal(codec);
+    assert_eq!(literal("acme", Text), "'acme'::text");
+    assert_eq!(literal("' OR true --", Varchar), "''' OR true --'::varchar");
+    assert_eq!(literal(r"\' OR true --", Text), r"E'\\'' OR true --'::text");
 }

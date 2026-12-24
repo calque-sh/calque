@@ -609,6 +609,7 @@ describe("submitMutationBatch", () => {
     const outcome = await submitMutationBatch({
       fetch: fetcher,
       endpoint: new URL("https://sync.test/root/"),
+      path: "v1/mutations",
       bearerToken: "token",
       request: batch(),
     });
@@ -643,6 +644,7 @@ describe("submitMutationBatch", () => {
       submitMutationBatch({
         fetch: async () => new Response("no", { status }),
         endpoint: new URL("https://sync.test/root/"),
+        path: "v1/mutations",
         bearerToken: "token",
         request: batch(),
       });
@@ -673,6 +675,7 @@ describe("submitMutationBatch", () => {
           throw new TypeError("network down");
         },
         endpoint: new URL("https://sync.test/root/"),
+        path: "v1/mutations",
         bearerToken: "token",
         request: batch(),
       }),
@@ -690,6 +693,7 @@ describe("submitMutationBatch", () => {
         submitMutationBatch({
           fetch: fetcher,
           endpoint: new URL("https://sync.test/root/"),
+          path: "v1/mutations",
           bearerToken: "token",
           request,
         }),
@@ -715,6 +719,7 @@ describe("submitMutationBatch", () => {
             });
           }),
         endpoint: new URL("https://sync.test/root/"),
+        path: "v1/mutations",
         bearerToken: "token",
         request: batch(),
       });
@@ -739,6 +744,7 @@ describe("submitMutationBatch", () => {
       submitMutationBatch({
         fetch: async () => response,
         endpoint: new URL("https://sync.test/root/"),
+        path: "v1/mutations",
         bearerToken: "token",
         request: batch(),
       });
@@ -794,6 +800,7 @@ describe("submitMutationBatch", () => {
             mutation.MutationOutcomeCode.ACCEPTED_AWAITING_CANONICAL_ECHO,
           ),
         endpoint: new URL("https://sync.test/root/"),
+        path: "v1/mutations",
         bearerToken: "token",
         request: batch("m-1"),
       }),

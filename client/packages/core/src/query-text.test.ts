@@ -145,17 +145,18 @@ const ids = (result: QueryResult) =>
   result.rows.map((row) => String(row[0])).join(",");
 
 describe("text predicates", () => {
-  test("every leaf and its not, over every overlay state, by blocks and by rows, as the reference decides", async () => {
-    const random = generator(0x7e47);
-    const predicates = [
-      ...TEXT_PREDICATES,
-      ...TEXT_PREDICATES.map((predicate): QueryPredicate => ({
-        kind: "not",
-        predicate,
-      })),
-      ...Array.from({ length: 48 }, () => randomMixedPredicate(random, 3)),
-    ];
-    for (const state of STATES) {
+  const random = generator(0x7e47);
+  const predicates = [
+    ...TEXT_PREDICATES,
+    ...TEXT_PREDICATES.map((predicate): QueryPredicate => ({
+      kind: "not",
+      predicate,
+    })),
+    ...Array.from({ length: 48 }, () => randomMixedPredicate(random, 3)),
+  ];
+  test.each(STATES)(
+    "every leaf and its not, over a %s overlay, by blocks and by rows, as the reference decides",
+    async (state) => {
       const blockOverlay = await overlayIn(state);
       const rowOverlay = await overlayIn(state);
       const engines = [true, false].map((chunkPruning) => ({
@@ -184,8 +185,9 @@ describe("text predicates", () => {
           );
         }
       }
-    }
-  }, 240_000);
+    },
+    240_000,
+  );
 
   test("a text leaf over the base reads its bytes where they lie, a leading byte-order mark included", async () => {
     const engine = engineOver(await overlayIn("clean"));

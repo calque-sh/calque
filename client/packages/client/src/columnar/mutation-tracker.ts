@@ -16,6 +16,7 @@ import {
   reportObserverError,
 } from "../observer.js";
 import {
+  CATCH_UP_COMMAND,
   MAX_MUTATION_RETRY_AFTER_MS,
   MAX_RESUBMITTABLE_MUTATIONS,
   MAX_RETAINED_MUTATION_STATUSES,
@@ -114,6 +115,32 @@ export class MutationTracker<Mount> {
 
   submit(write: ResubmittableMutation<Mount>): Promise<MutationAccepted> {
     return this.#track(write.target.mutationId, write);
+  }
+
+  /** Drops a mutation nobody can resend or ask about. */
+  forget(mutationId: string): void {
+    this.#resubmittable.delete(mutationId);
+    this.#statuses.delete(mutationId);
+  }
+
+  /** Resolves on the mutation's echo, and rejects once there can be none. */
+  echoed(mutationId: string): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const settle = (): void => {
+        const status = this.#statuses.get(mutationId);
+        if (status && !terminal(status)) return;
+        stop();
+        if (status?.state === "canonical") resolve();
+        else
+          reject(
+            status?.state === "ambiguous"
+              ? status.error
+              : cancelled("mutation"),
+          );
+      };
+      const stop = this.subscribe(mutationId, settle);
+      settle();
+    });
   }
 
   /** A manual retry wakes any automatic resend and joins the same call. */
@@ -536,6 +563,7 @@ export class MutationTracker<Mount> {
     const frozen = freezeMutationStatus(status);
     this.#statuses.set(status.mutationId, frozen);
     this.#listeners.get(status.mutationId)?.notify();
+    if (status.command === CATCH_UP_COMMAND) return this.#trimStatuses();
     for (const listener of [...this.#allListeners])
       try {
         listener(frozen);

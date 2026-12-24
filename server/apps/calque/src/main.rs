@@ -19,6 +19,7 @@ mod open_files;
 mod recovery;
 mod remedy;
 mod serve;
+mod tenant_columns;
 
 fn main() -> ExitCode {
     init_tracing();

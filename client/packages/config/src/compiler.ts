@@ -274,7 +274,14 @@ function sharedFlag(value: unknown, path: string): true {
   return true;
 }
 
-const PARTITION_TYPES = new Set(["int2", "int4", "int8", "uuid"]);
+const PARTITION_TYPES = new Set([
+  "int2",
+  "int4",
+  "int8",
+  "uuid",
+  "text",
+  "varchar",
+]);
 
 /**
  * Checks each collection's partitioning against its scope: under a
@@ -318,7 +325,7 @@ function checkPartitions(
       if (!column || !PARTITION_TYPES.has(column.postgresType))
         throw new ConfigError(
           "$.collections",
-          `collection ${entry.id} is partitioned by ${entry.partitionColumn}, of type ${column?.postgresType}; a partition column is int2, int4, int8 or uuid`,
+          `collection ${entry.id} is partitioned by ${entry.partitionColumn}, of type ${column?.postgresType}; a partition column is int2, int4, int8, uuid, text or varchar`,
         );
       types.add(column.postgresType);
     }

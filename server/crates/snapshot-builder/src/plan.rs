@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use artifact_contract::{ArtifactColumn, ArtifactTable};
-use authz::{AuthorizationIdentity, AuthorizedScope, PartitionValue, TablePermit};
+use authz::{AuthorizationIdentity, AuthorizedScope, Partitions, TablePermit};
 use postgres_types::Type;
 use sha2::{Digest, Sha256};
 use snapshot_coordinator::CopyRead;
@@ -245,7 +245,7 @@ impl SnapshotBuildPlan {
 fn compile_table(
     table: &RegisteredTable,
     permit: &TablePermit,
-    partition: Option<(ColumnId, &PartitionValue)>,
+    partition: Option<(ColumnId, &Partitions)>,
 ) -> Result<SnapshotTablePlan, SnapshotPlanError> {
     if table.column_ids.len() != table.inspection.columns.len()
         || table.inspection.columns.is_empty()
@@ -376,13 +376,13 @@ const fn digest_storage_label(codec: PostgresTypeCodec) -> &'static str {
 }
 
 /// The table's `COPY`. A partitioned table of a partitioned scope reads only
-/// the scope's partition, whose column leads the key, so its read is a range
-/// of the primary-key index in key order, and walks that index.
+/// the scope's partitions, whose column leads the key, so its read is a range
+/// of the primary-key index for each, in key order, and walks that index.
 fn copy_sql(
     table: &RegisteredTable,
     columns: &[SnapshotColumnPlan],
     primary_key: &[ColumnId],
-    partition: Option<(ColumnId, &PartitionValue)>,
+    partition: Option<(ColumnId, &Partitions)>,
 ) -> Result<String, SnapshotPlanError> {
     let source_alias = quote_identifier("__calque_source");
     let projections = columns
@@ -416,7 +416,7 @@ fn copy_sql(
     );
     let filter = match partition {
         None => String::new(),
-        Some((column_id, value)) => {
+        Some((column_id, partitions)) => {
             let column = columns
                 .iter()
                 .find(|column| column.column_id == column_id)
@@ -425,9 +425,11 @@ fn copy_sql(
                     "partition column does not lead the primary key",
                 ))?;
             format!(
-                " WHERE {source_alias}.{} = {}",
-                quote_identifier(&column.source_name),
-                value.sql_literal(column.copy.codec)
+                " WHERE {}",
+                partitions.sql_condition(
+                    &format!("{source_alias}.{}", quote_identifier(&column.source_name)),
+                    column.copy.codec
+                )
             )
         }
     };
@@ -510,7 +512,7 @@ pub enum SnapshotPlanError {
 mod tests {
     use std::collections::BTreeSet;
 
-    use authz::{AuthorizationPolicy, PolicyDefinition, TablePermitDefinition};
+    use authz::{AuthorizationPolicy, PartitionValue, PolicyDefinition, TablePermitDefinition};
     use source_control::{
         ColumnInspection, EnrollmentRequirements, EnrollmentSnapshot, PublicationSettings,
         QualifiedTable, SourceIdentity, SourceSettings, TableInspection,
@@ -894,6 +896,17 @@ mod tests {
              TO STDOUT (FORMAT BINARY)"
         );
         assert!(!copy("plans").contains("WHERE"));
+        let both = policy
+            .partition_scope(
+                Partitions::new([PartitionValue::Int(9), PartitionValue::Int(-42)]).unwrap(),
+            )
+            .unwrap();
+        let several = SnapshotBuildPlan::from_registry(&registry, &both).unwrap();
+        assert!(several.tables.iter().any(|table| {
+            table.copy_sql().contains(
+            "WHERE \"__calque_source\".\"tenant_id\" = ANY (ARRAY['-42'::int8, '9'::int8]) ORDER BY"
+        )
+        }));
         let read = |name: &str| {
             plan.tables
                 .iter()

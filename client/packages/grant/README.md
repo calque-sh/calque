@@ -95,14 +95,22 @@ signed and then refused by `calque serve`.
 `int8`, `bytes` and `uuid` attributes travel as strings, because a JavaScript
 number cannot hold every 64-bit integer, and a tenant key that lost its low
 bits would authorize the wrong rows. `int8` is a decimal integer, `bytes` is
-hex, and `uuid` is exactly 32 hex digits with no hyphens.
+hex, `uuid` is exactly 32 hex digits with no hyphens, and `text` is 1 to 256
+bytes of UTF-8 with no control character.
 
 ## Tenants
 
 When a scope is partitioned by a grant attribute, each grant names one tenant
 in that attribute, typed as the partition column is: an `int8` column takes
-`{ int8: "42" }`, a `uuid` column takes 32 hex digits. A grant whose attribute
+`{ int8: "42" }`, a `uuid` column takes 32 hex digits, and a `text` or
+`varchar` column takes `{ text: "acme" }`. A grant whose attribute
 is missing or of another type is refused.
+
+A user who reads several tenants gets a list of 1 to 64 of them under the same
+type: `{ text: ["workspace-1", "project-4", "project-9"] }`. The page then
+holds one copy of all their rows at one cursor. Every user with the same set
+shares that copy, whatever order the grants list it in; a different set is
+prepared separately.
 
 The backend can also warm, pin, unpin, inspect or evict a tenant.
 `mintTenantOrder` signs such an order with the same key, under a signing domain
@@ -217,16 +225,16 @@ It prints one JSON document: the token, when it expires, the generation, the
 commands and the verification-key value. It is for development and for
 scripts; a backend mints in code.
 
-| Flag                        | What it takes                                                                                 |
-| --------------------------- | --------------------------------------------------------------------------------------------- |
-| `--key-file <path>`         | The signing key, PEM or DER, PKCS#8.                                                          |
-| `--key-id <id>`             | The id the grant and the verification key carry.                                              |
-| `--audience <audience>`     | The audience `calque serve` was started with.                                                 |
-| `--subject <subject>`       | Who the grant is issued to.                                                                   |
-| `--generation <n>`          | The authorization generation the grant is valid for.                                          |
-| `--lifetime-seconds <n>`    | How long it is valid, at most 900.                                                            |
-| `--attribute <n>=<t>:<v>`   | A grant attribute; the type is `uuid`, `bytes`, `int8`, `int4`, `int2` or `bool`. Repeatable. |
-| `--command <c>=<op>[+<op>]` | A write capability for a collection; without one the grant is read-only. Repeatable.          |
+| Flag                        | What it takes                                                                                         |
+| --------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `--key-file <path>`         | The signing key, PEM or DER, PKCS#8.                                                                  |
+| `--key-id <id>`             | The id the grant and the verification key carry.                                                      |
+| `--audience <audience>`     | The audience `calque serve` was started with.                                                         |
+| `--subject <subject>`       | Who the grant is issued to.                                                                           |
+| `--generation <n>`          | The authorization generation the grant is valid for.                                                  |
+| `--lifetime-seconds <n>`    | How long it is valid, at most 900.                                                                    |
+| `--attribute <n>=<t>:<v>`   | A grant attribute; the type is `uuid`, `text`, `bytes`, `int8`, `int4`, `int2` or `bool`. Repeatable. |
+| `--command <c>=<op>[+<op>]` | A write capability for a collection; without one the grant is read-only. Repeatable.                  |
 
 `calque-grant` exits 0 on success, 1 when a grant is refused or a file cannot
 be read or written, and 2 on a usage error.

@@ -6,11 +6,12 @@
 
 use std::collections::BTreeMap;
 
-use authz::PrincipalError;
+use authz::{PrincipalError, PrincipalValue};
 use dataset_grant::{
     encode_grant_token, grant_signing_input, DatasetGrantClaims, GrantAttributeValue,
-    GrantCommandCapability, GrantCommandOperation, GrantError, GrantKeyError, GrantPresentation,
-    GrantVerificationKey, GrantVerifier, GRANT_VERSION, MAX_GRANT_LIFETIME_SECONDS,
+    GrantAttributeValues, GrantCommandCapability, GrantCommandOperation, GrantError, GrantKeyError,
+    GrantPresentation, GrantVerificationKey, GrantVerifier, GRANT_VERSION,
+    MAX_GRANT_LIFETIME_SECONDS,
 };
 use dataset_grant_issuer::{GrantIssuer, IssuerError};
 use ring::signature::Ed25519KeyPair;
@@ -150,6 +151,13 @@ fn every_principal_value_codec_survives_the_round_trip_exactly() {
             "tenant".to_owned(),
             GrantAttributeValue::Uuid("ab".repeat(16)),
         ),
+        (
+            "tenants".to_owned(),
+            GrantAttributeValue::Several(GrantAttributeValues::Int8(vec![
+                "9223372036854775807".to_owned(),
+                "1".to_owned(),
+            ])),
+        ),
     ]);
     let token = issuer
         .issue("user-1", attributes, GENERATION, ISSUED_AT, LIFETIME)
@@ -158,6 +166,38 @@ fn every_principal_value_codec_survives_the_round_trip_exactly() {
     let principal = verifier.verify(&presented(&token, ISSUED_AT + 1)).unwrap();
     for name in ["flag", "small", "medium", "large", "raw", "tenant"] {
         assert!(principal.attribute(name).is_some(), "missing {name}");
+    }
+    assert_eq!(
+        principal.attribute("tenants"),
+        Some(&PrincipalValue::Several(vec![
+            PrincipalValue::Int8(i64::MAX),
+            PrincipalValue::Int8(1),
+        ]))
+    );
+}
+
+#[test]
+fn a_list_travels_under_its_type_and_holds_one_type() {
+    let parse = |json: &str| serde_json::from_str::<GrantAttributeValue>(json);
+    for json in [
+        r#"{"int8":["1","2"]}"#,
+        r#"{"int4":[1,2]}"#,
+        r#"{"int2":[1]}"#,
+        r#"{"text":["a","b"]}"#,
+        r#"{"uuid":["abababababababababababababababab"]}"#,
+    ] {
+        assert_eq!(serde_json::to_string(&parse(json).unwrap()).unwrap(), json);
+    }
+    for json in [
+        r#"{"bool":[true]}"#,
+        r#"{"bytes":["00"]}"#,
+        r#"{"int8":["1",2]}"#,
+        r#"{"int2":[40000]}"#,
+        r#"{"text":[["a"]]}"#,
+        r#"{"text":["a"],"int8":["1"]}"#,
+        r#"["a"]"#,
+    ] {
+        assert!(parse(json).is_err(), "accepted {json}");
     }
 }
 
@@ -449,6 +489,16 @@ fn a_malformed_attribute_value_is_rejected() {
         GrantAttributeValue::Int8("not-a-number".to_owned()),
         GrantAttributeValue::Int8("9223372036854775808".to_owned()),
         GrantAttributeValue::Bytes("odd".to_owned()),
+        GrantAttributeValue::Text(String::new()),
+        GrantAttributeValue::Text("a\0b".to_owned()),
+        GrantAttributeValue::Text("a\nb".to_owned()),
+        GrantAttributeValue::Text("é".repeat(129)),
+        GrantAttributeValue::Several(GrantAttributeValues::Text(Vec::new())),
+        GrantAttributeValue::Several(GrantAttributeValues::Int4((0..65).collect())),
+        GrantAttributeValue::Several(GrantAttributeValues::Text(vec![
+            "a".to_owned(),
+            String::new(),
+        ])),
     ] {
         let mut with_bad = claims(issuer.key_id());
         with_bad.attributes = BTreeMap::from([("tenant".to_owned(), bad.clone())]);

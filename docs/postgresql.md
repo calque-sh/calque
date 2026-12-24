@@ -41,7 +41,7 @@ must be `bool`, `int2`, `int4`, `int8`, `text`, `varchar`, `uuid` or `bytea`,
 or an enum or domain carried as one of them
 (`PRIMARY_KEY_CODEC_UNSUPPORTED`), and a `text` or `varchar` key needs a
 deterministic collation (`PRIMARY_KEY_COLLATION_NONDETERMINISTIC`). A tenant
-column must be a built-in `int2`, `int4`, `int8` or `uuid`. `calque inspect`
+column must be a built-in `int2`, `int4`, `int8`, `uuid`, `text` or `varchar`. `calque inspect`
 checks every published column of each table and fails with these codes before
 anything is enrolled.
 

@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, Mutex as StdMutex},
 };
 
-use authz::{AuthorizedScope, PartitionValue};
+use authz::{AuthorizedScope, PartitionValue, Partitions};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use bootstrap_api::BootstrapPlan;
 use change_api::{ActivatedChangeScope, ChangeBatchError, ChangeBatchRequest};
@@ -56,8 +56,8 @@ impl PlanClaims {
         self.expires_at_unix_micros <= now
     }
 
-    pub(crate) fn tenant(&self) -> Result<Option<PartitionValue>, ()> {
-        self.tenant.as_deref().map(parse_tenant).transpose()
+    pub(crate) fn tenant(&self) -> Result<Option<Partitions>, ()> {
+        self.tenant.as_deref().map(parse_tenants).transpose()
     }
 
     pub(crate) fn start_cursor(&self) -> Result<OpaqueCursor, ChangeBatchError> {
@@ -149,7 +149,7 @@ impl PlanTokens {
             plan_id: terms.plan_id.as_str().to_owned(),
             generation: scope.generation(),
             scope_hash: URL_SAFE_NO_PAD.encode(scope.scope_hash().as_bytes()),
-            tenant: scope.partition_value().map(tenant_text),
+            tenant: scope.partitions().map(tenants_text),
             expires_at_unix_micros,
             from_cursor: terms.from_cursor.as_str().to_owned(),
             through_cursor: terms.through_cursor.as_str().to_owned(),
@@ -282,16 +282,43 @@ fn digest_matches(claimed: &str, digest: &[u8; 32]) -> bool {
         .is_ok_and(|claimed| bool::from(claimed.ct_eq(digest)))
 }
 
+/// `tenants` as text that reads back as exactly them: one tenant's typed
+/// value, or a JSON list of several.
+pub(crate) fn tenants_text(tenants: &Partitions) -> String {
+    let mut texts = tenants.iter().map(tenant_text).collect::<Vec<_>>();
+    if texts.len() == 1 {
+        return texts.swap_remove(0);
+    }
+    format!("several:{}", serde_json::Value::from(texts))
+}
+
+/// The inverse of [`tenants_text`].
+pub(crate) fn parse_tenants(text: &str) -> Result<Partitions, ()> {
+    let Some(several) = text.strip_prefix("several:") else {
+        return parse_tenant(text).map(Partitions::from);
+    };
+    let texts = serde_json::from_str::<Vec<String>>(several).map_err(|_| ())?;
+    let values = texts
+        .iter()
+        .map(|text| parse_tenant(text))
+        .collect::<Result<Vec<_>, ()>>()?;
+    Partitions::new(values).ok_or(())
+}
+
 fn tenant_text(value: &PartitionValue) -> String {
     match value {
         PartitionValue::Int(value) => format!("int:{value}"),
         PartitionValue::Uuid(bytes) => format!("uuid:{}", hex::encode(bytes)),
+        PartitionValue::Text(value) => format!("text:{value}"),
     }
 }
 
 fn parse_tenant(text: &str) -> Result<PartitionValue, ()> {
     if let Some(value) = text.strip_prefix("int:") {
         return value.parse().map(PartitionValue::Int).map_err(|_| ());
+    }
+    if let Some(value) = text.strip_prefix("text:") {
+        return Ok(PartitionValue::Text(value.to_owned()));
     }
     let value = text.strip_prefix("uuid:").ok_or(())?;
     let bytes = hex::decode(value).map_err(|_| ())?;
@@ -546,10 +573,21 @@ mod tests {
             PartitionValue::Int(-5),
             PartitionValue::Int(i64::MAX),
             PartitionValue::Uuid([7; 16]),
+            PartitionValue::Text("int:5 'é'".to_owned()),
         ] {
             assert_eq!(parse_tenant(&tenant_text(&tenant)), Ok(tenant));
         }
-        for text in ["", "int:", "int:1.5", "uuid:00", "text:a", "uuid:zz"] {
+        let several =
+            Partitions::new(["b", "a,b", "\"]"].map(|text| PartitionValue::Text(text.to_owned())))
+                .unwrap();
+        assert_eq!(parse_tenants(&tenants_text(&several)), Ok(several));
+        // A text that reads as a list stays one tenant.
+        let one = Partitions::from(PartitionValue::Text(r#"["text:a"]"#.to_owned()));
+        assert_eq!(parse_tenants(&tenants_text(&one)), Ok(one));
+        for text in ["several:", "several:[]", r#"several:["a"]"#] {
+            assert_eq!(parse_tenants(text), Err(()), "{text}");
+        }
+        for text in ["", "int:", "int:1.5", "uuid:00", "a", "uuid:zz"] {
             assert_eq!(parse_tenant(text), Err(()), "{text}");
         }
     }

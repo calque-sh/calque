@@ -117,8 +117,7 @@ impl ArtifactBuilder {
         catalog: &mut SqliteArtifactCatalog,
     ) -> Result<LocalSnapshotOutcome, LocalSnapshotError> {
         let state_root = self.state_root.as_path();
-        let plan = SnapshotBuildPlan::from_registry(&prepared.registry, &prepared.scope)
-            .map_err(|_| LocalSnapshotError::InvalidPlan)?;
+        let plan = SnapshotBuildPlan::from_registry(&prepared.registry, &prepared.scope)?;
         let identity = stable_snapshot_identity(prepared, &plan);
         let query = published_query(prepared, &plan);
         if first_published(catalog, state_root, &query)?.is_some() {
@@ -143,7 +142,7 @@ impl ArtifactBuilder {
                 &self.database_url,
                 &paths,
                 prepared,
-                &plan,
+                Some(&plan),
                 build_id.clone(),
                 artifact_id.clone(),
                 random_owner_id()?,
@@ -179,7 +178,7 @@ impl ArtifactBuilder {
             &self.database_url,
             &paths,
             prepared,
-            &plan,
+            Some(&plan),
             build_id,
             artifact_id,
             random_owner_id()?,
@@ -256,8 +255,7 @@ impl ArtifactBuilder {
         cancellation: &CancellationToken,
         admission: PublicationAdmission,
     ) -> Result<ValidatedArtifactManifest, LocalSnapshotError> {
-        let plan = SnapshotBuildPlan::from_registry(&prepared.registry, &prepared.scope)
-            .map_err(|_| LocalSnapshotError::InvalidPlan)?;
+        let plan = SnapshotBuildPlan::from_registry(&prepared.registry, &prepared.scope)?;
         let identity = format!(
             "{}-recut-{}",
             stable_snapshot_identity(prepared, &plan),
@@ -272,7 +270,7 @@ impl ArtifactBuilder {
             &self.database_url,
             &paths,
             prepared,
-            &plan,
+            Some(&plan),
             build_id.clone(),
             artifact_id.clone(),
             random_owner_id()?,
@@ -314,8 +312,7 @@ impl ArtifactBuilder {
         prepared: &PreparedLocalSource,
         catalog: &mut SqliteArtifactCatalog,
     ) -> Result<(), LocalSnapshotError> {
-        let plan = SnapshotBuildPlan::from_registry(&prepared.registry, &prepared.scope)
-            .map_err(|_| LocalSnapshotError::InvalidPlan)?;
+        let plan = SnapshotBuildPlan::from_registry(&prepared.registry, &prepared.scope)?;
         let paths = LocalSnapshotPaths::recut(&self.state_root);
         for build_id in SnapshotBuildSupervisor::interrupted_builds(&paths.journal_root)
             .map_err(|_| LocalSnapshotError::Recovery)?
@@ -339,7 +336,7 @@ impl ArtifactBuilder {
                 &self.database_url,
                 &paths,
                 prepared,
-                &plan,
+                Some(&plan),
                 build_id.clone(),
                 artifact_id.clone(),
                 random_owner_id()?,
@@ -404,8 +401,7 @@ pub(crate) async fn build_scope_artifact(
     cancellation: &CancellationToken,
     on_stage: impl FnMut(SnapshotBuildStage),
 ) -> Result<SnapshotPublicationReport, LocalSnapshotError> {
-    let plan = SnapshotBuildPlan::from_registry(&prepared.registry, &prepared.scope)
-        .map_err(|_| LocalSnapshotError::InvalidPlan)?;
+    let plan = SnapshotBuildPlan::from_registry(&prepared.registry, &prepared.scope)?;
     let identity = format!("{}-{nonce}", stable_snapshot_identity(prepared, &plan));
     let build_id = SnapshotBuildId::new(format!("tenant-build-{identity}"))
         .map_err(|_| LocalSnapshotError::InvalidConfiguration)?;
@@ -419,7 +415,7 @@ pub(crate) async fn build_scope_artifact(
         database_url,
         &paths,
         prepared,
-        &plan,
+        Some(&plan),
         build_id.clone(),
         artifact_id,
         random_owner_id()?,
@@ -465,8 +461,6 @@ pub(crate) async fn recover_scope_builds(
     catalog: &mut SqliteArtifactCatalog,
     store: &Arc<dyn ManagedBlobStore>,
 ) -> Result<usize, LocalSnapshotError> {
-    let plan = SnapshotBuildPlan::from_registry(&prepared.registry, &prepared.scope)
-        .map_err(|_| LocalSnapshotError::InvalidPlan)?;
     let paths = LocalSnapshotPaths {
         journal_root: journal_root.to_path_buf(),
         workspace_root: snapshot_workspace_root(state_root),
@@ -482,7 +476,7 @@ pub(crate) async fn recover_scope_builds(
             database_url,
             &paths,
             prepared,
-            &plan,
+            None,
             build_id.clone(),
             artifact_id,
             random_owner_id()?,
@@ -515,8 +509,7 @@ pub(crate) async fn recover_scope_builds(
 pub(crate) fn published_query_for(
     prepared: &PreparedLocalSource,
 ) -> Result<PublishedArtifactQuery, LocalSnapshotError> {
-    let plan = SnapshotBuildPlan::from_registry(&prepared.registry, &prepared.scope)
-        .map_err(|_| LocalSnapshotError::InvalidPlan)?;
+    let plan = SnapshotBuildPlan::from_registry(&prepared.registry, &prepared.scope)?;
     Ok(published_query(prepared, &plan))
 }
 
@@ -662,7 +655,7 @@ fn snapshot_supervisor(
     database_url: &DatabaseUrl,
     paths: &LocalSnapshotPaths,
     prepared: &PreparedLocalSource,
-    plan: &SnapshotBuildPlan,
+    plan: Option<&SnapshotBuildPlan>,
     build_id: SnapshotBuildId,
     artifact_id: ArtifactId,
     owner_id: SnapshotBuildOwnerId,
@@ -670,8 +663,8 @@ fn snapshot_supervisor(
     decoded_bound: u64,
     shared_build_zstd: Option<SharedBuildZstd>,
 ) -> Result<SnapshotBuildSupervisor, LocalSnapshotError> {
-    let authorization = plan.authorization_identity();
-    let workers = plan.tables().len().min(2);
+    let authorization = prepared.scope.identity();
+    let workers = plan.map_or(1, |plan| plan.tables().len().min(2));
     let copy_limits = BoundedCopyLimits {
         table: CopyLoadLimits {
             max_rows: 10_000_000,
@@ -746,7 +739,9 @@ fn snapshot_supervisor(
                     authorization_generation: authorization.generation(),
                     authorization_policy_hash: authorization.policy_hash().to_string(),
                     authorization_scope_hash: authorization.scope_hash().to_string(),
-                    table_set_hash: plan.table_set_hash().to_owned(),
+                    table_set_hash: plan
+                        .map(|plan| plan.table_set_hash().to_owned())
+                        .unwrap_or_default(),
                     shard_profile_hash: SOURCE_WIDE_SHARD_PROFILE_HASH.to_owned(),
                     index_profile_hash: NO_INDEX_PROFILE_HASH.to_owned(),
                     type_codec_generation: TYPE_CODEC_GENERATION_V1,
@@ -951,8 +946,8 @@ pub(crate) fn stable_snapshot_identity(
 pub enum LocalSnapshotError {
     #[error("local snapshot configuration is invalid")]
     InvalidConfiguration,
-    #[error("local snapshot table plan is invalid")]
-    InvalidPlan,
+    #[error("the tables cannot be prepared: {0}")]
+    InvalidPlan(#[from] snapshot_builder::SnapshotPlanError),
     #[error("local snapshot catalog is unavailable")]
     Catalog,
     #[error("{state_dir} holds a published artifact whose manifest this build of calque refuses ({refusal}); another build wrote it, or it is damaged, and calque does not migrate it.")]
@@ -1541,7 +1536,7 @@ pub(crate) mod tests {
             &DatabaseUrl::parse("postgresql:///calque?host=%2Ftmp").unwrap(),
             &paths,
             &prepared,
-            &plan,
+            Some(&plan),
             build_id.clone(),
             artifact_id.clone(),
             owner_id.clone(),

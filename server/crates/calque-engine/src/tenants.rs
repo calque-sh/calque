@@ -30,7 +30,7 @@ use std::{
 
 use artifact_catalog::{ArtifactState, SqliteArtifactCatalog};
 use artifact_contract::ValidatedArtifactManifest;
-use authz::{PartitionTouch, PartitionValue};
+use authz::{PartitionTouch, PartitionValue, Partitions};
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, State},
@@ -63,6 +63,7 @@ use crate::{
     guard::PostgresConnectionFamily,
     limits::MIB,
     log_readers::{LogReaders, SourceLogReaders},
+    plans::{parse_tenants, tenants_text},
     recut::RecutPolicy,
     reencode::{reencode_leaving_replaced, ReencodeError, ReencodeOutcome, ReencodeRequest},
     snapshot::{build_scope_artifact, published_query_for, recover_scope_builds},
@@ -379,13 +380,13 @@ impl Priority {
 /// orders older than `aging` holds back no request.
 #[derive(Default)]
 struct BuildQueue {
-    lanes: [BTreeMap<u64, (PartitionValue, Instant)>; 3],
+    lanes: [BTreeMap<u64, (Partitions, Instant)>; 3],
     /// The last start went to an aged build while a request was waiting.
     yielded: bool,
 }
 
 impl BuildQueue {
-    fn insert(&mut self, priority: Priority, order: u64, value: PartitionValue, queued: Instant) {
+    fn insert(&mut self, priority: Priority, order: u64, value: Partitions, queued: Instant) {
         self.lanes[priority.lane()].insert(order, (value, queued));
     }
 
@@ -406,7 +407,7 @@ impl BuildQueue {
     }
 
     /// The build to start next at `now`.
-    fn pop(&mut self, now: Instant, aging: Duration) -> Option<(Priority, PartitionValue)> {
+    fn pop(&mut self, now: Instant, aging: Duration) -> Option<(Priority, Partitions)> {
         let head = |priority: Priority| {
             self.lanes[priority.lane()]
                 .first_key_value()
@@ -562,12 +563,107 @@ impl Entry {
     }
 }
 
+/// Every tenant's entry, or every set of tenants' that one scope reads, and
+/// which entries each tenant's rows reach.
+#[derive(Default)]
+struct Entries {
+    by_scope: HashMap<Partitions, Entry>,
+    /// The keys of `by_scope` that name each tenant.
+    naming: HashMap<PartitionValue, Vec<Partitions>>,
+}
+
+impl std::ops::Deref for Entries {
+    type Target = HashMap<Partitions, Entry>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.by_scope
+    }
+}
+
+impl Entries {
+    fn get_mut(&mut self, tenants: &Partitions) -> Option<&mut Entry> {
+        self.by_scope.get_mut(tenants)
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = (&Partitions, &mut Entry)> {
+        self.by_scope.iter_mut()
+    }
+
+    fn get_or_insert_with(
+        &mut self,
+        tenants: &Partitions,
+        entry: impl FnOnce() -> Entry,
+    ) -> &mut Entry {
+        let naming = &mut self.naming;
+        self.by_scope.entry(tenants.clone()).or_insert_with(|| {
+            for tenant in tenants.iter() {
+                naming
+                    .entry(tenant.clone())
+                    .or_default()
+                    .push(tenants.clone());
+            }
+            entry()
+        })
+    }
+
+    fn remove(&mut self, tenants: &Partitions) {
+        if self.by_scope.remove(tenants).is_none() {
+            return;
+        }
+        for tenant in tenants.iter() {
+            if let Some(naming) = self.naming.get_mut(tenant) {
+                naming.retain(|named| named != tenants);
+                if naming.is_empty() {
+                    self.naming.remove(tenant);
+                }
+            }
+        }
+    }
+
+    fn naming(&self, tenant: &PartitionValue) -> &[Partitions] {
+        self.naming.get(tenant).map_or(&[], Vec::as_slice)
+    }
+
+    /// `scope`, and every scope that names all of its tenants and more: what
+    /// holds a copy of its rows.
+    fn holding(&self, scope: &Partitions) -> Vec<Partitions> {
+        let wider = scope
+            .iter()
+            .next()
+            .map_or(&[][..], |tenant| self.naming(tenant))
+            .iter()
+            .filter(|other| *other != scope && scope.iter().all(|tenant| other.contains(tenant)))
+            .cloned();
+        std::iter::once(scope.clone()).chain(wider).collect()
+    }
+
+    /// The scopes whose rows a move between two tenants changes: those that
+    /// name both and keep the row, and those it enters or leaves.
+    fn moved(
+        &self,
+        from: &PartitionValue,
+        to: &PartitionValue,
+    ) -> (Vec<Partitions>, Vec<Partitions>) {
+        let (kept, left): (Vec<_>, Vec<_>) = self
+            .naming(from)
+            .iter()
+            .cloned()
+            .partition(|scope| scope.contains(to));
+        let entered = self
+            .naming(to)
+            .iter()
+            .filter(|scope| !scope.contains(from))
+            .cloned();
+        (kept, left.into_iter().chain(entered).collect())
+    }
+}
+
 struct TenantState {
     base: Arc<PreparedLocalSource>,
     codec: PostgresTypeCodec,
-    entries: HashMap<PartitionValue, Entry>,
+    entries: Entries,
     queue: BuildQueue,
-    compress_queue: VecDeque<PartitionValue>,
+    compress_queue: VecDeque<Partitions>,
     running_builds: usize,
     compressing: bool,
     next_order: u64,
@@ -589,7 +685,7 @@ impl TenantState {
         self.base.policy.generation()
     }
 
-    fn unchanged(&self, value: &PartitionValue) -> Option<UnchangedScope> {
+    fn unchanged(&self, value: &Partitions) -> Option<UnchangedScope> {
         let entry = self.entries.get(value)?;
         Some(UnchangedScope {
             last_change: entry.touched_at.max(self.shared_touched_at),
@@ -597,11 +693,10 @@ impl TenantState {
         })
     }
 
-    fn entry(&mut self, value: &PartitionValue) -> &mut Entry {
+    fn entry(&mut self, value: &Partitions) -> &mut Entry {
         let followed = self.followed;
         self.entries
-            .entry(value.clone())
-            .or_insert_with(|| Entry::new(followed))
+            .get_or_insert_with(value, || Entry::new(followed))
     }
 
     /// Notes a plan of the tenant's that asked for `required`, part of its
@@ -612,7 +707,7 @@ impl TenantState {
     /// were.
     fn note_tables(
         &mut self,
-        value: &PartitionValue,
+        value: &Partitions,
         required: BTreeSet<TableId>,
         installed: &BTreeSet<TableId>,
         held: bool,
@@ -667,13 +762,12 @@ impl TenantState {
     /// Queues a build of `value` at `priority`, or raises the priority of one
     /// already queued. A running build is left to finish, in the class of a
     /// build a page waits on once one does.
-    fn request_build(&mut self, value: &PartitionValue, priority: Priority) {
+    fn request_build(&mut self, value: &Partitions, priority: Priority) {
         let order = self.next_order;
         let followed = self.followed;
         let entry = self
             .entries
-            .entry(value.clone())
-            .or_insert_with(|| Entry::new(followed));
+            .get_or_insert_with(value, || Entry::new(followed));
         match &mut entry.job {
             Some(Job::Running { class, .. }) => {
                 if class.get() == Class::Background && class.raise(priority.class()) {
@@ -708,7 +802,7 @@ impl TenantState {
 
     /// Drops the tenant's queued build, or cancels its running one, whose
     /// result is then discarded.
-    fn drop_build(&mut self, value: &PartitionValue) {
+    fn drop_build(&mut self, value: &Partitions) {
         let Some(entry) = self.entries.get_mut(value) else {
             return;
         };
@@ -727,7 +821,7 @@ impl TenantState {
     fn finish_build(
         &mut self,
         settings: &TenantSettings,
-        value: &PartitionValue,
+        value: &Partitions,
         build: u64,
         generation: u64,
         end: BuildEnd,
@@ -777,7 +871,7 @@ impl TenantState {
                     entry.moved_builds = 0;
                     entry.refused = false;
                     tail = Some(DirectoryWrite::Tail {
-                        tenant: value.to_string(),
+                        tenant: directory_key(value),
                         tail_bytes: 0,
                         shared_at_cut: shared,
                     });
@@ -834,7 +928,7 @@ impl TenantState {
     /// build wrote, so the tenant opened last goes first; of tenants never
     /// opened, the one queued first. A tenant with no current cut leaves the
     /// queue.
-    fn next_compress(&mut self) -> Option<(PartitionValue, Cut)> {
+    fn next_compress(&mut self) -> Option<(Partitions, Cut)> {
         let generation = self.generation();
         let mut queued = std::mem::take(&mut self.compress_queue);
         queued.retain(|value| {
@@ -862,7 +956,7 @@ impl TenantState {
     }
 
     /// The scope of one tenant under the generation in force.
-    fn prepared_for(&self, value: &PartitionValue) -> Option<PreparedLocalSource> {
+    fn prepared_for(&self, value: &Partitions) -> Option<PreparedLocalSource> {
         let scope = self.base.policy.partition_scope(value.clone()).ok()?;
         Some(PreparedLocalSource {
             registry: self.base.registry.clone(),
@@ -1312,12 +1406,31 @@ fn apply_writes(connection: &mut Connection, batch: Vec<DirectoryWrite>) -> rusq
     Ok(())
 }
 
-fn parse_tenant(text: &str, codec: PostgresTypeCodec) -> Option<PartitionValue> {
-    match codec {
+/// The tenants' name in the directory: one integer or UUID bare, as every
+/// directory before text tenants and several of them holds it, and anything
+/// else as a plan's token names it.
+fn directory_key(tenants: &Partitions) -> String {
+    let mut values = tenants.iter();
+    match (values.next(), values.next()) {
+        (Some(value @ (PartitionValue::Int(_) | PartitionValue::Uuid(_))), None) => {
+            value.to_string()
+        }
+        _ => tenants_text(tenants),
+    }
+}
+
+/// The inverse of [`directory_key`] for tenants of a column of `codec`.
+fn parse_directory_key(text: &str, codec: PostgresTypeCodec) -> Option<Partitions> {
+    let bare = match codec {
         PostgresTypeCodec::Uuid => Uuid::parse_str(text)
             .ok()
             .map(|uuid| PartitionValue::Uuid(*uuid.as_bytes())),
+        PostgresTypeCodec::Text | PostgresTypeCodec::Varchar => None,
         _ => text.parse::<i64>().ok().map(PartitionValue::Int),
+    };
+    match bare {
+        Some(value) => Some(value.into()),
+        None => parse_tenants(text).ok(),
     }
 }
 
@@ -1385,7 +1498,7 @@ enum BuildEnd {
 
 /// One build the scheduler has started.
 struct Started {
-    value: PartitionValue,
+    value: Partitions,
     prepared: PreparedLocalSource,
     build: u64,
     generation: u64,
@@ -1595,7 +1708,7 @@ impl Tenants {
         let mut state = TenantState {
             base: Arc::new(prepared.clone()),
             codec,
-            entries: HashMap::new(),
+            entries: Entries::default(),
             queue: BuildQueue::default(),
             compress_queue: VecDeque::new(),
             running_builds: 0,
@@ -1611,7 +1724,7 @@ impl Tenants {
         let mut kept = BTreeSet::new();
         let now = now_ms();
         for row in rows {
-            let Some(value) = parse_tenant(&row.tenant, codec) else {
+            let Some(value) = parse_directory_key(&row.tenant, codec) else {
                 continue;
             };
             let Some(tenant) = state.prepared_for(&value) else {
@@ -1739,7 +1852,7 @@ impl Tenants {
     pub(crate) async fn admit(
         &self,
         generation: u64,
-        value: &PartitionValue,
+        value: &Partitions,
     ) -> Result<(), BootstrapHttpError> {
         let deadline = tokio::time::Instant::now() + self.inner.settings.hold_open;
         let opened = Instant::now();
@@ -1786,7 +1899,7 @@ impl Tenants {
     pub(crate) fn renewed(
         &self,
         generation: u64,
-        value: &PartitionValue,
+        value: &Partitions,
     ) -> Result<(), BootstrapHttpError> {
         let mut state = self.state();
         if state.generation() != generation {
@@ -1796,7 +1909,7 @@ impl Tenants {
         let entry = state.entry(value);
         entry.last_opened_ms = Some(now);
         self.write(DirectoryWrite::Renewed {
-            tenant: value.to_string(),
+            tenant: directory_key(value),
             at_ms: now,
             touched_at: entry.touched_at,
         });
@@ -1808,7 +1921,7 @@ impl Tenants {
     fn open_tenant(
         &self,
         generation: u64,
-        value: &PartitionValue,
+        value: &Partitions,
     ) -> Result<(watch::Receiver<u64>, u64), BootstrapHttpError> {
         let mut state = self.state();
         if state.generation() != generation {
@@ -1819,7 +1932,7 @@ impl Tenants {
         entry.last_opened_ms = Some(now);
         let current = entry.current(generation).map(|cut| cut.decoded_bytes);
         self.write(DirectoryWrite::Opened {
-            tenant: value.to_string(),
+            tenant: directory_key(value),
             at_ms: now,
             size_bytes: current,
             warm: current.is_some(),
@@ -1852,7 +1965,7 @@ impl Tenants {
     fn prepared(
         &self,
         generation: u64,
-        value: &PartitionValue,
+        value: &Partitions,
         interrupted: u64,
     ) -> Result<bool, BootstrapHttpError> {
         let mut state = self.state();
@@ -1880,7 +1993,7 @@ impl Tenants {
 
     /// What the follower knows of `value`'s scope: the last sequence at which
     /// an operation it reads committed, and how far the follower has read.
-    pub(crate) fn unchanged(&self, value: &PartitionValue) -> Option<UnchangedScope> {
+    pub(crate) fn unchanged(&self, value: &Partitions) -> Option<UnchangedScope> {
         self.state().unchanged(value)
     }
 
@@ -1918,7 +2031,7 @@ impl Tenants {
         let mut retire = Vec::new();
         let report = {
             let mut state = self.state();
-            let value = PartitionValue::from_principal(&order.tenant, state.codec)
+            let value = Partitions::from_principal(&order.tenant, state.codec)
                 .ok_or(TenantOrderRefusal::InvalidRequest)?;
             if state.orders.contains_key(&order.order_id) {
                 tracing::warn!(target: "calque::tenants", tenant = %value, ?action, "a tenant order was presented again and refused");
@@ -1945,14 +2058,14 @@ impl Tenants {
                     if action == TenantAction::Warm {
                         entry.warmed_ms = Some(now);
                         self.write(DirectoryWrite::Warmed {
-                            tenant: value.to_string(),
+                            tenant: directory_key(&value),
                             at_ms: now,
                             touched_at: entry.touched_at,
                         });
                     } else {
                         entry.pinned = true;
                         self.write(DirectoryWrite::Pinned {
-                            tenant: value.to_string(),
+                            tenant: directory_key(&value),
                             pinned: true,
                             touched_at: entry.touched_at,
                         });
@@ -1965,7 +2078,7 @@ impl Tenants {
                     let entry = state.entry(&value);
                     entry.pinned = false;
                     self.write(DirectoryWrite::Pinned {
-                        tenant: value.to_string(),
+                        tenant: directory_key(&value),
                         pinned: false,
                         touched_at: entry.touched_at,
                     });
@@ -1975,25 +2088,27 @@ impl Tenants {
                     // A build in progress is dropped with the rest: its
                     // result is discarded, and a plan granted earlier keeps
                     // its artifact until it expires.
-                    state.drop_build(&value);
-                    let prepared = state.prepared_for(&value);
-                    let entry = state.entry(&value);
-                    entry.pinned = false;
-                    entry.last_opened_ms = None;
-                    entry.warmed_ms = None;
-                    entry.cut = None;
-                    entry.interrupted += 1;
-                    entry.notify();
-                    self.write(DirectoryWrite::Evicted {
-                        tenant: value.to_string(),
-                    });
-                    tracing::info!(target: "calque::tenants", tenant = %value, "tenant evicted");
-                    if let Some(prepared) = prepared {
-                        retire.push(Retire::Scope {
-                            prepared: Box::new(prepared),
-                            keep: None,
-                            reason: "the tenant was evicted",
+                    for scope in state.entries.holding(&value) {
+                        state.drop_build(&scope);
+                        let prepared = state.prepared_for(&scope);
+                        let entry = state.entry(&scope);
+                        entry.pinned = false;
+                        entry.last_opened_ms = None;
+                        entry.warmed_ms = None;
+                        entry.cut = None;
+                        entry.interrupted += 1;
+                        entry.notify();
+                        self.write(DirectoryWrite::Evicted {
+                            tenant: directory_key(&scope),
                         });
+                        tracing::info!(target: "calque::tenants", tenant = %scope, "tenant evicted");
+                        if let Some(prepared) = prepared {
+                            retire.push(Retire::Scope {
+                                prepared: Box::new(prepared),
+                                keep: None,
+                                reason: "the tenant was evicted",
+                            });
+                        }
                     }
                 }
             }
@@ -2031,7 +2146,7 @@ impl Tenants {
             let now = now_ms();
             let warm_days = self.inner.settings.warm_days;
             let mut rebuild = Vec::new();
-            for (value, entry) in &mut state.entries {
+            for (value, entry) in state.entries.iter_mut() {
                 if let Some(Job::Running { cancellation, .. }) = &entry.job {
                     cancellation.cancel();
                 } else {
@@ -2265,7 +2380,7 @@ impl Tenants {
     /// work it leaves.
     fn finish_build(
         &self,
-        value: &PartitionValue,
+        value: &Partitions,
         build: u64,
         generation: u64,
         end: BuildEnd,
@@ -2279,7 +2394,7 @@ impl Tenants {
         retire
     }
 
-    fn run_compress(&self, value: PartitionValue, prepared: PreparedLocalSource, cut: Cut) {
+    fn run_compress(&self, value: Partitions, prepared: PreparedLocalSource, cut: Cut) {
         let inner = &self.inner;
         lower_current_thread("a tenant's background stages");
         let outcome = (|| -> Result<(), String> {
@@ -2382,7 +2497,7 @@ impl Tenants {
         runtime: &tokio::runtime::Runtime,
         request: ReencodeRequest<'_>,
         plan: &SnapshotBuildPlan,
-        value: &PartitionValue,
+        value: &Partitions,
         sets: &[BTreeSet<TableId>],
         admit: &impl Fn() -> bool,
     ) -> Vec<BTreeSet<TableId>> {
@@ -2415,7 +2530,7 @@ impl Tenants {
     /// of exactly `required` at the tenant's cut when the plan installed more.
     pub(crate) fn note_tables(
         &self,
-        value: &PartitionValue,
+        value: &Partitions,
         required: BTreeSet<TableId>,
         installed: &BTreeSet<TableId>,
         held: bool,
@@ -2544,8 +2659,8 @@ impl Tenants {
     /// at, read through `records`.
     async fn apply_page(&self, records: &[canonical_log::CanonicalRecord]) -> (u64, u64) {
         let mut moves = Vec::new();
-        let mut counted = HashMap::<PartitionValue, (u64, u64)>::new();
-        let mut touched = HashMap::<PartitionValue, u64>::new();
+        let mut counted = HashMap::<Partitions, (u64, u64)>::new();
+        let mut touched = HashMap::<Partitions, u64>::new();
         let shared = {
             let mut state = self.state();
             let policy = state.base.policy.clone();
@@ -2555,45 +2670,47 @@ impl Tenants {
                 };
                 let sequence = record.position.sequence;
                 for operation in &transaction.operations {
-                    let touch = policy.partition_touch(operation);
-                    let values = match &touch {
-                        Ok(Some(PartitionTouch::Row(value))) => vec![value],
-                        Ok(Some(PartitionTouch::Moved { from, to })) => vec![from, to],
-                        Ok(Some(PartitionTouch::Every) | None) | Err(_) => {
-                            state.shared_touched_at = sequence;
-                            Vec::new()
-                        }
-                    };
-                    for value in values {
-                        if let Some(entry) = state.entries.get_mut(value) {
-                            entry.touched_at = sequence;
-                            touched.insert(value.clone(), sequence);
-                        }
-                    }
-                    match touch {
+                    // The scopes that hold the row after the operation as they
+                    // did before it, and those it left or entered.
+                    let (held, crossed) = match policy.partition_touch(operation) {
                         Ok(Some(PartitionTouch::Row(value))) => {
-                            let Some(entry) = state.entries.get_mut(&value) else {
-                                continue;
-                            };
-                            if entry
-                                .cut
-                                .as_ref()
-                                .is_some_and(|cut| sequence > cut.sequence)
-                            {
-                                entry.tail_bytes =
-                                    entry.tail_bytes.saturating_add(operation.stored_len());
-                                counted.insert(value, (entry.tail_bytes, entry.shared_at_cut));
-                            }
+                            (state.entries.naming(&value).to_vec(), Vec::new())
                         }
                         Ok(Some(PartitionTouch::Moved { from, to })) => {
-                            moves.push((from, sequence));
-                            moves.push((to, sequence));
+                            let scopes = state.entries.moved(&from, &to);
+                            moves.push((from, to, sequence));
+                            scopes
                         }
                         Ok(Some(PartitionTouch::Every) | None) => {
+                            state.shared_touched_at = sequence;
                             state.shared_bytes =
                                 state.shared_bytes.saturating_add(operation.stored_len());
+                            continue;
                         }
-                        Err(_) => {}
+                        Err(_) => {
+                            state.shared_touched_at = sequence;
+                            continue;
+                        }
+                    };
+                    for scope in held.iter().chain(&crossed) {
+                        if let Some(entry) = state.entries.get_mut(scope) {
+                            entry.touched_at = sequence;
+                            touched.insert(scope.clone(), sequence);
+                        }
+                    }
+                    for scope in held {
+                        let Some(entry) = state.entries.get_mut(&scope) else {
+                            continue;
+                        };
+                        if entry
+                            .cut
+                            .as_ref()
+                            .is_some_and(|cut| sequence > cut.sequence)
+                        {
+                            entry.tail_bytes =
+                                entry.tail_bytes.saturating_add(operation.stored_len());
+                            counted.insert(scope, (entry.tail_bytes, entry.shared_at_cut));
+                        }
                     }
                 }
             }
@@ -2604,13 +2721,13 @@ impl Tenants {
         };
         for (value, touched_at) in touched {
             self.write(DirectoryWrite::Touched {
-                tenant: value.to_string(),
+                tenant: directory_key(&value),
                 touched_at,
             });
         }
         for (value, (tail_bytes, shared_at_cut)) in counted {
             self.write(DirectoryWrite::Tail {
-                tenant: value.to_string(),
+                tenant: directory_key(&value),
                 tail_bytes,
                 shared_at_cut,
             });
@@ -2622,20 +2739,25 @@ impl Tenants {
         shared
     }
 
-    /// A row moved between two tenants at a sequence: neither tenant's cut
-    /// before it can be patched forward, so both are retired and each warm
-    /// one is built again.
-    async fn invalidate_moved(&self, moves: Vec<(PartitionValue, u64)>) {
+    /// A row moved between two tenants at a sequence: the cut before it of a
+    /// scope the row left or entered cannot be patched forward, so it is
+    /// retired and each warm one is built again. A scope that names both
+    /// tenants keeps its cut.
+    async fn invalidate_moved(&self, moves: Vec<(PartitionValue, PartitionValue, u64)>) {
         let _fence = self.inner.publish_fence.write().await;
         let mut retire = Vec::new();
         {
             let mut state = self.state();
             let now = now_ms();
             let warm_days = self.inner.settings.warm_days;
+            let moves = moves
+                .iter()
+                .flat_map(|(from, to, sequence)| {
+                    let (_, crossed) = state.entries.moved(from, to);
+                    crossed.into_iter().map(|scope| (scope, *sequence))
+                })
+                .collect::<Vec<_>>();
             for (value, sequence) in moves {
-                if !state.entries.contains_key(&value) {
-                    continue;
-                }
                 let prepared = state.prepared_for(&value);
                 let entry = state.entry(&value);
                 entry.moved_at = Some(entry.moved_at.map_or(sequence, |moved| moved.max(sequence)));
@@ -2643,7 +2765,7 @@ impl Tenants {
                 let build = entry.build_after_move(now, warm_days);
                 entry.notify();
                 self.write(DirectoryWrite::Moved {
-                    tenant: value.to_string(),
+                    tenant: directory_key(&value),
                     sequence,
                 });
                 tracing::info!(target: "calque::tenants", tenant = %value, sequence, had_cut, "a row moved out of or into the tenant; its cut is retired");
@@ -2774,7 +2896,7 @@ impl Tenants {
                 if entry.changed.receiver_count() == 0 {
                     state.entries.remove(&value);
                     self.write(DirectoryWrite::Evicted {
-                        tenant: value.to_string(),
+                        tenant: directory_key(&value),
                     });
                     forgotten += 1;
                 }
@@ -2881,7 +3003,7 @@ impl Tenants {
     }
 }
 
-fn report_of(value: &PartitionValue, entry: &Entry, generation: u64, now: i64) -> TenantReport {
+fn report_of(value: &Partitions, entry: &Entry, generation: u64, now: i64) -> TenantReport {
     let current = entry.current(generation);
     let state = if current.is_some() {
         "warm"
@@ -2965,7 +3087,7 @@ mod tests {
         TenantState {
             base: Arc::new(crate::snapshot::tests::prepared_source(epoch)),
             codec: PostgresTypeCodec::Int8,
-            entries: HashMap::new(),
+            entries: Entries::default(),
             queue: BuildQueue::default(),
             compress_queue: VecDeque::new(),
             running_builds: 0,
@@ -2979,19 +3101,15 @@ mod tests {
         }
     }
 
-    fn opened_with_a_cut(
-        state: &mut TenantState,
-        tenant: i64,
-        opened: Option<i64>,
-    ) -> PartitionValue {
-        let value = PartitionValue::Int(tenant);
+    fn opened_with_a_cut(state: &mut TenantState, tenant: i64, opened: Option<i64>) -> Partitions {
+        let value = Partitions::from(PartitionValue::Int(tenant));
         let generation = state.generation();
         let mut entry = cut_at(1);
         if let Some(cut) = entry.cut.as_mut() {
             cut.generation = generation;
         }
         entry.last_opened_ms = opened;
-        state.entries.insert(value.clone(), entry);
+        state.entries.get_or_insert_with(&value, || entry);
         state.compress_queue.push_back(value.clone());
         value
     }
@@ -3046,7 +3164,7 @@ mod tests {
         state.entries.get_mut(&stale).unwrap().cut = None;
         assert!(!state.note_tables(&stale, part.clone(), &whole, false));
         assert!(state.compress_queue.is_empty());
-        let unknown = PartitionValue::Int(3);
+        let unknown = Partitions::from(PartitionValue::Int(3));
         assert!(!state.note_tables(&unknown, part.clone(), &whole, false));
         assert!(!state.entries.contains_key(&unknown));
 
@@ -3101,7 +3219,10 @@ mod tests {
     #[test]
     fn a_build_runs_at_normal_priority_from_the_moment_a_page_waits_on_it() {
         let mut state = state();
-        let (waited, warmed) = (PartitionValue::Int(1), PartitionValue::Int(2));
+        let (waited, warmed) = (
+            Partitions::from(PartitionValue::Int(1)),
+            Partitions::from(PartitionValue::Int(2)),
+        );
         state.request_build(&waited, Priority::Waiting);
         let waited_class = start(&mut state, 0);
         assert_eq!(waited_class.get(), Class::Normal);
@@ -3127,9 +3248,9 @@ mod tests {
     fn builds_a_page_waits_on_go_below_delivery_only_beside_each_other() {
         let mut state = state();
         let (first, second, warmed) = (
-            PartitionValue::Int(1),
-            PartitionValue::Int(2),
-            PartitionValue::Int(3),
+            Partitions::from(PartitionValue::Int(1)),
+            Partitions::from(PartitionValue::Int(2)),
+            Partitions::from(PartitionValue::Int(3)),
         );
         state.request_build(&warmed, Priority::Warm);
         let warm_class = start(&mut state, 0);
@@ -3153,7 +3274,7 @@ mod tests {
 
     #[test]
     fn a_build_the_tenant_no_longer_runs_ends_without_touching_the_tenant() {
-        let tenant = PartitionValue::Int(1);
+        let tenant = Partitions::from(PartitionValue::Int(1));
         let settings = TenantSettings::default();
         let mut state = state();
         let generation = state.generation();
@@ -3180,12 +3301,12 @@ mod tests {
 
     #[test]
     fn a_tenant_is_known_unchanged_only_up_to_where_the_follower_has_read() {
-        let tenant = PartitionValue::Int(1);
+        let tenant = Partitions::from(PartitionValue::Int(1));
         let mut state = state();
         assert_eq!(state.unchanged(&tenant), None);
         let mut entry = cut_at(40);
         entry.touched_at = 30;
-        state.entries.insert(tenant.clone(), entry);
+        state.entries.get_or_insert_with(&tenant, || entry);
         state.shared_touched_at = 20;
         state.followed = 50;
         assert_eq!(
@@ -3197,6 +3318,46 @@ mod tests {
         );
         state.shared_touched_at = 45;
         assert_eq!(state.unchanged(&tenant).unwrap().last_change, 45);
+    }
+
+    fn several(tenants: &[i64]) -> Partitions {
+        Partitions::new(tenants.iter().copied().map(PartitionValue::Int)).unwrap()
+    }
+
+    #[test]
+    fn a_tenant_s_rows_reach_every_scope_that_names_it() {
+        let mut entries = Entries::default();
+        let (one, two, both, other) = (
+            several(&[1]),
+            several(&[2]),
+            several(&[1, 2]),
+            several(&[3, 4]),
+        );
+        for scope in [&one, &two, &both, &other] {
+            entries.get_or_insert_with(scope, || Entry::new(0));
+        }
+        let (tenant_1, tenant_2) = (PartitionValue::Int(1), PartitionValue::Int(2));
+        assert_eq!(entries.naming(&tenant_1), [one.clone(), both.clone()]);
+        assert!(entries.naming(&PartitionValue::Int(9)).is_empty());
+
+        // A move between two tenants of one scope stays in it, and is a
+        // boundary for the scope that names only one of them.
+        let (kept, crossed) = entries.moved(&tenant_1, &tenant_2);
+        assert_eq!(kept, std::slice::from_ref(&both));
+        assert_eq!(crossed, [one.clone(), two.clone()]);
+
+        // What holds a copy of a tenant's rows, whether or not it was opened
+        // alone.
+        assert_eq!(entries.holding(&one), [one.clone(), both.clone()]);
+        assert_eq!(entries.holding(&both), std::slice::from_ref(&both));
+        assert_eq!(
+            entries.holding(&several(&[3])),
+            [several(&[3]), other.clone()]
+        );
+
+        entries.remove(&both);
+        assert_eq!(entries.naming(&tenant_1), std::slice::from_ref(&one));
+        assert_eq!(entries.naming(&tenant_2), std::slice::from_ref(&two));
     }
 
     #[test]
@@ -3218,7 +3379,7 @@ mod tests {
     fn a_build_queued_past_the_aging_interval_takes_every_other_start_from_waiting_requests() {
         let aging = Duration::from_secs(60);
         let start = Instant::now();
-        let tenant = PartitionValue::Int;
+        let tenant = |value| Partitions::from(PartitionValue::Int(value));
         let mut queue = BuildQueue::default();
         queue.insert(Priority::Refresh, 0, tenant(1), start);
         queue.insert(Priority::Warm, 1, tenant(2), start);

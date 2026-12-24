@@ -83,9 +83,9 @@ and `uuid` travel as strings, because a JavaScript number cannot hold every
 verifies every attribute and carries it with the principal. A source-wide
 scope evaluates none of them. A partitioned scope reads exactly one, the
 attribute its configuration names, and the grant holder sees only the rows
-whose partition column equals that value. That attribute must be present and
-of the column's own type, `int2`, `int4`, `int8` or `uuid`: `int8` for a
-`bigint` column. A grant without it, or with another type, verifies and is
+whose partition column equals that value, or one of the values it lists. That attribute must be present and
+of the column's own type, `int2`, `int4`, `int8`, `uuid` or `text`: `int8` for a
+`bigint` column, and `text` for a `text` or `varchar` one. A grant without it, or with another type, verifies and is
 then refused with `403`, so a grant can never fall back to every tenant's
 rows.
 
@@ -97,6 +97,8 @@ rows.
 | `{"int8": "-9223372036854775808"}` | A string of decimal digits with an optional `+` or `-` sign, within a signed 64-bit integer. |
 | `{"bytes": "00ff10"}` | A string of hex digits of even length, in either case. Empty is zero bytes. |
 | `{"uuid": "0a1b2c3d4e5f6071829304a5b6c7d8e9"}` | A string of exactly 32 hex digits, in either case, with no hyphens. |
+| `{"text": "acme"}` | 1 to 256 bytes of UTF-8 (`MAX_TEXT_ATTRIBUTE_BYTES`) with no control character. The tenant is matched byte for byte. |
+| `{"int8": ["1", "2"]}` | A list of 1 to 64 values (`MAX_PARTITIONS`), each as its type accepts, for `int2`, `int4`, `int8`, `uuid` and `text`. It names a set of tenants: order and repeats do not matter, and a list of one names what the bare value does. |
 
 **A repeated attribute name is refused.** JSON lets an object repeat a key, and
 a parser that kept the last value would verify a payload naming
@@ -234,7 +236,7 @@ holding a grant cannot warm, pin, evict or inspect a tenant.
 | `audience` | string | The deployment's `--grant-audience`, as in a grant. |
 | `orderId` | string | 16 to 64 characters of the base64url alphabet, unique to this order. Both issuers use 16 random bytes, 22 characters. |
 | `action` | string | `warm` prepares the tenant now if it has no current artifact; `pin` keeps it prepared whatever its recency; `unpin` hands it back to recency; `state` changes nothing; `evict` drops its artifact, pin and recency, and a build in progress, so its next open is cold. A plan granted before the evict keeps its artifact until the plan expires. |
-| `tenant` | object | The tenant, as an attribute value of the partition column's type. |
+| `tenant` | object | The tenant, as an attribute value of the partition column's type. A list names the copy prepared for that set of tenants; `evict` also drops every wider set that holds all of them. |
 | `issuedAtUnixSeconds` | integer | As in a grant. |
 | `expiresAtUnixSeconds` | integer | Later than `issuedAtUnixSeconds`, by at most 300. |
 

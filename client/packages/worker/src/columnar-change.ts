@@ -5,26 +5,34 @@
  * transaction fence, or that carries a value the artifact's column cannot
  * hold, is refused before it reaches the engine.
  */
-import { fromBinary, toBinary } from "@bufbuild/protobuf";
+import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
 import {
   ChangeStreamState,
   change,
   decodePrimaryKey,
   decodeReceivedChangeFrames,
+  encodePrimaryKey,
   type ExpectedSourceGeneration,
   type ExpectedTableStart,
   type RevocationBarrierVerificationKey,
 } from "@calque/protocol";
 import type {
   CellValue,
+  ColumnValue,
   Operation,
   PrimaryKey,
 } from "@calque/protocol/generated/change_stream";
-import { OperationKind } from "@calque/protocol/generated/change_stream";
+import {
+  CellValueSchema,
+  ColumnValueSchema,
+  OperationKind,
+  PrimaryKeySchema,
+} from "@calque/protocol/generated/change_stream";
 import { directColumnarTimestampText, equalBytes } from "@calque/core";
 import type {
   CanonicalBatch,
   CanonicalOperation,
+  CanonicalUpdate,
   ColumnChange,
   DirectColumnarColumnKind,
   DirectColumnarSchema,
@@ -572,12 +580,18 @@ function decodeOperation(
       }
       if (changed.length === 0)
         invalid(`${operation.tableId} patch changes no column`);
+      const moved = movedKey(
+        validated ?? decodePrimaryKey(operation.primaryKey),
+        operation.payload.value.changedColumns,
+        table,
+      );
       return Object.freeze({
         kind: "update",
         collection: table.collection,
         primaryKey: operation.primaryKey.slice(),
         key,
         changed: Object.freeze(changed),
+        ...(moved && { moved }),
       });
     }
     case OperationKind.DELETE_BY_KEY: {
@@ -636,6 +650,53 @@ function decodeKey(
       return keyPartFor(column, value, table.tableId);
     }),
   );
+}
+
+/**
+ * The key an update leaves its row with, or undefined when that is the key it
+ * names. An update carries its row's old key, and its new one only as cells.
+ */
+function movedKey(
+  key: PrimaryKey,
+  changed: readonly ColumnValue[],
+  table: CompiledTable,
+): CanonicalUpdate["moved"] {
+  let moved = false;
+  const parts = key.parts.map((part) => {
+    const cell = changed.find(({ columnId }) => columnId === part.columnId);
+    if (!cell?.value) return part;
+    const value = keyCell(cell.value);
+    if (part.value && sameCell(value, part.value)) return part;
+    moved = true;
+    return create(ColumnValueSchema, { columnId: part.columnId, value });
+  });
+  if (!moved) return undefined;
+  const primaryKey = encodePrimaryKey(
+    create(PrimaryKeySchema, { codecVersion: key.codecVersion, parts }),
+  );
+  return Object.freeze({ primaryKey, key: decodeKey(primaryKey, table) });
+}
+
+function sameCell({ kind: left }: CellValue, { kind: right }: CellValue) {
+  return (
+    left.case === right.case &&
+    (left.value instanceof Uint8Array && right.value instanceof Uint8Array
+      ? equalBytes(left.value, right.value)
+      : left.value === right.value)
+  );
+}
+
+/** A cell in the form a key part of its column takes on the wire. */
+function keyCell(value: CellValue): CellValue {
+  switch (value.kind.case) {
+    case "uint64Value":
+    case "timestampUnixMicros":
+      return create(CellValueSchema, {
+        kind: { case: "int64Value", value: value.kind.value },
+      });
+    default:
+      return value;
+  }
 }
 
 function keyPartFor(

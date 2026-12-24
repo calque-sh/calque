@@ -876,7 +876,36 @@ fn update(
     )
 }
 
+/// The mark `catchUp()` sends.
+fn catch_up(plan: &Plan, table: &PlanTable) -> MutationEnvelope {
+    MutationEnvelope {
+        mutation_id: format!("mark-{}", uuid::Uuid::new_v4()),
+        command_name: "calque:catch-up".to_owned(),
+        command_version: 1,
+        canonical_input: table.table_id.clone().into_bytes(),
+        base_cursor: Some(Cursor {
+            token: plan.activation_cursor.clone(),
+        }),
+        created_at_unix_micros: unix_micros(),
+        expected_versions: Vec::new(),
+        declared_footprint: Some(MutationFootprint {
+            rows: Vec::new(),
+            table_ids: vec![table.table_id.clone()],
+        }),
+    }
+}
+
 fn post_mutation(port: u16, grant: &str, plan: &Plan, envelope: MutationEnvelope) -> HttpResponse {
+    post_batch(port, "/v1/mutations", grant, plan, envelope)
+}
+
+fn post_batch(
+    port: u16,
+    path: &str,
+    grant: &str,
+    plan: &Plan,
+    envelope: MutationEnvelope,
+) -> HttpResponse {
     let request = MutationBatchRequest {
         protocol_version: 1,
         client_instance_id: CLIENT_INSTANCE.to_owned(),
@@ -887,7 +916,7 @@ fn post_mutation(port: u16, grant: &str, plan: &Plan, envelope: MutationEnvelope
     http(
         port,
         "POST",
-        "/v1/mutations",
+        path,
         &[
             ("authorization", format!("Bearer {grant}")),
             ("content-type", MUTATION_CONTENT_TYPE.to_owned()),
@@ -981,6 +1010,90 @@ fn a_read_only_grant_finds_no_write_surface_and_changes_no_row() {
         );
         assert_eq!(probe.status, 404, "content-type {content_type}");
     }
+
+    assert!(serving.shutdown(), "serve must exit cleanly on SIGTERM");
+    fixture.drop_source();
+}
+
+/// The catch-up route runs its one command for a grant that may only read, and
+/// no write for any grant.
+#[test]
+#[ignore = "requires TEST_DATABASE_URL"]
+fn the_catch_up_route_marks_the_stream_for_a_read_grant_and_writes_no_row() {
+    let _exclusive = exclusive();
+    let fixture = Fixture::new("catchup");
+    fixture.seed();
+    let serving = serve(&fixture);
+    let relations = [
+        format!("public.{}", fixture.tasks()),
+        format!("public.{}", fixture.notes()),
+    ];
+    let read_grant = fixture.read_grant();
+    let plan = bootstrap(serving.port, &read_grant, &relations);
+    let tasks = plan.table(&fixture.tasks());
+    let post = |grant: &str, plan: &Plan, envelope| {
+        post_batch(serving.port, "/v1/catch-up", grant, plan, envelope)
+    };
+
+    let mark = catch_up(&plan, tasks);
+    let mark_id = mark.mutation_id.clone();
+    assert_eq!(
+        outcome_code(&post(&read_grant, &plan, mark)),
+        MutationOutcomeCode::AcceptedAwaitingCanonicalEcho as i32
+    );
+    fixture.await_echo(&mark_id);
+
+    // Neither a read grant nor one that may update this very table writes here.
+    let write_grant = fixture.grant(
+        vec![capability(
+            &fixture.tasks(),
+            &[GrantCommandOperation::Update],
+        )],
+        1,
+        unix_seconds(),
+        600,
+    );
+    let write_plan = bootstrap(serving.port, &write_grant, &relations);
+    let refused = MutationOutcomeCode::RejectedAuthorization as i32;
+    for (grant, plan) in [(&read_grant, &plan), (&write_grant, &write_plan)] {
+        let table = plan.table(&fixture.tasks());
+        let write = update(
+            plan,
+            table,
+            row_id(0),
+            "title",
+            "widened by the mark's route",
+        );
+        let write_id = write.mutation_id.clone();
+        assert_eq!(outcome_code(&post(grant, plan, write)), refused);
+        assert_eq!(fixture.receipt_count(&write_id), 0);
+    }
+    assert_eq!(fixture.title_of(0).as_deref(), Some("task 0"));
+
+    // The mutation route does not run a mark, so its capabilities stay the
+    // whole of what a grant may do there.
+    let mark = catch_up(&write_plan, write_plan.table(&fixture.tasks()));
+    assert_eq!(
+        outcome_code(&post_mutation(
+            serving.port,
+            &write_grant,
+            &write_plan,
+            mark
+        )),
+        refused
+    );
+
+    // A mark names a table of the grant's own scope.
+    let mut foreign = catch_up(&plan, tasks);
+    foreign.canonical_input = b"table:another:g1".to_vec();
+    foreign.declared_footprint = Some(MutationFootprint {
+        rows: Vec::new(),
+        table_ids: vec!["table:another:g1".to_owned()],
+    });
+    assert_eq!(post(&read_grant, &plan, foreign).status, 400);
+
+    let mark = catch_up(&plan, tasks);
+    assert_eq!(post("not-a-grant", &plan, mark).status, 401);
 
     assert!(serving.shutdown(), "serve must exit cleanly on SIGTERM");
     fixture.drop_source();
@@ -1890,6 +2003,15 @@ fn a_backend_command_is_echoed_and_destroy_waits_for_an_open_one() {
         ),
     );
     assert_eq!(refused.status, 404);
+    // It mounts the catch-up route all the same.
+    let mark = catch_up(&plan, plan.table(&fixture.tasks()));
+    let mark_id = mark.mutation_id.clone();
+    let marked = post_batch(serving.port, "/v1/catch-up", &grant, &plan, mark);
+    assert_eq!(
+        outcome_code(&marked),
+        MutationOutcomeCode::AcceptedAwaitingCanonicalEcho as i32
+    );
+    fixture.await_echo(&mark_id);
 
     let request = |mutation_id: &uuid::Uuid| {
         serde_json::json!({

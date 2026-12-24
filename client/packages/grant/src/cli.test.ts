@@ -251,6 +251,29 @@ describe("calque-grant mint", () => {
     expect(wrong.stderr).toMatch(/not a PKCS#8 Ed25519 private key/u);
   });
 
+  it("reads a list by its type", () => {
+    const result = calqueGrant([
+      ...MINT,
+      "--attribute",
+      "a=text[]:x,y",
+      "--attribute",
+      "b=int4[]:1,-2",
+      "--attribute",
+      "c=int8[]:9007199254740993",
+    ]);
+    expect(result.code, result.stderr).toBe(0);
+    const { token } = JSON.parse(result.stdout) as { token: string };
+    const [payload = ""] = token.split(".");
+    const claims = JSON.parse(
+      Buffer.from(payload, "base64url").toString("utf8"),
+    ) as { attributes: unknown };
+    expect(claims.attributes).toMatchObject({
+      a: { text: ["x", "y"] },
+      b: { int4: [1, -2] },
+      c: { int8: ["9007199254740993"] },
+    });
+  });
+
   it("is a usage error for a missing, repeated, malformed or unknown argument", () => {
     const without = (flag: string) => {
       const at = MINT.indexOf(flag);
@@ -278,6 +301,8 @@ describe("calque-grant mint", () => {
       [[...MINT, "--attribute", "x=guid:1"], /unknown type guid/u],
       [[...MINT, "--attribute", "x=int4:one"], /is not an int4/u],
       [[...MINT, "--attribute", "x=bool:yes"], /is not a bool/u],
+      [[...MINT, "--attribute", "x=int2[]:1,one"], /is not an int2/u],
+      [[...MINT, "--attribute", "x=bool[]:true"], /unknown type bool\[\]/u],
       [[...MINT, "--command", "tasks"], /not <collection>=<operation>/u],
       [["mint", "--help-me"], /unknown option/iu],
       [["frobnicate"], /unknown command frobnicate/u],

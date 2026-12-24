@@ -213,6 +213,7 @@ version = "0.1.0"
 dependencies = [
  "canonical-log",
  "hex",
+ "postgres-protocol",
  "sha2 0.10.9",
  "source-control",
  "sync-protocol",

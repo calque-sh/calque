@@ -70,6 +70,7 @@ const AUTHORIZED_PATHS = new Set([
   "/v1/bootstrap",
   "/v1/changes",
   "/v1/mutations",
+  "/v1/catch-up",
 ]);
 const MODULE_SCRIPT = /<script\b[^>]*\btype=["']?module["']?[\s>]/iu;
 const START_URL = "/@calque/start";
@@ -401,8 +402,7 @@ function checked(
 }
 
 /**
- * `/_calque/` to calque dev. On `/v1/bootstrap`, `/v1/changes` and
- * `/v1/mutations`, the page's placeholder bearer becomes calque dev's and any
+ * `/_calque/` to calque dev. On `AUTHORIZED_PATHS`, the page's placeholder bearer becomes calque dev's and any
  * other is dropped, so the page never holds the service's bearer.
  */
 function proxyTo(service: DevService): Record<string, ProxyOptions> {
